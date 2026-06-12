@@ -1,0 +1,52 @@
+2026-06-04 15:07:06,502 INFO orange_agent Starting Orange Agent service on 127.0.0.1:8081 with provider=gpt1 model=fake-model reasoning_effort=None
+2026-06-04 15:07:06,519 INFO orange_agent Orange agent configuration ready
+2026-06-04 15:07:06,539 ERROR orange_agent agent.memory.experience.retrieve_failed user_id=user-1 session_id=session-1
+Traceback (most recent call last):
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-agent/src/orange_agent/experience_memory.py", line 150, in retrieve_for_error
+    return self._filter_error_lessons(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-agent/src/orange_agent/experience_memory.py", line 213, in _filter_error_lessons
+    parsed = _invoke_json(
+             ^^^^^^^^^^^^^
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-agent/src/orange_agent/memory_compression.py", line 319, in _invoke_json
+    return _parse_json_object(content)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-agent/src/orange_agent/memory_compression.py", line 331, in _parse_json_object
+    parsed = json.loads(text)
+             ^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/json/decoder.py", line 338, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/json/decoder.py", line 354, in raw_decode
+    obj, end = self.scan_once(s, idx)
+               ^^^^^^^^^^^^^^^^^^^^^^
+json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)
+2026-06-04 15:08:23,631 INFO orange_agent Starting Orange Agent service on 127.0.0.1:8081 with provider=gpt1 model=fake-model reasoning_effort=None
+2026-06-04 15:08:23,648 INFO orange_agent Orange agent configuration ready
+2026-06-04 15:08:23,668 ERROR orange_agent agent.memory.experience.retrieve_failed user_id=user-1 session_id=session-1
+Traceback (most recent call last):
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-agent/src/orange_agent/experience_memory.py", line 150, in retrieve_for_error
+    return self._filter_error_lessons(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-agent/src/orange_agent/experience_memory.py", line 213, in _filter_error_lessons
+    parsed = _invoke_json(
+             ^^^^^^^^^^^^^
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-agent/src/orange_agent/memory_compression.py", line 319, in _invoke_json
+    return _parse_json_object(content)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-agent/src/orange_agent/memory_compression.py", line 331, in _parse_json_object
+    parsed = json.loads(text)
+             ^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/json/decoder.py", line 338, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/json/decoder.py", line 354, in raw_decode
+    obj, end = self.scan_once(s, idx)
+               ^^^^^^^^^^^^^^^^^^^^^^
+json.decoder.JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)

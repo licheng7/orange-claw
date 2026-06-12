@@ -1,0 +1,339 @@
+# 日志配置。
+logging:
+  # 日志文件输出目录，相对项目根目录解析。
+  log_dir: "log"
+
+# Gateway 运行时配置。
+gateway:
+  # Agent 服务 base URL；CLI --agent-url 传入时会覆盖该值。
+  agent_url: "http://127.0.0.1:8081"
+  # 等待 Agent SSE 没有新事件时发送 chat.trace 心跳的间隔，单位秒；必须大于 0，不能为 null。
+  agent_wait_heartbeat_seconds: 15
+  # Gateway 用户与会话 MongoDB 持久化配置。
+  mongodb:
+    # MongoDB 主机地址；不能为空。
+    host: "10.88.7.104"
+    # MongoDB 端口，范围 1 到 65535。
+    port: 27017
+    # MongoDB 用户名；为空字符串时表示不使用用户名。
+    username: "orange"
+    # MongoDB 密码；为空字符串时表示不使用密码。
+    password: "orange123"
+    # MongoDB 认证库；不能为空。
+    auth_source: "admin"
+    # MongoDB 数据库名；不能为空。
+    database: "orange_claw"
+    # Gateway 用户集合名；保存 user_id 与 first_login_at，不能为空。
+    users_collection: "gateway_users"
+    # Gateway 会话集合名；保存 session_id、user_id、terminal_info、时间戳与 active/invalid 状态，不能为空。
+    sessions_collection: "gateway_sessions"
+    # Gateway 用户输入审计集合名；按 user_id 与 session_id 保存合法 chat.message 的输入、Agent delta 聚合结果、状态与耗时，不能为空。
+    inputs_collection: "gateway_inputs"
+    # Gateway 用户定时任务集合名；保存任务定义、下一次触发时间、分片、状态与锁字段，不能为空。
+    scheduled_tasks_collection: "scheduled_tasks"
+    # Gateway 用户定时任务执行流水集合名；保存每次触发的运行状态、尝试次数、worker 与错误信息，不能为空。
+    scheduled_task_runs_collection: "scheduled_task_runs"
+  # Gateway 用户定时任务 worker 配置；API 进程只注册/查询/取消任务，worker 进程负责触发执行。
+  scheduler:
+    # 固定逻辑分片数量；必须大于 0，默认 1024，任务按 hash(task_id) % shard_count 分配，不应频繁修改。
+    shard_count: 1024
+    # worker 扫描已持有分片的间隔，单位秒；必须大于 0，越小触发越及时但 Mongo 查询频率越高。
+    poll_interval_seconds: 1
+    # worker claim 任务后的锁租期，单位秒；必须大于 0，worker 宕机后其他 worker 等该时间过期才能重新 claim。
+    lease_seconds: 30
+    # worker 每轮扫描最多 claim 的任务数量；必须大于 0，用于限制单轮执行量。
+    batch_size: 10
+    # 周期任务默认最长生命周期，单位天；必须大于 0，未传 expires_at 时默认按该值失效，传入 expires_at 时不能超过该上限。
+    default_max_lifetime_days: 90
+    # ZooKeeper 协调配置；只用于 worker 注册、分片 lease 与动态扩缩容，不存任务正文或执行结果。
+    zookeeper:
+      # ZooKeeper 连接串；不能为空，支持 host:port 或逗号分隔的多节点地址。
+      hosts: "127.0.0.1:2181"
+      # ZooKeeper 路径前缀；不能为空，worker ephemeral node 与 shard lease node 都创建在该命名空间下。
+      namespace: "/orange-claw/gateway-scheduler"
+
+# OpenAI 兼容模型服务提供方配置。
+api_keys:
+  # 默认提供方名称，启动 agent 时默认读取该 provider。
+  gpt1:
+    # 提供方的人类可读描述，仅用于识别配置来源。
+    desc: "gpt代理"
+    # OpenAI 兼容 API key，用于调用聊天模型。
+    api_key: "sk-ant-api03-0LhPGqKxM-Yo8qwQybsMLoVa7CtMp7Y0u43a-MHT7FT0izISn1LKl_DdFfgxgZwZvVYKxjCk707WcUWzosoMDg"
+    # OpenAI 兼容 API base URL。
+    base_url: "https://api.aicodemirror.com/api/codex/backend-api/codex/v1"
+    # 聊天模型名称；兼容旧格式时可由加载器拆分 reasoning effort。
+    model: "gpt-5.5"
+    # 推理强度，可选值为 minimal、low、medium、high；越高通常延迟越大，简单本地验证建议 medium 或 low。
+    reasoning_effort: "medium"
+
+# Agent 运行时配置。
+agent:
+  # 默认用户 ID，客户端未显式传入 user_id 时使用。
+  default_user_id: "default"
+  # 是否向外暴露可公开的计划、进度和工具状态事件；true 会发送 sanitized trace，false 不发送；不会暴露模型原始思考过程或工具输入输出。
+  expose_thinking: true
+  # 文档读写工具配置，用于在 agent.sandbox.workspace_dir 内读取、解析、生成和编辑 PDF、Word、Excel、Markdown 与文本文件；即使 sandbox.enabled 为 false，也只允许访问该 workspace。
+  documents:
+    # 是否向 DeepAgents 注册 read_document、write_document、edit_document；false 表示不注册文档工具。
+    enabled: true
+    # 单次读取返回给模型的最大字符数，最小值为 1；超过后截断并追加说明，不能为空或 null。
+    max_read_chars: 100000
+    # Excel/表格读取返回的最大数据行数，最小值为 1；超过后截断并追加说明，不能为空或 null。
+    max_table_rows: 500
+    # PDF 读取的最大页数，最小值为 1；超过后只读取前 N 页并追加说明，不能为空或 null。
+    max_pdf_pages: 50
+  # DeepAgents skill 源目录配置，用于加载本项目和外部目录中的 SKILL.md；按列表顺序读取，重复 skill 名称以后面的目录为准。
+  skills:
+    # skill 源目录列表；相对路径按项目根目录解析，例如 ./skill 表示仓库根目录下的 skill；绝对路径按原样使用；空字符串非法，空列表 [] 表示禁用 skill 加载。
+    paths:
+      - "./skill"
+  # Web 研究工具配置，用于向 DeepAgents 注册 Tavily 搜索/提取/站点结构工具，以及可选 Exa 语义搜索工具。
+  web:
+    # 是否启用 Tavily Web 工具；true 注册 tavily_search、tavily_extract，并按下方开关注册 crawl/map；false 表示不注册任何 Tavily 工具。
+    enabled: true
+    # Tavily API key；空字符串表示未配置，enabled 为 true 时必须填写有效 key。
+    tavily_api_key: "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"
+    # Tavily 搜索返回结果数量，最小值为 1；不能为空或 null。
+    search_max_results: 5
+    # Tavily 搜索主题，可选值为 general、news、finance；不能为空或 null。
+    search_topic: "general"
+    # Tavily 网页提取深度，可选值为 basic、advanced；用于 tavily_extract 和 tavily_crawl_site，不能为空或 null。
+    extract_depth: "basic"
+    # 是否注册 tavily_crawl_site；true 表示在 Tavily enabled 且 key 有效时额外注册多页抓取工具，false 表示默认跳过以减少模型可选工具；不能为空或 null。
+    tavily_crawl_enabled: false
+    # 是否注册 tavily_map_site；true 表示在 Tavily enabled 且 key 有效时额外注册站点 URL 结构工具，false 表示默认跳过以减少模型可选工具；不能为空或 null。
+    tavily_map_enabled: false
+    # Tavily Crawl 从根 URL 向外遍历的最大 BFS 深度，最小值为 1；不能为空或 null。
+    tavily_crawl_max_depth: 1
+    # Tavily Crawl 每层最多探索的链接数量，最小值为 1；不能为空或 null。
+    tavily_crawl_max_breadth: 20
+    # Tavily Crawl 最多返回的页面数量，最小值为 1；不能为空或 null。
+    tavily_crawl_limit: 50
+    # Tavily Map 从根 URL 向外发现 URL 的最大 BFS 深度，最小值为 1；不能为空或 null。
+    tavily_map_max_depth: 1
+    # Tavily Map 每层最多探索的链接数量，最小值为 1；不能为空或 null。
+    tavily_map_max_breadth: 20
+    # Tavily Map 最多返回的 URL 数量，最小值为 1；不能为空或 null。
+    tavily_map_limit: 50
+    # 是否启用 Exa 语义搜索工具 exa_semantic_search；false 表示不注册，true 时必须配置 exa_api_key。
+    exa_enabled: false
+    # Exa API key；空字符串表示未配置，exa_enabled 为 true 时必须填写有效 key。
+    exa_api_key: ""
+    # Exa 语义搜索返回结果数量，最小值为 1；不能为空或 null。
+    exa_max_results: 5
+  # Agent 记忆系统配置。
+  memory:
+    # 是否启用长期记忆与相关记忆持久化能力。
+    enabled: true
+    # 记忆源文件路径，用于加载长期记忆上下文。
+    source_path: "/memories/AGENTS.md"
+    # 记忆命名空间前缀，用于隔离不同 agent 的记忆数据。
+    namespace_prefix: "orange-agent"
+    # 短期对话记忆队列与压缩配置。
+    short_term:
+      # 是否启用短期记忆队列。 
+      enabled: true
+      # 最近对话轮次保留数量，超过后进入待压缩队列；最小值为 1。
+      recent_turn_limit: 10
+      # 待压缩队列最多保留的轮次数量。
+      pending_compression_limit: 10
+      # 单条对话轮次写入 Redis 前的近似 token 上限，最小值为 1；超过后会先压缩工具输出，再尝试 LLM 整轮摘要，失败时确定性截断并标记。
+      single_turn_token_limit: 5000
+      # 工具输出写入短期记忆前的最大保留行数，最小值为 1；超过后保留前 floor(X/2) 行和后 ceil(X/2) 行，中间插入 "[... ...]"；也用于入队前超大 turn 的工具输出再压缩。
+      tool_output_line_limit: 100
+      # 工具输出写入短期记忆前的最大字符数，最小值为 1；超过后保留首尾字符并在中间插入 "[... truncated by chars ...]"；用于防止单行 JSON 绕过行数限制，也用于入队前超大 turn 的工具输出再压缩。
+      tool_output_char_limit: 8000
+      # 主题提取比例，用于按待压缩轮次数计算最大主题数。
+      topic_compression_rate: 0.3
+      # 内容压缩比例，用于按原始 token 估算计算目标摘要 token 数。
+      content_compression_rate: 0.3
+      # 单个主题低于该 token 估算值时不调用 LLM 压缩。
+      min_compression_tokens: 500
+      # 单个主题压缩目标 token 上限。
+      max_compressed_tokens: 8000
+      # 短期记忆 Redis 键配置。
+      redis:
+        # 短期记忆 Redis key 前缀。
+        key_prefix: "orange-claw:agent:short-term"
+        # 短期记忆 Redis key 过期时间，单位秒；默认 1296000（15 天）；null 表示永不过期。
+        ttl_seconds: 1296000
+    # 经验教训长期记忆配置，基于整轮执行上下文抽取工具、SKILL、SubAgent 或流程调整经验。
+    experience:
+      # 是否启用经验教训抽取与 Milvus 写入；false 表示完全不调度该异步任务。
+      enabled: true
+      # Milvus collection 名称，独立于压缩记忆向量 collection；不能为空。
+      collection: "agent_experience_lessons"
+      # 相似经验检索和更新判定的回看天数，最小值为 1。
+      lookback_days: 7
+      # 写入前检索的相似场景候选数量，最小值为 1。
+      similarity_top_k: 5
+      # 相似度阈值，取值范围 0 到 1；低于该值时直接新增经验。
+      similarity_threshold: 0.78
+    # 当前 session 的结构化近期 profile 记忆配置，按 user_id + session_id 独立保存兴趣、爱好、近期活动和目标。
+    recent_profile:
+      # 是否启用近期 profile 抽取与 MongoDB 写入；true 表示每个成功回合后异步抽取，false 表示不抽取也不在上下文中加载；不能为空或 null。
+      enabled: true
+      # 每个 user_id + session_id 最多保留的近期 profile 条目数，必须大于 0；超过后按 first_seen_at 从旧到新裁剪，不能为空或 null。
+      max_items_per_session: 30
+    # 基于压缩事实记忆生成和检索谨慎预测的配置；预测是辅助上下文，不是事实，读写开关可独立控制，默认关闭以避免自动产生推测数据。
+    prediction:
+      # 是否在压缩事实 Mongo 与 Milvus 写入成功后异步生成预测并写入预测 Milvus collection；false 表示不调度预测任务，事实写入不受影响。
+      write_enabled: true
+      # 是否让 memory_search 同步检索预测 Milvus collection；false 表示只检索事实 Mongo/Milvus，true 时仍要求 agent.milvus.enabled 为 true。
+      search_enabled: true
+      # 预测向量 Milvus collection 名称，独立于压缩事实向量 collection；空字符串或 null 非法。
+      collection: "agent_memory_predictions"
+      # 每条压缩事实最多写入的预测数量，必须大于 0；LLM 可以返回 0 条，超过该值时只保留前 N 条。
+      max_predictions_per_fact: 3
+    # 历史会话搜索工具配置，用于向 DeepAgents 注册只读 memory_search 工具，从压缩记忆中按关键词和向量召回同用户跨会话上下文。
+    search:
+      # 是否启用 memory_search 工具；false 表示不注册该工具，也不会触发内部 query rewrite、Mongo 关键词召回或 Milvus 向量召回。
+      enabled: true
+      # 每个 rewritten 子查询在 Mongo 关键词召回中返回的候选数，最小值为 1；不能为空或 null。
+      keyword_top_k: 5
+      # 每个 rewritten 子查询在 Milvus 向量召回中返回的候选数，最小值为 1；不能为空或 null。
+      vector_top_k: 5
+      # query rewrite 最多拆分出的子查询数量，最小值为 1；不能为空或 null。
+      max_subqueries: 5
+      # LLM 相关性筛选后最多返回给模型的历史记忆条数，最小值为 1；不能为空或 null。
+      final_selection_limit: 10
+      # 搜索范围；当前仅支持 user_all_sessions，表示按当前 user_id 搜索该用户所有 session，空值或其他值非法。
+      scope: "user_all_sessions"
+    # 长期记忆查看工具配置，用于向 DeepAgents 注册只读 long_term_memory_manager，从 MongoDB 与 Milvus 按分类查看当前用户长期记忆。
+    inspect:
+      # 是否启用 long_term_memory_manager；true 表示注册只读查看工具，支持按维度列出最近记忆或按关键词/语义查询；false 表示不注册该工具。不能为空或 null。
+      enabled: true
+    # MongoDB 长期记忆存储配置。
+    mongodb:
+      # MongoDB 主机地址。
+      host: "10.88.7.104"
+      # MongoDB 端口。
+      port: 27017
+      # MongoDB 用户名；为空字符串时表示不使用用户名。
+      username: "orange"
+      # MongoDB 密码；为空字符串时表示不使用密码。
+      password: "orange123"
+      # MongoDB 认证库。
+      auth_source: "admin"
+      # MongoDB 数据库名。
+      database: "orange_claw"
+      # DeepAgents/filesystem 用户长期 profile 记忆集合名，例如 /memories/user_preferences.json；运行时 get/put/search/list_namespaces 只读写该集合，不能为空。
+      long_term_collection: "agent_long_term_memory"
+      # 短期对话压缩后的 session 主题记忆集合名，保存 kind=compressed_topic_memory 文档；运行时压缩记忆读写只使用该集合，不能为空。
+      compressed_collection: "agent_compressed_memory"
+      # 当前 session 结构化近期 profile 记忆集合名，保存 kind=recent_profile_memory 文档；空字符串或 null 非法。
+      recent_profile_collection: "agent_recent_profile_memory"
+  # LangGraph checkpoint 持久化配置。
+  checkpoint:
+    # 是否启用 checkpoint 持久化。
+    enabled: true
+    # 从 checkpoint 恢复后最多保留给模型状态的最近消息数，最小值为 1；不能为 null，用于避免旧 session 历史过大。
+    max_model_messages: 20
+    # 每个 thread/namespace 最多保留的 checkpoint 数，必须 >= 1；null 表示不裁剪历史，会保留完整 time-travel/replay 历史但恢复索引和 Redis 存储会持续增长。
+    max_checkpoints_per_thread: 50
+    # 写入 checkpoint 后是否按 max_checkpoints_per_thread 立即 best-effort 裁剪旧 checkpoint；false 表示写入时不自动清理，适合外部任务统一清理。
+    prune_on_put: true
+    # Checkpoint Redis 连接与键配置。
+    redis:
+      # Redis 主机地址。
+      host: "10.88.7.104"
+      # Redis 端口。
+      port: 6379
+      # Redis 用户名；为空字符串时表示不使用用户名。
+      username: ""
+      # Redis 密码；为空字符串时表示不使用密码。
+      password: ""
+      # Redis 数据库编号。
+      db: 0
+      # Checkpoint Redis key 前缀。
+      key_prefix: "orange-claw:agent:checkpoint"
+      # Checkpoint Redis key 过期时间，单位秒；默认 1296000（15 天）；null 表示永不过期。
+      ttl_seconds: 1296000
+  # Agent 模型流式响应保护配置。
+  runtime:
+    # 等待首个模型 token 或运行时事件的超时时间，单位秒；必须大于 0，且不能超过 response_timeout_seconds。
+    first_token_timeout_seconds: 120
+    # 单次 Agent 响应总超时时间，单位秒；必须大于 0，不能为 null。
+    response_timeout_seconds: 300
+    # LangGraph 单次运行递归步数上限，整数且必须 >= 1；默认 60，用于避免回落到框架默认 25 导致复杂任务过早中断，不能为空或 null。
+    recursion_limit: 60
+    # 是否打印 DeepAgents astream_events 的分类增强事件摘要；false 只打印关键链路节点，true 额外打印每个事件的分类、节点/工具、run_id/parent 短标识和脱敏输入/输出预览；不能为空或 null。
+    deepagents_event_debug: true
+    # DeepAgents 等待下一事件时 DEBUG 心跳日志的间隔，单位秒；必须大于 0，只影响“仍在等待事件”诊断频率，不改变 first_token 或 response 超时时间。
+    deepagents_wait_debug_interval_seconds: 10.0
+    # 是否启用 Web 工具循环保护；true 时同一用户回合内连续达到 web_tool_final_answer_after_rounds 个 Web 工具轮次后，下一次模型调用会移除工具并要求直接总结；false 表示不干预工具循环。
+    web_tool_loop_guard_enabled: true
+    # 同一用户回合内允许的 Web 工具轮次数；整数且必须 >= 1，达到该值后强制基于已有工具结果回答，不再调用 tavily/exa Web 工具。
+    web_tool_final_answer_after_rounds: 2
+  # 本地脚本沙箱配置，用于启用 DeepAgents execute 工具的受限本地 backend。
+  sandbox:
+    # 是否启用本地脚本执行 backend；false 表示不向 DeepAgents 提供 execute 沙箱能力。
+    enabled: true
+    # 脚本可读写的 workspace 目录；相对路径按本 YAML 文件所在目录解析，空值非法。
+    workspace_dir: "../orange_workspace"
+    # 是否允许执行 workspace 内的 Python .py 脚本；false 时拒绝 python/python3 命令。
+    python_enabled: true
+    # 是否允许执行 workspace 内的 TypeScript .ts 脚本；false 时拒绝 deno run 命令。
+    typescript_enabled: true
+    # 是否允许执行前台 shell 命令；true 时命令工作目录固定为 workspace_dir，并沿用 timeout 与 max_output_bytes 限制；false 时仅允许已启用的 Python/Deno 脚本命令。
+    shell_enabled: true
+    # Python 可执行文件路径或名称；空字符串或 null 表示自动查找 python3/python。
+    python_executable: ""
+    # Deno 可执行文件路径或名称；空字符串或 null 表示自动查找 deno。
+    deno_executable: ""
+    # Shell 可执行文件路径或名称；空字符串或 null 表示自动查找 bash/sh。
+    shell_executable: ""
+    # Shell 文件系统隔离方式；当前仅支持 auto，macOS 下使用 sandbox-exec 限制 shell 只能读写 workspace_dir，非 macOS 或找不到强隔离能力时拒绝执行。
+    shell_isolation: "auto"
+    # 是否允许脚本访问网络；true 时 Python 不额外禁网、Deno 增加 --allow-net，false 时 Deno 不授予网络权限。
+    network_enabled: true
+    # 默认脚本执行超时时间，单位秒；必须大于 0 且不能超过 max_timeout_seconds。
+    default_timeout_seconds: 30
+    # 单次 execute 允许的最大超时时间，单位秒；必须大于 0。
+    max_timeout_seconds: 120
+    # 单次执行保留的最大 stdout/stderr 字节数；超过后截断并标记 truncated。
+    max_output_bytes: 100000
+  # DeepAgents QuickJS Interpreter 配置，用于在 agent loop 内注册 eval 工具，适合结构化计算和受控工具编排；不开放原生文件系统或 shell。
+  interpreter:
+    # 是否启用 eval 解释器工具；false 表示不注册 CodeInterpreterMiddleware。
+    enabled: true
+    # 解释器工具名称，不能为空；默认 eval。
+    tool_name: "eval"
+    # 单次 eval 执行超时时间，单位秒；必须大于 0，不能为 null。
+    timeout_seconds: 5.0
+    # QuickJS 运行时内存上限，单位字节；必须大于 0，不能为 null。
+    memory_limit_bytes: 67108864
+    # eval 返回给模型的最大字符数；超过后由解释器截断，必须大于 0。
+    max_result_chars: 4000
+    # eval 内通过 PTC 调用业务工具的最大次数；0 表示不允许 PTC 调用。
+    max_ptc_calls: 64
+    # 是否捕获 console 输出并纳入 eval 结果；false 表示忽略 console 输出。
+    capture_console: true
+    # 是否在同一 thread 的多轮之间保存可序列化 JS 状态；false 表示每轮重新开始。
+    snapshot_between_turns: true
+  # 向量 embedding 配置，用于压缩记忆向量化。
+  embedding:
+    # Embedding API key；为空字符串时复用聊天模型 provider 的 api_key。
+    #api_key: "sk-cf290ea9a3d94666a8a459c93daac3f5"
+    api_key: "sk-2c4a11cc66394b6e8d6fefb2c88b9499"
+    # Embedding API base URL；为空字符串时复用聊天模型 provider 的 base_url。
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    # Embedding 模型名称。
+    model: "text-embedding-v4"
+    # Embedding 向量维度，必须与模型输出和 Milvus collection 维度一致。
+    dimension: 1536
+  # Milvus 向量存储配置。
+  milvus:
+    # 是否启用压缩记忆向量写入 Milvus；本地缺少 pymilvus 或不验证向量检索时可设为 false。
+    enabled: true
+    # Milvus 服务 URI。
+    uri: "http://10.88.7.104:19530"
+    # Milvus token；为空字符串时不传 token。
+    token: ""
+    # Milvus 数据库名；必须已在 Milvus 中存在，不能为空。
+    database: "orange_claw"
+    # Milvus collection 名称。
+    collection: "agent_memory_vectors"
+    # 向量相似度度量类型。
+    metric_type: "COSINE"

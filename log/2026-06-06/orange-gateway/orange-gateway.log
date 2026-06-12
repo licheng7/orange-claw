@@ -1,0 +1,759 @@
+2026-06-06 12:11:38,787 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 12:11:52,287 INFO orange_gateway gateway.input.websocket type=chat.message session_id=default keys=['content', 'session_id', 'source', 'terminal', 'type', 'user_id']
+2026-06-06 12:11:52,999 INFO orange_gateway gateway.input.chat_message session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 source=tui chars=6 preview='gogogo'
+2026-06-06 12:11:53,000 INFO orange_gateway gateway.output.websocket type=chat.started session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'type']
+2026-06-06 12:24:53,671 INFO orange_gateway gateway.input.agent_event event=error session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id']
+2026-06-06 12:24:53,671 INFO orange_gateway gateway.output.websocket type=chat.error session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'type']
+2026-06-06 13:48:05,239 INFO orange_gateway gateway.websocket.disconnect session_id=default
+2026-06-06 13:48:08,952 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 13:51:19,293 INFO orange_gateway gateway.input.websocket type=chat.message session_id=default keys=['content', 'session_id', 'source', 'terminal', 'type', 'user_id']
+2026-06-06 13:51:20,226 INFO orange_gateway gateway.input.chat_message session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 source=tui chars=8 preview='大兄弟 我回来了'
+2026-06-06 13:51:20,226 INFO orange_gateway gateway.output.websocket type=chat.started session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'type']
+2026-06-06 14:03:46,407 INFO orange_gateway gateway.input.agent_event event=error session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id']
+2026-06-06 14:03:46,407 INFO orange_gateway gateway.output.websocket type=chat.error session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'type']
+2026-06-06 14:03:46,475 INFO orange_gateway gateway.input.websocket type=chat.message session_id=default keys=['content', 'session_id', 'source', 'terminal', 'type', 'user_id']
+2026-06-06 14:03:46,606 INFO orange_gateway gateway.input.chat_message session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 source=tui chars=11 preview='大兄弟,为什么不说话?'
+2026-06-06 14:03:46,606 INFO orange_gateway gateway.output.websocket type=chat.started session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'type']
+2026-06-06 14:17:10,278 INFO orange_gateway gateway.input.agent_event event=error session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id']
+2026-06-06 14:17:10,278 INFO orange_gateway gateway.output.websocket type=chat.error session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'type']
+2026-06-06 16:39:47,878 INFO orange_gateway gateway.websocket.disconnect session_id=default
+2026-06-06 16:43:09,926 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 16:43:17,419 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=default elapsed_ms=2903 stage_ms=2903 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 16:43:17,961 INFO orange_gateway gateway.command.checked trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=default user_id=default elapsed_ms=541 stage_ms=541 handled=False
+2026-06-06 16:43:18,060 INFO orange_gateway gateway.session.ensure trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=640 stage_ms=98
+2026-06-06 16:43:18,103 INFO orange_gateway gateway.audit.create trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=684 stage_ms=43 input_id=1a8dcc91-b1f7-45a2-90b9-b305111d0f55
+2026-06-06 16:43:18,103 INFO orange_gateway gateway.input.chat_message trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=tui chars=2 preview='hi'
+2026-06-06 16:43:18,103 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 16:43:18,104 INFO orange_gateway gateway.agent.stream_start trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=684
+2026-06-06 16:43:18,104 INFO orange_gateway gateway.agent.http_start trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 16:43:20,448 INFO orange_gateway gateway.agent.http_headers trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2343 status_code=200
+2026-06-06 16:43:20,448 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2344 event=error
+2026-06-06 16:43:20,448 INFO orange_gateway gateway.agent.http_event trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2344 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 16:43:20,448 INFO orange_gateway gateway.agent.first_event trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3029 stage_ms=2344 event=error
+2026-06-06 16:43:20,448 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=3029 keys=['message', 'session_id', 'trace_id']
+2026-06-06 16:43:20,448 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 16:43:20,449 INFO orange_gateway gateway.output.error trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3029
+2026-06-06 16:43:20,483 INFO orange_gateway gateway.agent.http_done trace_id=oc-aec95ce4-33a0-42c5-b7dd-0709391479c5 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2378
+2026-06-06 16:44:56,943 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 16:45:08,658 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=default elapsed_ms=9341 stage_ms=9341 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 16:45:08,659 INFO orange_gateway gateway.command.checked trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=default user_id=default elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 16:45:08,768 INFO orange_gateway gateway.session.ensure trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=109 stage_ms=109
+2026-06-06 16:45:08,812 INFO orange_gateway gateway.audit.create trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=153 stage_ms=43 input_id=088c6baf-140c-4d18-8629-16baf1c43c9a
+2026-06-06 16:45:08,812 INFO orange_gateway gateway.input.chat_message trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=tui chars=3 preview='阿罗哈'
+2026-06-06 16:45:08,813 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 16:45:08,813 INFO orange_gateway gateway.agent.stream_start trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=154
+2026-06-06 16:45:08,813 INFO orange_gateway gateway.agent.http_start trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 16:45:10,515 INFO orange_gateway gateway.agent.http_headers trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1701 status_code=200
+2026-06-06 16:45:10,515 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1702 event=error
+2026-06-06 16:45:10,515 INFO orange_gateway gateway.agent.http_event trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1702 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 16:45:10,515 INFO orange_gateway gateway.agent.first_event trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1856 stage_ms=1702 event=error
+2026-06-06 16:45:10,515 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=1856 keys=['message', 'session_id', 'trace_id']
+2026-06-06 16:45:10,515 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 16:45:10,516 INFO orange_gateway gateway.output.error trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1857
+2026-06-06 16:45:10,553 INFO orange_gateway gateway.agent.http_done trace_id=oc-1c79534f-0ed7-4e7d-87dc-1c8e73a21198 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1739
+2026-06-06 16:51:36,152 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 16:52:11,016 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 16:52:25,955 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 16:53:42,035 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=1 stage_ms=1 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 16:53:42,876 INFO orange_gateway gateway.command.checked trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=841 stage_ms=841 handled=False
+2026-06-06 16:53:42,991 INFO orange_gateway gateway.session.ensure trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=955 stage_ms=113
+2026-06-06 16:53:43,023 INFO orange_gateway gateway.audit.create trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=988 stage_ms=32 input_id=7f20e570-0485-49da-b6c5-fe196d2277cc
+2026-06-06 16:53:43,023 INFO orange_gateway gateway.input.chat_message trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=diag chars=2 preview='hi'
+2026-06-06 16:53:43,023 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 16:53:43,024 INFO orange_gateway gateway.agent.stream_start trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=988
+2026-06-06 16:53:43,024 INFO orange_gateway gateway.agent.http_start trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 16:53:43,122 ERROR orange_gateway gateway.agent.http_error trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=97
+Traceback (most recent call last):
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
+    yield
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_transports/default.py", line 394, in handle_async_request
+    resp = await self._pool.handle_async_request(req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 256, in handle_async_request
+    raise exc from None
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 236, in handle_async_request
+    response = await connection.handle_async_request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection.py", line 101, in handle_async_request
+    raise exc
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection.py", line 78, in handle_async_request
+    stream = await self._connect(request)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection.py", line 124, in _connect
+    stream = await self._network_backend.connect_tcp(**kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_backends/auto.py", line 31, in connect_tcp
+    return await self._backend.connect_tcp(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_backends/anyio.py", line 113, in connect_tcp
+    with map_exceptions(exc_map):
+         ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_exceptions.py", line 14, in map_exceptions
+    raise to_exc(exc) from exc
+httpcore.ConnectError: All connection attempts failed
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-gateway/src/orange_gateway/agent_client.py", line 83, in stream_agent_events
+    async with client.stream("POST", stream_url, json=payload) as response:
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/contextlib.py", line 210, in __aenter__
+    return await anext(self.gen)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1583, in stream
+    response = await self.send(
+               ^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1629, in send
+    response = await self._send_handling_auth(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1657, in _send_handling_auth
+    response = await self._send_handling_redirects(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1694, in _send_handling_redirects
+    response = await self._send_single_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1730, in _send_single_request
+    response = await transport.handle_async_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_transports/default.py", line 393, in handle_async_request
+    with map_httpcore_exceptions():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_transports/default.py", line 118, in map_httpcore_exceptions
+    raise mapped_exc(message) from exc
+httpx.ConnectError: All connection attempts failed
+2026-06-06 16:53:43,164 ERROR orange_gateway gateway.output.error trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=1128
+Traceback (most recent call last):
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_transports/default.py", line 101, in map_httpcore_exceptions
+    yield
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_transports/default.py", line 394, in handle_async_request
+    resp = await self._pool.handle_async_request(req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 256, in handle_async_request
+    raise exc from None
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection_pool.py", line 236, in handle_async_request
+    response = await connection.handle_async_request(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection.py", line 101, in handle_async_request
+    raise exc
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection.py", line 78, in handle_async_request
+    stream = await self._connect(request)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_async/connection.py", line 124, in _connect
+    stream = await self._network_backend.connect_tcp(**kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_backends/auto.py", line 31, in connect_tcp
+    return await self._backend.connect_tcp(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_backends/anyio.py", line 113, in connect_tcp
+    with map_exceptions(exc_map):
+         ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpcore/_exceptions.py", line 14, in map_exceptions
+    raise to_exc(exc) from exc
+httpcore.ConnectError: All connection attempts failed
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-gateway/src/orange_gateway/agent_client.py", line 83, in stream_agent_events
+    async with client.stream("POST", stream_url, json=payload) as response:
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/contextlib.py", line 210, in __aenter__
+    return await anext(self.gen)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1583, in stream
+    response = await self.send(
+               ^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1629, in send
+    response = await self._send_handling_auth(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1657, in _send_handling_auth
+    response = await self._send_handling_redirects(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1694, in _send_handling_redirects
+    response = await self._send_single_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_client.py", line 1730, in _send_single_request
+    response = await transport.handle_async_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_transports/default.py", line 393, in handle_async_request
+    with map_httpcore_exceptions():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/anaconda3/envs/agent/lib/python3.12/contextlib.py", line 158, in __exit__
+    self.gen.throw(value)
+  File "/opt/anaconda3/envs/agent/lib/python3.12/site-packages/httpx/_transports/default.py", line 118, in map_httpcore_exceptions
+    raise mapped_exc(message) from exc
+httpx.ConnectError: All connection attempts failed
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-gateway/src/orange_gateway/app.py", line 475, in websocket_chat
+    async for event_name, event_data in app.state.agent_streamer(
+  File "/Users/licheng/Downloads/ai/orange-claw2/orange-gateway/src/orange_gateway/agent_client.py", line 168, in stream_agent_events
+    raise AgentStreamError(f"Agent stream request failed: {exc}") from exc
+orange_gateway.agent_client.AgentStreamError: Agent stream request failed: All connection attempts failed
+2026-06-06 16:53:43,166 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-diag-old-e7dfe6a8 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 16:53:43,167 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 17:06:40,787 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=1 stage_ms=1 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 17:06:40,787 INFO orange_gateway gateway.command.checked trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 17:06:41,168 INFO orange_gateway gateway.session.ensure trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=381 stage_ms=380
+2026-06-06 17:06:41,228 INFO orange_gateway gateway.audit.create trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=441 stage_ms=59 input_id=8f23b44c-53db-48f0-bd6f-3de487128754
+2026-06-06 17:06:41,228 INFO orange_gateway gateway.input.chat_message trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=diag chars=2 preview='hi'
+2026-06-06 17:06:41,228 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 17:06:41,229 INFO orange_gateway gateway.agent.stream_start trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=441
+2026-06-06 17:06:41,229 INFO orange_gateway gateway.agent.http_start trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 17:06:44,314 INFO orange_gateway gateway.agent.http_headers trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3085 status_code=200
+2026-06-06 17:09:16,060 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-diag-new-e1c9f380 session_id=diag-session-affd73a8 elapsed_ms=1 stage_ms=1 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 17:09:16,061 INFO orange_gateway gateway.command.checked trace_id=oc-diag-new-e1c9f380 session_id=diag-session-affd73a8 user_id=default elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 17:09:16,151 INFO orange_gateway gateway.session.ensure trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=90 stage_ms=89
+2026-06-06 17:09:16,191 INFO orange_gateway gateway.audit.create trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=130 stage_ms=39 input_id=a21098a7-c802-4c7c-a682-7ea708bfadc9
+2026-06-06 17:09:16,191 INFO orange_gateway gateway.input.chat_message trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=diag chars=2 preview='hi'
+2026-06-06 17:09:16,191 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 17:09:16,192 INFO orange_gateway gateway.agent.stream_start trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=131
+2026-06-06 17:09:16,192 INFO orange_gateway gateway.agent.http_start trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 17:09:16,243 INFO orange_gateway gateway.agent.http_headers trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=50 status_code=200
+2026-06-06 17:12:42,414 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 17:17:05,047 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=468847 event=done
+2026-06-06 17:17:05,047 INFO orange_gateway gateway.agent.http_event trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=468847 event=done keys=['session_id', 'trace_id']
+2026-06-06 17:17:05,048 INFO orange_gateway gateway.agent.first_event trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=468978 stage_ms=468847 event=done
+2026-06-06 17:17:05,048 INFO orange_gateway gateway.input.agent_event event=done trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=468979 keys=['session_id', 'trace_id']
+2026-06-06 17:17:05,048 INFO orange_gateway gateway.output.websocket type=chat.done trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 17:17:05,048 INFO orange_gateway gateway.output.done trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=468979 result_chars=0
+2026-06-06 17:17:11,259 INFO orange_gateway gateway.agent.http_done trace_id=oc-diag-new-e1c9f380 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=475058
+2026-06-06 17:17:11,259 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 17:19:50,503 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=789261 event=error
+2026-06-06 17:19:50,503 INFO orange_gateway gateway.agent.http_event trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=789261 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 17:19:50,503 INFO orange_gateway gateway.agent.first_event trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=789703 stage_ms=789261 event=error
+2026-06-06 17:19:50,503 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=789703 keys=['message', 'session_id', 'trace_id']
+2026-06-06 17:19:50,503 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 17:19:50,504 INFO orange_gateway gateway.output.error trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=789704
+2026-06-06 17:19:50,540 INFO orange_gateway gateway.agent.http_done trace_id=oc-diag-old-673c8063 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=789298
+2026-06-06 17:19:50,540 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 17:34:21,374 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 17:34:47,772 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=default elapsed_ms=21088 stage_ms=21088 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 17:34:48,305 INFO orange_gateway gateway.command.checked trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=default user_id=default elapsed_ms=532 stage_ms=532 handled=False
+2026-06-06 17:34:48,424 INFO orange_gateway gateway.session.ensure trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=652 stage_ms=119
+2026-06-06 17:34:48,474 INFO orange_gateway gateway.audit.create trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=702 stage_ms=50 input_id=2b7419bc-77d2-439a-8d60-7cf68ba14f01
+2026-06-06 17:34:48,475 INFO orange_gateway gateway.input.chat_message trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=tui chars=12 preview='兄弟,以后叫我大橙子爸爸'
+2026-06-06 17:34:48,475 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 17:34:48,475 INFO orange_gateway gateway.agent.stream_start trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=702
+2026-06-06 17:34:48,475 INFO orange_gateway gateway.agent.http_start trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 17:34:50,926 INFO orange_gateway gateway.agent.http_headers trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2451 status_code=200
+2026-06-06 17:47:52,961 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=784510 event=error
+2026-06-06 17:47:52,961 INFO orange_gateway gateway.agent.http_event trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=784510 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 17:47:52,962 INFO orange_gateway gateway.agent.first_event trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=785213 stage_ms=784510 event=error
+2026-06-06 17:47:52,962 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=785213 keys=['message', 'session_id', 'trace_id']
+2026-06-06 17:47:52,962 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 17:47:52,962 INFO orange_gateway gateway.output.error trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=785213
+2026-06-06 17:47:52,991 INFO orange_gateway gateway.agent.http_done trace_id=oc-1f8991b3-42d6-4292-94cf-c022d050fd45 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=784540
+2026-06-06 17:47:52,992 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=default elapsed_ms=0 stage_ms=0 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 17:47:52,992 INFO orange_gateway gateway.command.checked trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=default user_id=default elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 17:47:53,092 INFO orange_gateway gateway.session.ensure trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=99 stage_ms=99
+2026-06-06 17:47:53,121 INFO orange_gateway gateway.audit.create trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=129 stage_ms=29 input_id=9d56ea85-98f4-4cf1-8ef5-47d667a6b76d
+2026-06-06 17:47:53,121 INFO orange_gateway gateway.input.chat_message trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=tui chars=2 preview='你好'
+2026-06-06 17:47:53,121 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 17:47:53,122 INFO orange_gateway gateway.agent.stream_start trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=129
+2026-06-06 17:47:53,122 INFO orange_gateway gateway.agent.http_start trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 17:47:53,171 INFO orange_gateway gateway.agent.http_headers trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=49 status_code=200
+2026-06-06 18:00:33,923 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=760800 event=error
+2026-06-06 18:00:33,924 INFO orange_gateway gateway.agent.http_event trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=760800 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 18:00:33,924 INFO orange_gateway gateway.agent.first_event trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=760930 stage_ms=760800 event=error
+2026-06-06 18:00:33,924 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=760930 keys=['message', 'session_id', 'trace_id']
+2026-06-06 18:00:33,924 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:00:33,924 INFO orange_gateway gateway.output.error trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=760931
+2026-06-06 18:00:33,955 INFO orange_gateway gateway.agent.http_done trace_id=oc-c7deb43e-a9f1-47c6-bc77-c282193adc53 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=760832
+2026-06-06 18:02:49,352 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 18:05:53,385 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 18:06:04,589 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=default elapsed_ms=5831 stage_ms=5831 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 18:06:05,095 INFO orange_gateway gateway.command.checked trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=default user_id=default elapsed_ms=505 stage_ms=505 handled=False
+2026-06-06 18:06:05,243 INFO orange_gateway gateway.session.ensure trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=653 stage_ms=147
+2026-06-06 18:06:05,273 INFO orange_gateway gateway.audit.create trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=683 stage_ms=29 input_id=e1db71c3-e98d-4322-9e83-32792ebab83e
+2026-06-06 18:06:05,273 INFO orange_gateway gateway.input.chat_message trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=tui chars=3 preview='你好啊'
+2026-06-06 18:06:05,273 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 18:06:05,273 INFO orange_gateway gateway.agent.stream_start trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=683
+2026-06-06 18:06:05,274 INFO orange_gateway gateway.agent.http_start trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 18:06:07,610 INFO orange_gateway gateway.agent.http_headers trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2336 status_code=200
+2026-06-06 18:06:07,610 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2336 event=error
+2026-06-06 18:06:07,610 INFO orange_gateway gateway.agent.http_event trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2336 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 18:06:07,611 INFO orange_gateway gateway.agent.first_event trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3021 stage_ms=2337 event=error
+2026-06-06 18:06:07,611 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=3021 keys=['message', 'session_id', 'trace_id']
+2026-06-06 18:06:07,611 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:06:07,611 INFO orange_gateway gateway.output.error trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3021
+2026-06-06 18:06:07,612 INFO orange_gateway gateway.agent.http_done trace_id=oc-0eb39c40-2578-4952-98c0-8ee268e8b46c session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2338
+2026-06-06 18:29:49,993 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 18:40:24,432 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 18:40:47,301 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=default elapsed_ms=17378 stage_ms=17378 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 18:40:48,376 INFO orange_gateway gateway.command.checked trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=default user_id=default elapsed_ms=1074 stage_ms=1074 handled=False
+2026-06-06 18:40:48,473 INFO orange_gateway gateway.session.ensure trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1171 stage_ms=96
+2026-06-06 18:40:48,504 INFO orange_gateway gateway.audit.create trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1202 stage_ms=31 input_id=e11077b7-54a9-4c5e-ad3a-4a65bd1eca24
+2026-06-06 18:40:48,504 INFO orange_gateway gateway.input.chat_message trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=tui chars=2 preview='你好'
+2026-06-06 18:40:48,504 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 18:40:48,505 INFO orange_gateway gateway.agent.stream_start trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=1203
+2026-06-06 18:40:48,505 INFO orange_gateway gateway.agent.http_start trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 18:40:51,091 INFO orange_gateway gateway.agent.http_headers trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=2585 status_code=200
+2026-06-06 18:41:03,505 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:41:18,507 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:41:33,508 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:41:48,510 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:42:03,512 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:42:18,513 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:42:33,515 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:42:48,516 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:42:51,632 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=123126 event=error
+2026-06-06 18:42:51,632 INFO orange_gateway gateway.agent.http_event trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=123126 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 18:42:51,632 INFO orange_gateway gateway.agent.first_event trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=124330 stage_ms=123127 event=error
+2026-06-06 18:42:51,633 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=124330 keys=['message', 'session_id', 'trace_id']
+2026-06-06 18:42:51,633 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:42:51,633 INFO orange_gateway gateway.output.error trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=124330
+2026-06-06 18:42:51,634 INFO orange_gateway gateway.agent.http_done trace_id=oc-ecabafd4-bac5-4e45-ae5a-e1e1a8ee2732 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=123127
+2026-06-06 18:52:20,356 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 18:57:25,902 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 18:57:57,304 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-diag-gateway-new-20260606-first-token session_id=diag-gateway-new-20260606-first-token elapsed_ms=2 stage_ms=2 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 18:57:58,065 INFO orange_gateway gateway.command.checked trace_id=oc-diag-gateway-new-20260606-first-token session_id=diag-gateway-new-20260606-first-token user_id=default elapsed_ms=760 stage_ms=760 handled=False
+2026-06-06 18:57:58,193 INFO orange_gateway gateway.session.ensure trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=887 stage_ms=127
+2026-06-06 18:57:58,218 INFO orange_gateway gateway.audit.create trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=913 stage_ms=25 input_id=61a36148-d986-4a44-be39-e3f2bb69a512
+2026-06-06 18:57:58,219 INFO orange_gateway gateway.input.chat_message trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=diag chars=2 preview='你好'
+2026-06-06 18:57:58,219 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 18:57:58,219 INFO orange_gateway gateway.agent.stream_start trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=914
+2026-06-06 18:57:58,219 INFO orange_gateway gateway.agent.http_start trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 18:57:58,313 INFO orange_gateway gateway.agent.http_headers trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=93 status_code=200
+2026-06-06 18:58:13,221 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:58:28,222 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:58:43,223 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:58:58,224 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:59:13,225 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:59:28,226 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:59:43,227 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:59:58,228 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:59:58,787 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=120565 event=error
+2026-06-06 18:59:58,788 INFO orange_gateway gateway.agent.http_event trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=120566 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 18:59:58,788 INFO orange_gateway gateway.agent.first_event trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=121481 stage_ms=120567 event=error
+2026-06-06 18:59:58,788 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=121481 keys=['message', 'session_id', 'trace_id']
+2026-06-06 18:59:58,789 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 18:59:58,789 INFO orange_gateway gateway.output.error trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=121482
+2026-06-06 18:59:58,790 INFO orange_gateway gateway.agent.http_done trace_id=oc-diag-gateway-new-20260606-first-token session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=120568
+2026-06-06 18:59:59,054 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 19:00:42,899 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token elapsed_ms=1 stage_ms=1 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 19:00:42,899 INFO orange_gateway gateway.command.checked trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 19:00:42,992 INFO orange_gateway gateway.session.ensure trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=92 stage_ms=92
+2026-06-06 19:00:43,020 INFO orange_gateway gateway.audit.create trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=120 stage_ms=27 input_id=fc6dd13c-eddc-4e7c-b6dd-3864b5e545e4
+2026-06-06 19:00:43,020 INFO orange_gateway gateway.input.chat_message trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token source=diag chars=2 preview='你好'
+2026-06-06 19:00:43,020 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token keys=['session_id', 'trace_id', 'type']
+2026-06-06 19:00:43,021 INFO orange_gateway gateway.agent.stream_start trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=121
+2026-06-06 19:00:43,021 INFO orange_gateway gateway.agent.http_start trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 19:00:43,070 INFO orange_gateway gateway.agent.http_headers trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=48 status_code=200
+2026-06-06 19:00:48,877 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=5856 event=error
+2026-06-06 19:00:48,878 INFO orange_gateway gateway.agent.http_event trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=5856 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 19:00:48,878 INFO orange_gateway gateway.agent.first_event trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=5978 stage_ms=5857 event=error
+2026-06-06 19:00:48,878 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token elapsed_ms=5978 keys=['message', 'session_id', 'trace_id']
+2026-06-06 19:00:48,878 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:00:48,878 INFO orange_gateway gateway.output.error trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=5979
+2026-06-06 19:00:48,879 INFO orange_gateway gateway.agent.http_done trace_id=oc-diag-gateway-actual-new-20260606-first-token session_id=diag-gateway-actual-new-20260606-first-token user_id=diag-user-20260606-first-token elapsed_ms=5858
+2026-06-06 19:00:48,920 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 19:40:08,039 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 19:40:16,403 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=default elapsed_ms=4222 stage_ms=4222 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 19:40:17,131 INFO orange_gateway gateway.command.checked trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=default user_id=default elapsed_ms=727 stage_ms=727 handled=False
+2026-06-06 19:40:19,461 INFO orange_gateway gateway.session.ensure trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3056 stage_ms=2329
+2026-06-06 19:40:19,876 INFO orange_gateway gateway.audit.create trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3472 stage_ms=415 input_id=d074f866-eb22-4f12-856f-488ca8351b52
+2026-06-06 19:40:19,876 INFO orange_gateway gateway.input.chat_message trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=tui chars=5 preview='hello'
+2026-06-06 19:40:19,876 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 19:40:19,877 INFO orange_gateway gateway.agent.stream_start trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3473
+2026-06-06 19:40:19,877 INFO orange_gateway gateway.agent.http_start trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 19:40:23,091 INFO orange_gateway gateway.agent.http_headers trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=3213 status_code=200
+2026-06-06 19:40:34,878 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:40:49,878 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:41:04,879 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:41:19,880 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:41:34,882 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:41:49,883 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:42:04,884 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:42:19,885 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:42:24,021 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=124144 event=error
+2026-06-06 19:42:24,021 INFO orange_gateway gateway.agent.http_event trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=124144 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 19:42:24,021 INFO orange_gateway gateway.agent.first_event trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=127618 stage_ms=124145 event=error
+2026-06-06 19:42:24,022 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=127618 keys=['message', 'session_id', 'trace_id']
+2026-06-06 19:42:24,022 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:42:24,022 INFO orange_gateway gateway.output.error trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=127619
+2026-06-06 19:42:24,023 INFO orange_gateway gateway.agent.http_done trace_id=oc-dab32179-7868-4c97-99b9-8c337e3b7a88 session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=124146
+2026-06-06 19:53:10,920 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 19:58:50,953 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 19:59:06,146 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=default elapsed_ms=7946 stage_ms=7946 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 19:59:06,931 INFO orange_gateway gateway.command.checked trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=default user_id=default elapsed_ms=783 stage_ms=783 handled=False
+2026-06-06 19:59:07,072 INFO orange_gateway gateway.session.ensure trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=925 stage_ms=141
+2026-06-06 19:59:07,139 INFO orange_gateway gateway.audit.create trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=992 stage_ms=66 input_id=8a6bf70f-e81c-48fa-8f58-ac7ef07174f5
+2026-06-06 19:59:07,139 INFO orange_gateway gateway.input.chat_message trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default source=tui chars=3 preview='小橘子'
+2026-06-06 19:59:07,139 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['session_id', 'trace_id', 'type']
+2026-06-06 19:59:07,140 INFO orange_gateway gateway.agent.stream_start trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=993
+2026-06-06 19:59:07,140 INFO orange_gateway gateway.agent.http_start trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 19:59:11,486 INFO orange_gateway gateway.agent.http_headers trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=4346 status_code=200
+2026-06-06 19:59:22,140 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:59:37,141 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 19:59:52,142 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 20:00:07,142 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 20:00:22,143 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 20:00:37,143 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 20:00:52,144 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 20:01:07,146 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 20:01:13,468 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=126328 event=error
+2026-06-06 20:01:13,468 INFO orange_gateway gateway.agent.http_event trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=126328 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 20:01:13,468 INFO orange_gateway gateway.agent.first_event trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=127322 stage_ms=126329 event=error
+2026-06-06 20:01:13,469 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 elapsed_ms=127322 keys=['message', 'session_id', 'trace_id']
+2026-06-06 20:01:13,469 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 20:01:13,469 INFO orange_gateway gateway.output.error trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=127323
+2026-06-06 20:01:13,470 INFO orange_gateway gateway.agent.http_done trace_id=oc-40d1c254-f96d-4e89-ae6a-c9f4feafc50a session_id=5a4c20f2-9ac9-4c59-a643-852729af9e87 user_id=default elapsed_ms=126330
+2026-06-06 20:12:42,211 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 21:43:02,240 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 21:43:19,423 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-a119eb8a-68fd-491d-9100-70c097ef746f session_id=default elapsed_ms=12384 stage_ms=12384 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 21:43:21,909 INFO orange_gateway gateway.command.checked trace_id=oc-a119eb8a-68fd-491d-9100-70c097ef746f session_id=default user_id=default elapsed_ms=2486 stage_ms=2486 handled=True
+2026-06-06 21:43:22,689 INFO orange_gateway gateway.audit.create trace_id=oc-a119eb8a-68fd-491d-9100-70c097ef746f session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=3266 stage_ms=779 input_id=09b5fcd4-b64c-4959-9174-96b637f98c86
+2026-06-06 21:43:22,689 INFO orange_gateway gateway.output.websocket type=session.created trace_id=oc-a119eb8a-68fd-491d-9100-70c097ef746f session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type', 'user_id']
+2026-06-06 21:43:28,025 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=default elapsed_ms=5289 stage_ms=5289 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 21:43:28,025 INFO orange_gateway gateway.command.checked trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=default user_id=default elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 21:43:31,287 INFO orange_gateway gateway.session.ensure trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=3261 stage_ms=3261
+2026-06-06 21:43:31,758 INFO orange_gateway gateway.audit.create trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=3732 stage_ms=470 input_id=3250f3f6-632c-419b-88fc-f0719fddf227
+2026-06-06 21:43:31,758 INFO orange_gateway gateway.input.chat_message trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default source=tui chars=3 preview='大家好'
+2026-06-06 21:43:31,759 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type']
+2026-06-06 21:43:31,759 INFO orange_gateway gateway.agent.stream_start trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=3733
+2026-06-06 21:43:31,759 INFO orange_gateway gateway.agent.http_start trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 21:43:38,899 INFO orange_gateway gateway.agent.http_headers trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=7139 status_code=200
+2026-06-06 21:43:46,760 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,211 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22451 event=delta
+2026-06-06 21:43:54,211 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22451 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,211 INFO orange_gateway gateway.agent.first_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=26186 stage_ms=22452 event=delta
+2026-06-06 21:43:54,212 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26186 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,212 INFO orange_gateway gateway.agent.first_delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=26186 chars=2 preview='爸爸'
+2026-06-06 21:43:54,212 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,431 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22671 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,431 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26405 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,431 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,432 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22672 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,432 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26406 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,432 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,433 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22673 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,433 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26407 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,434 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,434 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22674 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,435 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26409 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,435 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,435 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22675 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,436 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26410 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,436 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,437 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22677 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,437 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26411 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,437 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,438 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22678 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,438 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26412 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,438 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:43:54,440 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=22680 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,441 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=26415 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:43:54,441 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:44:09,443 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:44:24,444 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:44:39,445 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:44:46,634 INFO orange_gateway gateway.agent.http_event trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=74873 event=done keys=['session_id', 'trace_id']
+2026-06-06 21:44:46,634 INFO orange_gateway gateway.input.agent_event event=done trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=78608 keys=['session_id', 'trace_id']
+2026-06-06 21:44:46,634 INFO orange_gateway gateway.output.websocket type=chat.done trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type']
+2026-06-06 21:44:46,635 INFO orange_gateway gateway.output.done trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=78608 result_chars=11
+2026-06-06 21:44:48,120 INFO orange_gateway gateway.agent.http_done trace_id=oc-3065fe6c-f6f0-4c15-a5fe-5752c8b6c7da session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=76360
+2026-06-06 21:45:27,218 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=default elapsed_ms=39097 stage_ms=39097 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 21:45:27,218 INFO orange_gateway gateway.command.checked trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=default user_id=default elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 21:45:29,666 INFO orange_gateway gateway.session.ensure trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=2448 stage_ms=2447
+2026-06-06 21:45:29,866 INFO orange_gateway gateway.audit.create trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=2647 stage_ms=199 input_id=0a9553e8-c5a3-4ffa-a534-c9789977b0e3
+2026-06-06 21:45:29,866 INFO orange_gateway gateway.input.chat_message trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default source=tui chars=8 preview='为什么叫我爸爸?'
+2026-06-06 21:45:29,866 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type']
+2026-06-06 21:45:29,867 INFO orange_gateway gateway.agent.stream_start trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=2648
+2026-06-06 21:45:29,867 INFO orange_gateway gateway.agent.http_start trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 21:45:29,918 INFO orange_gateway gateway.agent.http_headers trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=51 status_code=200
+2026-06-06 21:45:44,868 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:45:59,869 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:46:14,871 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:46:29,871 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:46:44,873 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:46:59,875 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:14,876 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:25,997 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116128 event=delta
+2026-06-06 21:47:25,997 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116128 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:25,997 INFO orange_gateway gateway.agent.first_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=118777 stage_ms=116129 event=delta
+2026-06-06 21:47:25,997 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=118777 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:25,997 INFO orange_gateway gateway.agent.first_delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=118778 chars=2 preview='因为'
+2026-06-06 21:47:25,997 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,092 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116223 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,092 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=118872 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,092 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,114 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116245 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,114 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=118894 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,114 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,139 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116271 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,140 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=118920 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,140 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,152 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116283 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,152 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=118932 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,152 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,195 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116327 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,196 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=118976 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,196 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,197 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116328 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,197 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=118978 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,197 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,217 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116348 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,217 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=118997 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,217 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,279 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116410 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,279 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119060 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,280 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,280 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116412 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,280 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119061 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,281 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,281 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116412 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,281 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119061 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,281 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,299 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116431 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,300 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119080 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,300 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,531 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116662 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,531 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119312 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,531 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,532 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116663 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,532 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119313 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,533 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,533 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116665 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,534 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119314 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,534 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,535 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116666 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,535 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119315 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,535 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,536 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116667 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,536 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119316 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,536 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,537 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116668 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,537 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119318 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,538 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,538 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116670 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,539 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119319 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,539 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,539 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116671 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,540 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119320 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,540 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,540 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116671 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,540 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119321 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,541 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,710 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116841 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,710 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119491 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,711 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,711 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116843 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,712 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119492 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,712 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,712 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116843 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,712 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119492 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,712 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,813 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116944 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,813 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119593 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,813 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,814 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116945 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,814 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119594 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,814 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,815 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116946 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,815 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119595 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,815 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,816 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116947 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,816 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119596 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,816 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,845 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116976 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,845 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119626 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,846 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,846 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116978 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,846 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119627 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,847 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,847 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116979 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,848 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119628 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,848 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,848 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116980 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,849 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119629 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,849 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,850 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116981 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,850 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119630 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,850 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,851 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116982 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,851 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119631 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,851 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,852 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116983 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,852 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119632 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,852 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,866 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=116997 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,866 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119646 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,866 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:26,959 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117090 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,959 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=119740 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:26,960 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,234 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117365 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,234 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120014 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,234 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,235 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117366 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,235 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120015 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,235 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,236 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117367 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,236 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120016 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,236 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,237 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117368 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,237 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120018 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,237 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,238 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117370 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,238 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120019 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,239 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,239 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117371 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,240 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120020 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,240 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,240 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117372 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,241 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120021 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,241 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,241 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117372 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,241 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120021 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,241 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,272 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117403 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,272 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120052 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,272 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,300 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117431 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,300 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120081 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,301 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,348 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117479 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,348 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120128 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,348 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,433 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117565 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,434 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120214 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,434 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,434 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117566 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,434 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120215 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,435 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,527 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117659 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,528 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120308 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,528 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,528 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117660 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,529 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120309 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,529 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,817 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117948 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,817 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120597 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,817 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,818 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117949 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,818 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120598 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,818 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,819 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117951 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,819 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120600 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,820 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,820 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117952 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,821 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120601 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,821 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:27,821 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=117952 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,821 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=120602 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:27,821 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:28,281 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=118412 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:28,281 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=121062 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:28,282 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:28,282 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=118413 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:28,282 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=121062 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:28,282 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:28,283 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=118414 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:28,283 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=121064 keys=['content', 'session_id', 'trace_id']
+2026-06-06 21:47:28,283 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:43,285 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:47:58,288 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:48:13,290 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:48:27,657 INFO orange_gateway gateway.agent.http_event trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=177788 event=done keys=['session_id', 'trace_id']
+2026-06-06 21:48:27,657 INFO orange_gateway gateway.input.agent_event event=done trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=180437 keys=['session_id', 'trace_id']
+2026-06-06 21:48:27,657 INFO orange_gateway gateway.output.websocket type=chat.done trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type']
+2026-06-06 21:48:27,658 INFO orange_gateway gateway.output.done trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=180437 result_chars=81
+2026-06-06 21:48:28,766 INFO orange_gateway gateway.agent.http_done trace_id=oc-7b028aba-408f-45dd-8ed7-0df54c0dcfea session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=178897
+2026-06-06 21:57:49,524 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=default elapsed_ms=560748 stage_ms=560748 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 21:57:49,525 INFO orange_gateway gateway.command.checked trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=default user_id=default elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 21:57:49,999 INFO orange_gateway gateway.session.ensure trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=474 stage_ms=474
+2026-06-06 21:57:50,030 INFO orange_gateway gateway.audit.create trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=505 stage_ms=30 input_id=e4dbc1bd-4fe8-49a9-a510-0f5938f0c89f
+2026-06-06 21:57:50,030 INFO orange_gateway gateway.input.chat_message trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default source=tui chars=10 preview='明天大兴天气怎么样?'
+2026-06-06 21:57:50,030 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type']
+2026-06-06 21:57:50,031 INFO orange_gateway gateway.agent.stream_start trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=505
+2026-06-06 21:57:50,031 INFO orange_gateway gateway.agent.http_start trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 21:57:50,081 INFO orange_gateway gateway.agent.http_headers trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=50 status_code=200
+2026-06-06 21:58:05,030 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:58:20,032 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:58:35,033 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:58:50,034 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:59:05,035 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:59:20,036 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:59:35,037 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:59:50,038 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:59:53,052 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=123020 event=error
+2026-06-06 21:59:53,052 INFO orange_gateway gateway.agent.http_event trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=123020 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 21:59:53,053 INFO orange_gateway gateway.agent.first_event trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=123526 stage_ms=123021 event=error
+2026-06-06 21:59:53,053 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=123527 keys=['message', 'session_id', 'trace_id']
+2026-06-06 21:59:53,053 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 21:59:53,053 INFO orange_gateway gateway.output.error trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=123527
+2026-06-06 21:59:53,054 INFO orange_gateway gateway.agent.http_done trace_id=oc-a9e218d5-15a3-4336-96f1-2019d68c108a session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=123021
+2026-06-06 22:40:37,401 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default
+2026-06-06 22:50:40,447 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081/
+2026-06-06 22:50:49,440 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=default elapsed_ms=4194 stage_ms=4194 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 22:50:50,405 INFO orange_gateway gateway.command.checked trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=default user_id=default elapsed_ms=964 stage_ms=964 handled=False
+2026-06-06 22:50:50,506 INFO orange_gateway gateway.session.ensure trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=1066 stage_ms=101
+2026-06-06 22:50:50,550 INFO orange_gateway gateway.audit.create trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=1109 stage_ms=42 input_id=c622b689-00f5-489b-9f9c-17f7e4cf744c
+2026-06-06 22:50:50,550 INFO orange_gateway gateway.input.chat_message trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default source=tui chars=2 preview='你好'
+2026-06-06 22:50:50,550 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type']
+2026-06-06 22:50:50,550 INFO orange_gateway gateway.agent.stream_start trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=1110
+2026-06-06 22:50:50,551 INFO orange_gateway gateway.agent.http_start trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 22:50:53,279 INFO orange_gateway gateway.agent.http_headers trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=2728 status_code=200
+2026-06-06 22:51:05,548 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:51:20,547 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:51:21,457 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=30910 event=delta
+2026-06-06 22:51:21,457 INFO orange_gateway gateway.agent.http_event trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=30910 event=delta keys=['content', 'session_id', 'trace_id']
+2026-06-06 22:51:21,458 INFO orange_gateway gateway.agent.first_event trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=32021 stage_ms=30911 event=delta
+2026-06-06 22:51:21,458 INFO orange_gateway gateway.input.agent_event event=delta trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=32021 keys=['content', 'session_id', 'trace_id']
+2026-06-06 22:51:21,458 INFO orange_gateway gateway.agent.first_delta trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=32022 chars=11 preview='你好，今天想聊点什么？'
+2026-06-06 22:51:21,458 INFO orange_gateway gateway.output.websocket type=chat.delta trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['content', 'session_id', 'trace_id', 'type']
+2026-06-06 22:51:28,823 INFO orange_gateway gateway.agent.http_event trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=38276 event=done keys=['session_id', 'trace_id']
+2026-06-06 22:51:28,823 INFO orange_gateway gateway.input.agent_event event=done trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=39387 keys=['session_id', 'trace_id']
+2026-06-06 22:51:28,824 INFO orange_gateway gateway.output.websocket type=chat.done trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type']
+2026-06-06 22:51:28,824 INFO orange_gateway gateway.output.done trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=39387 result_chars=11
+2026-06-06 22:51:28,903 INFO orange_gateway gateway.agent.http_done trace_id=oc-a5ab0bec-78eb-40a1-93f2-0449f0db79d7 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=38356
+2026-06-06 22:52:58,408 INFO orange_gateway gateway.input.websocket type=chat.message trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=default elapsed_ms=89504 stage_ms=89504 keys=['content', 'session_id', 'source', 'terminal', 'trace_id', 'type', 'user_id']
+2026-06-06 22:52:58,409 INFO orange_gateway gateway.command.checked trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=default user_id=default elapsed_ms=0 stage_ms=0 handled=False
+2026-06-06 22:52:58,503 INFO orange_gateway gateway.session.ensure trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=94 stage_ms=94
+2026-06-06 22:52:58,548 INFO orange_gateway gateway.audit.create trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=139 stage_ms=44 input_id=d183e127-f999-432d-a3fc-7bddcc14077b
+2026-06-06 22:52:58,549 INFO orange_gateway gateway.input.chat_message trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default source=tui chars=8 preview='明天天气怎么样?'
+2026-06-06 22:52:58,549 INFO orange_gateway gateway.output.websocket type=chat.started trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['session_id', 'trace_id', 'type']
+2026-06-06 22:52:58,549 INFO orange_gateway gateway.agent.stream_start trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=140
+2026-06-06 22:52:58,549 INFO orange_gateway gateway.agent.http_start trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default url=http://127.0.0.1:8081/v1/chat/stream
+2026-06-06 22:52:58,599 INFO orange_gateway gateway.agent.http_headers trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=49 status_code=200
+2026-06-06 22:53:13,550 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:53:28,551 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:53:41,773 INFO orange_gateway gateway.agent.http_first_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=43223 event=trace
+2026-06-06 22:53:41,773 INFO orange_gateway gateway.agent.http_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=43223 event=trace keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:53:41,773 INFO orange_gateway gateway.agent.first_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=43364 stage_ms=43224 event=trace
+2026-06-06 22:53:41,774 INFO orange_gateway gateway.input.agent_event event=trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=43364 keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:53:41,774 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:53:48,146 INFO orange_gateway gateway.agent.http_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=49596 event=trace keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:53:48,147 INFO orange_gateway gateway.input.agent_event event=trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=49737 keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:53:48,147 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:53:52,185 INFO orange_gateway gateway.agent.http_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=53635 event=trace keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:53:52,185 INFO orange_gateway gateway.input.agent_event event=trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=53776 keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:53:52,185 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:54:00,520 INFO orange_gateway gateway.agent.http_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=61970 event=trace keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:54:00,520 INFO orange_gateway gateway.input.agent_event event=trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=62111 keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:54:00,521 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:54:03,017 INFO orange_gateway gateway.agent.http_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=64467 event=trace keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:54:03,018 INFO orange_gateway gateway.input.agent_event event=trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=64608 keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:54:03,018 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:54:10,435 INFO orange_gateway gateway.agent.http_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=71885 event=trace keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:54:10,435 INFO orange_gateway gateway.input.agent_event event=trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=72025 keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:54:10,435 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:54:17,605 INFO orange_gateway gateway.agent.http_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=79054 event=trace keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:54:17,605 INFO orange_gateway gateway.input.agent_event event=trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=79195 keys=['kind', 'message', 'session_id', 'trace_id']
+2026-06-06 22:54:17,605 INFO orange_gateway gateway.output.websocket type=chat.trace trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['kind', 'message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:54:18,502 INFO orange_gateway gateway.agent.http_event trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=79952 event=error keys=['message', 'session_id', 'trace_id']
+2026-06-06 22:54:18,503 INFO orange_gateway gateway.input.agent_event event=error trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a elapsed_ms=80093 keys=['message', 'session_id', 'trace_id']
+2026-06-06 22:54:18,503 INFO orange_gateway gateway.output.websocket type=chat.error trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a keys=['message', 'session_id', 'trace_id', 'type']
+2026-06-06 22:54:18,503 INFO orange_gateway gateway.output.error trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=80093
+2026-06-06 22:54:18,504 INFO orange_gateway gateway.agent.http_done trace_id=oc-9a2d35ea-b736-426c-98e5-433de232b732 session_id=55e25a8e-cef1-4a10-8b4c-cb83c03bc28a user_id=default elapsed_ms=79954
+2026-06-07 00:21:02,578 INFO orange_gateway gateway.websocket.disconnect trace_id= session_id=default

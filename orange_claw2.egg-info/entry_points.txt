@@ -1,0 +1,4 @@
+[console_scripts]
+orange-agent = orange_agent.cli:main
+orange-gateway = orange_gateway.cli:main
+orange-tui = orange_tui.cli:main

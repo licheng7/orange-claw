@@ -1,0 +1,766 @@
+"""MongoDB-backed LangGraph store for Orange Agent long-term memory."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from datetime import UTC, datetime
+from typing import Any
+
+from langgraph.store.base import (
+    BaseStore,
+    GetOp,
+    Item,
+    ListNamespacesOp,
+    MatchCondition,
+    Op,
+    PutOp,
+    Result,
+    SearchItem,
+    SearchOp,
+)
+
+from orange_agent.short_term_memory import ShortTermTurn
+
+
+def user_memory_namespace(namespace_prefix: str, user_id: str) -> tuple[str, str, str]:
+    """Return the DeepAgents filesystem namespace for a user."""
+
+    return (namespace_prefix, user_id, "filesystem")
+
+
+class MongoMemoryStore(BaseStore):
+    """Persist LangGraph store items in MongoDB."""
+
+    def __init__(
+        self,
+        long_term_collection: Any,
+        compressed_collection: Any | None = None,
+        recent_profile_collection: Any | None = None,
+        short_term_turn_collection: Any | None = None,
+    ) -> None:
+        """Initialize indexes for long-term, compressed, profile, and turn collections."""
+
+        self._long_term_collection = long_term_collection
+        self._compressed_collection = (
+            compressed_collection if compressed_collection is not None else long_term_collection
+        )
+        self._recent_profile_collection = (
+            recent_profile_collection
+            if recent_profile_collection is not None
+            else long_term_collection
+        )
+        self._short_term_turn_collection = (
+            short_term_turn_collection
+            if short_term_turn_collection is not None
+            else long_term_collection
+        )
+        _ensure_namespace_key_unique_index(self._long_term_collection)
+        self._long_term_collection.create_index(
+            [("namespace", 1)],
+            name="namespace_lookup",
+        )
+        self._compressed_collection.create_index(
+            [("user_id", 1), ("session_id", 1), ("compressed_at", -1)],
+            name="compressed_memory_recent_lookup",
+        )
+        self._recent_profile_collection.create_index(
+            [("user_id", 1), ("session_id", 1), ("first_seen_at", 1)],
+            name="recent_profile_session_oldest_lookup",
+        )
+        self._recent_profile_collection.create_index(
+            [("user_id", 1), ("session_id", 1), ("category", 1), ("normalized_label", 1)],
+            unique=True,
+            name="recent_profile_identity_unique",
+        )
+        self._short_term_turn_collection.create_index(
+            [("user_id", 1), ("session_id", 1), ("created_at", -1)],
+            name="short_term_turn_recent_lookup",
+        )
+        self._short_term_turn_collection.create_index(
+            [("turn_id", 1)],
+            name="short_term_turn_id_lookup",
+        )
+
+    @classmethod
+    def from_config(cls, config: Any) -> MongoMemoryStore:
+        """Build a store from an AgentConfig memory.mongodb object."""
+
+        try:
+            from pymongo import MongoClient
+        except ImportError as exc:
+            raise RuntimeError("pymongo is required for MongoDB agent memory.") from exc
+
+        kwargs: dict[str, Any] = {
+            "host": config.host,
+            "port": config.port,
+            "authSource": config.auth_source,
+        }
+        if config.username is not None:
+            kwargs["username"] = config.username
+        if config.password is not None:
+            kwargs["password"] = config.password.get_secret_value()
+        client = MongoClient(**kwargs)
+        database = client[config.database]
+        return cls(
+            database[config.long_term_collection],
+            database[config.compressed_collection],
+            database[config.recent_profile_collection],
+            database["agent_short_term_turns"],
+        )
+
+    def batch(self, ops: Any) -> list[Result]:
+        return [self._execute_op(op) for op in ops]
+
+    async def abatch(self, ops: Any) -> list[Result]:
+        return await asyncio.to_thread(self.batch, list(ops))
+
+    def _execute_op(self, op: Op) -> Result:
+        if isinstance(op, GetOp):
+            return self._get(op)
+        if isinstance(op, PutOp):
+            return self._put(op)
+        if isinstance(op, SearchOp):
+            return self._search(op)
+        if isinstance(op, ListNamespacesOp):
+            return self._list_namespaces(op)
+        raise TypeError(f"Unsupported store operation: {type(op).__name__}")
+
+    def _get(self, op: GetOp) -> Item | None:
+        document = self._long_term_collection.find_one(
+            {"namespace_text": _namespace_text(op.namespace), "key": op.key}
+        )
+        return _document_to_item(document) if document else None
+
+    def _put(self, op: PutOp) -> None:
+        namespace_text = _namespace_text(op.namespace)
+        if op.value is None:
+            self._long_term_collection.delete_one({"namespace_text": namespace_text, "key": op.key})
+            return None
+
+        now = _utc_now()
+        existing = self._long_term_collection.find_one(
+            {"namespace_text": namespace_text, "key": op.key},
+            {"created_at": 1},
+        )
+        created_at = existing.get("created_at") if existing else now
+        self._long_term_collection.update_one(
+            {"namespace_text": namespace_text, "key": op.key},
+            {
+                "$set": {
+                    "namespace": list(op.namespace),
+                    "namespace_text": namespace_text,
+                    "key": op.key,
+                    "value": op.value,
+                    "created_at": created_at,
+                    "updated_at": now,
+                }
+            },
+            upsert=True,
+        )
+        return None
+
+    def _search(self, op: SearchOp) -> list[SearchItem]:
+        query: dict[str, Any] = {
+            "namespace_text": {"$regex": _namespace_prefix_regex(op.namespace_prefix)}
+        }
+        if op.filter:
+            query.update(_filter_query(op.filter))
+        cursor = (
+            self._long_term_collection.find(query)
+            .sort([("namespace_text", 1), ("key", 1)])
+            .skip(op.offset)
+            .limit(op.limit)
+        )
+        return [_document_to_search_item(document) for document in cursor]
+
+    def _list_namespaces(self, op: ListNamespacesOp) -> list[tuple[str, ...]]:
+        namespaces: set[tuple[str, ...]] = set()
+        for namespace in self._long_term_collection.distinct("namespace"):
+            if not isinstance(namespace, list):
+                continue
+            namespace_tuple = tuple(str(part) for part in namespace)
+            if _matches_namespace_conditions(namespace_tuple, op.match_conditions):
+                if op.max_depth is not None:
+                    namespace_tuple = namespace_tuple[: op.max_depth]
+                namespaces.add(namespace_tuple)
+        return sorted(namespaces)[op.offset : op.offset + op.limit]
+
+    def insert_compressed_memory(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        topic: str,
+        title: str,
+        keywords: list[str],
+        summary: str,
+        raw_turn_ids: list[str],
+        token_estimate: int,
+        vector_status: str,
+    ) -> str:
+        """Save a compressed topical memory document."""
+
+        now = _utc_now()
+        document = {
+            "kind": "compressed_topic_memory",
+            "user_id": user_id,
+            "session_id": session_id,
+            "topic": topic,
+            "title": title,
+            "keywords": keywords,
+            "summary": summary,
+            "raw_turn_ids": raw_turn_ids,
+            "token_estimate": token_estimate,
+            "compressed_at": now,
+            "vector_status": vector_status,
+        }
+        result = self._compressed_collection.insert_one(document)
+        return str(result.inserted_id)
+
+    def update_compressed_memory_vector_status(self, document_id: str, vector_status: str) -> None:
+        """Update vector write status for a compressed memory document."""
+
+        self._compressed_collection.update_one(
+            {"_id": _object_id(document_id)},
+            {"$set": {"vector_status": vector_status, "vector_updated_at": _utc_now()}},
+            upsert=False,
+        )
+
+    def recent_compressed_memories(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Return recent compressed memories for a user session in chronological order."""
+
+        if limit <= 0:
+            return []
+        cursor = (
+            self._compressed_collection.find(
+                {
+                    "kind": "compressed_topic_memory",
+                    "user_id": user_id,
+                    "session_id": session_id,
+                }
+            )
+            .sort([("compressed_at", -1)])
+            .limit(limit)
+        )
+        documents = [_compressed_memory_payload(document) for document in cursor]
+        documents.reverse()
+        return documents
+
+    async def arecent_compressed_memories(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Return recent compressed memories without blocking the event loop."""
+
+        return await asyncio.to_thread(
+            self.recent_compressed_memories,
+            user_id=user_id,
+            session_id=session_id,
+            limit=limit,
+        )
+
+    def insert_short_term_turn(self, turn: ShortTermTurn) -> str:
+        """Save one compacted short-term turn for Redis outage fallback reads."""
+
+        result = self._short_term_turn_collection.insert_one(_short_term_turn_document(turn))
+        return str(result.inserted_id)
+
+    async def ainsert_short_term_turn(self, turn: ShortTermTurn) -> str:
+        """Save one compacted short-term turn without blocking the event loop."""
+
+        return await asyncio.to_thread(self.insert_short_term_turn, turn)
+
+    def recent_short_term_turns(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Return recent compacted short-term turns in chronological order."""
+
+        if limit <= 0:
+            return []
+        cursor = (
+            self._short_term_turn_collection.find(
+                {
+                    "kind": "agent_short_term_turn",
+                    "user_id": user_id,
+                    "session_id": session_id,
+                }
+            )
+            .sort([("created_at", -1)])
+            .limit(limit)
+        )
+        turns = [_short_term_turn_payload(document) for document in cursor]
+        turns.reverse()
+        return turns
+
+    async def arecent_short_term_turns(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Return recent compacted short-term turns without blocking the event loop."""
+
+        return await asyncio.to_thread(
+            self.recent_short_term_turns,
+            user_id=user_id,
+            session_id=session_id,
+            limit=limit,
+        )
+
+    def keyword_search_compressed_memories(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        top_k: int,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search compressed topic memories for one user, optionally scoped to a session."""
+
+        if top_k <= 0:
+            return []
+        terms = _query_terms(query)
+        if not terms:
+            return []
+        field_clauses = []
+        for term in terms:
+            pattern = re.escape(term)
+            field_clauses.extend(
+                [
+                    {"topic": {"$regex": pattern, "$options": "i"}},
+                    {"title": {"$regex": pattern, "$options": "i"}},
+                    {"keywords": {"$regex": pattern, "$options": "i"}},
+                    {"summary": {"$regex": pattern, "$options": "i"}},
+                ]
+            )
+        query_filter = {
+            "kind": "compressed_topic_memory",
+            "user_id": user_id,
+            "$or": field_clauses,
+        }
+        if session_id is not None:
+            query_filter["session_id"] = session_id
+        cursor = self._compressed_collection.find(query_filter)
+        scored: list[dict[str, Any]] = []
+        for document in cursor:
+            score = _compressed_keyword_score(document, terms)
+            if score <= 0:
+                continue
+            payload = _compressed_memory_payload(document)
+            payload.update(
+                {
+                    "document_id": str(document.get("_id", "")),
+                    "user_id": str(document.get("user_id", "")),
+                    "session_id": str(document.get("session_id", "")),
+                    "score": score,
+                }
+            )
+            scored.append(payload)
+        scored.sort(
+            key=lambda item: (
+                float(item.get("score", 0)),
+                str(item.get("compressed_at", "")),
+            ),
+            reverse=True,
+        )
+        return scored[:top_k]
+
+    async def akeyword_search_compressed_memories(
+        self,
+        *,
+        user_id: str,
+        query: str,
+        top_k: int,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search compressed topic memories without blocking the event loop."""
+
+        return await asyncio.to_thread(
+            self.keyword_search_compressed_memories,
+            user_id=user_id,
+            query=query,
+            top_k=top_k,
+            session_id=session_id,
+        )
+
+    def upsert_recent_profile_items(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        items: list[dict[str, Any]],
+        max_items: int,
+    ) -> None:
+        """Upsert session-scoped recent profile items and prune oldest overflow."""
+
+        if max_items <= 0:
+            raise ValueError("max_items must be greater than 0.")
+        if not items:
+            return
+        now = _utc_now()
+        for item in items:
+            category = str(item.get("category", "")).strip()
+            label = str(item.get("label", "")).strip()
+            normalized_label = str(item.get("normalized_label", "")).strip()
+            if not category or not label or not normalized_label:
+                continue
+            query = {
+                "user_id": user_id,
+                "session_id": session_id,
+                "category": category,
+                "normalized_label": normalized_label,
+            }
+            existing = self._recent_profile_collection.find_one(query, {"first_seen_at": 1})
+            first_seen_at = existing.get("first_seen_at") if existing else now
+            document = {
+                "kind": "recent_profile_memory",
+                "user_id": user_id,
+                "session_id": session_id,
+                "category": category,
+                "normalized_label": normalized_label,
+                "label": label,
+                "details": _optional_text(item.get("details")),
+                "first_seen_at": first_seen_at,
+                "last_seen_at": now,
+                "source_turn_id": str(item.get("source_turn_id", "")).strip(),
+            }
+            self._recent_profile_collection.update_one(query, {"$set": document}, upsert=True)
+        self._prune_recent_profile_items(user_id, session_id, max_items)
+
+    async def aupsert_recent_profile_items(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        items: list[dict[str, Any]],
+        max_items: int,
+    ) -> None:
+        """Upsert recent profile items without blocking the event loop."""
+
+        await asyncio.to_thread(
+            self.upsert_recent_profile_items,
+            user_id=user_id,
+            session_id=session_id,
+            items=items,
+            max_items=max_items,
+        )
+
+    def recent_profile_items(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Return current session recent profile items in first-seen order."""
+
+        if limit <= 0:
+            return []
+        cursor = (
+            self._recent_profile_collection.find(
+                {
+                    "kind": "recent_profile_memory",
+                    "user_id": user_id,
+                    "session_id": session_id,
+                }
+            )
+            .sort([("first_seen_at", 1), ("category", 1), ("label", 1)])
+            .limit(limit)
+        )
+        return [_recent_profile_payload(document) for document in cursor]
+
+    async def arecent_profile_items(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Return recent profile items without blocking the event loop."""
+
+        return await asyncio.to_thread(
+            self.recent_profile_items,
+            user_id=user_id,
+            session_id=session_id,
+            limit=limit,
+        )
+
+    def _prune_recent_profile_items(
+        self,
+        user_id: str,
+        session_id: str,
+        max_items: int,
+    ) -> None:
+        """Delete oldest recent profile records beyond the configured session limit."""
+
+        cursor = self._recent_profile_collection.find(
+            {
+                "kind": "recent_profile_memory",
+                "user_id": user_id,
+                "session_id": session_id,
+            }
+        ).sort([("first_seen_at", 1)])
+        documents = list(cursor)
+        overflow = len(documents) - max_items
+        if overflow <= 0:
+            return
+        for document in documents[:overflow]:
+            document_id = document.get("_id")
+            if document_id is not None:
+                self._recent_profile_collection.delete_one({"_id": document_id})
+                continue
+            self._recent_profile_collection.delete_one(
+                {
+                    "user_id": user_id,
+                    "session_id": session_id,
+                    "category": document.get("category"),
+                    "normalized_label": document.get("normalized_label"),
+                }
+            )
+
+
+def _ensure_namespace_key_unique_index(collection: Any) -> None:
+    """Create a partial unique namespace/key index and migrate older full indexes."""
+
+    try:
+        _create_namespace_key_unique_index(collection)
+    except Exception as exc:
+        if not _is_index_options_conflict(exc):
+            raise
+        collection.drop_index("namespace_key_unique")
+        _create_namespace_key_unique_index(collection)
+
+
+def _create_namespace_key_unique_index(collection: Any) -> None:
+    """Create the namespace/key unique index only for LangGraph store documents."""
+
+    collection.create_index(
+        [("namespace_text", 1), ("key", 1)],
+        unique=True,
+        name="namespace_key_unique",
+        partialFilterExpression={
+            "namespace_text": {"$exists": True},
+            "key": {"$exists": True},
+        },
+    )
+
+
+def _is_index_options_conflict(exc: Exception) -> bool:
+    """Return whether Mongo rejected index creation because options differ."""
+
+    code = getattr(exc, "code", None)
+    if code in {85, 86}:
+        return True
+    message = str(exc)
+    return "IndexOptionsConflict" in message or "already exists with different options" in message
+
+
+def _document_to_item(document: dict[str, Any]) -> Item:
+    return Item(
+        namespace=tuple(document["namespace"]),
+        key=document["key"],
+        value=document["value"],
+        created_at=document["created_at"],
+        updated_at=document["updated_at"],
+    )
+
+
+def _document_to_search_item(document: dict[str, Any]) -> SearchItem:
+    return SearchItem(
+        namespace=tuple(document["namespace"]),
+        key=document["key"],
+        value=document["value"],
+        created_at=document["created_at"],
+        updated_at=document["updated_at"],
+    )
+
+
+def _compressed_memory_payload(document: dict[str, Any]) -> dict[str, Any]:
+    """Extract the compressed-memory fields used for runtime context injection."""
+
+    return {
+        "compressed_at": _json_safe_value(document.get("compressed_at", "")),
+        "topic": str(document.get("topic", "")),
+        "title": str(document.get("title", "")),
+        "keywords": [
+            str(keyword) for keyword in document.get("keywords", []) if str(keyword).strip()
+        ],
+        "summary": str(document.get("summary", "")),
+        "raw_turn_ids": [
+            str(turn_id) for turn_id in document.get("raw_turn_ids", []) if str(turn_id).strip()
+        ],
+    }
+
+
+def _short_term_turn_document(turn: ShortTermTurn) -> dict[str, Any]:
+    """Convert a compacted short-term turn to its persistent Mongo document shape."""
+
+    return {
+        "kind": "agent_short_term_turn",
+        "turn_id": turn.turn_id,
+        "user_id": turn.user_id,
+        "session_id": turn.session_id,
+        "created_at": turn.created_at,
+        "source": turn.source,
+        "user_message": turn.user_message,
+        "agent_message": turn.agent_message,
+        "tool_calls": [dict(tool_call) for tool_call in turn.tool_calls],
+    }
+
+
+def _short_term_turn_payload(document: dict[str, Any]) -> dict[str, Any]:
+    """Extract persisted short-term turn fields for runtime fallback context."""
+
+    return {
+        "turn_id": str(document.get("turn_id", "")),
+        "session_id": str(document.get("session_id", "")),
+        "user_id": str(document.get("user_id", "")),
+        "created_at": _json_safe_value(document.get("created_at", "")),
+        "source": str(document.get("source", "")),
+        "user_message": str(document.get("user_message", "")),
+        "agent_message": str(document.get("agent_message", "")),
+        "tool_calls": [
+            dict(tool_call) for tool_call in document.get("tool_calls", [])
+            if isinstance(tool_call, dict)
+        ],
+    }
+
+
+def _recent_profile_payload(document: dict[str, Any]) -> dict[str, Any]:
+    """Extract recent profile fields used for runtime context injection."""
+
+    return {
+        "category": str(document.get("category", "")),
+        "label": str(document.get("label", "")),
+        "details": _optional_text(document.get("details")),
+        "first_seen_at": _json_safe_value(document.get("first_seen_at", "")),
+        "last_seen_at": _json_safe_value(document.get("last_seen_at", "")),
+        "source_turn_id": str(document.get("source_turn_id", "")),
+    }
+
+
+def _optional_text(value: Any) -> str | None:
+    """Return stripped optional text, using None for blank values."""
+
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _query_terms(query: str) -> list[str]:
+    """Return deduplicated regex-safe keyword terms for compressed-memory search."""
+
+    terms: list[str] = []
+    for term in re.findall(r"[\w\u4e00-\u9fff]+", query.lower()):
+        if len(term) < 2 and not ("\u4e00" <= term <= "\u9fff"):
+            continue
+        if term not in terms:
+            terms.append(term)
+    return terms[:12]
+
+
+def _compressed_keyword_score(document: dict[str, Any], terms: list[str]) -> float:
+    """Score term hits across compressed-memory searchable fields."""
+
+    topic = str(document.get("topic", "")).lower()
+    title = str(document.get("title", "")).lower()
+    keywords = " ".join(str(keyword) for keyword in document.get("keywords", [])).lower()
+    summary = str(document.get("summary", "")).lower()
+    score = 0.0
+    for term in terms:
+        if term in topic:
+            score += 4
+        if term in title:
+            score += 3
+        if term in keywords:
+            score += 2
+        if term in summary:
+            score += 1
+    return score
+
+
+def _json_safe_value(value: Any) -> Any:
+    """Convert datetime values to ISO text while leaving scalar values intact."""
+
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _namespace_prefix_regex(namespace_prefix: tuple[str, ...]) -> str:
+    import re
+
+    if not namespace_prefix:
+        return "^"
+    prefix = re.escape(_namespace_text(namespace_prefix))
+    separator = re.escape("\x1f")
+    return f"^{prefix}($|{separator})"
+
+
+def _filter_query(filters: dict[str, Any]) -> dict[str, Any]:
+    query: dict[str, Any] = {}
+    for key, value in filters.items():
+        query[f"value.{key}"] = value
+    return query
+
+
+def _matches_namespace_conditions(
+    namespace: tuple[str, ...],
+    conditions: tuple[MatchCondition, ...] | None,
+) -> bool:
+    if not conditions:
+        return True
+    return all(_matches_namespace_condition(namespace, condition) for condition in conditions)
+
+
+def _matches_namespace_condition(namespace: tuple[str, ...], condition: MatchCondition) -> bool:
+    path = tuple(condition.path)
+    if condition.match_type == "prefix":
+        return _matches_parts(namespace[: len(path)], path)
+    if condition.match_type == "suffix":
+        return _matches_parts(namespace[-len(path) :], path)
+    return False
+
+
+def _matches_parts(values: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
+    if len(values) != len(pattern):
+        return False
+    return all(
+        expected == "*" or expected == actual
+        for actual, expected in zip(values, pattern, strict=True)
+    )
+
+
+def _namespace_text(namespace: tuple[str, ...]) -> str:
+    return "\x1f".join(namespace)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _object_id(document_id: str) -> Any:
+    try:
+        from bson import ObjectId
+    except ImportError:
+        return document_id
+    try:
+        return ObjectId(document_id)
+    except Exception:  # noqa: BLE001
+        return document_id

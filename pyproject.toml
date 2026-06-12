@@ -1,0 +1,84 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orange-claw2"
+version = "0.1.0"
+description = "Orange Agent monorepo skeleton with agent, gateway, and TUI packages."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "dashscope",
+    "deepagents",
+    "docx2txt",
+    "fastapi",
+    "httpx",
+    "kazoo",
+    "langchain-community",
+    "langchain-exa",
+    "langchain-openai",
+    "langchain-quickjs>=0.1.0",
+    "langchain-tavily",
+    "openpyxl",
+    "pydantic",
+    "pymilvus",
+    "pymongo",
+    "pypdf",
+    "python-docx",
+    "PyYAML",
+    "reportlab",
+    "RestrictedPython",
+    "redis",
+    "textual",
+    "typer",
+    "unstructured==0.16.25",
+    "uvicorn[standard]",
+    "websockets",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[project.scripts]
+orange-agent = "orange_agent.cli:main"
+orange-gateway = "orange_gateway.cli:main"
+gateway-scheduler-worker = "orange_gateway.scheduler_cli:main"
+orange-tui = "orange_tui.cli:main"
+
+[tool.setuptools]
+packages = [
+    "orange_agent",
+    "orange_agent.graph",
+    "orange_agent.graph.nodes",
+    "orange_agent.graph.nodes.compliance_review",
+    "orange_agent.graph.nodes.message_context_compose",
+    "orange_common",
+    "orange_gateway",
+    "orange_tui",
+]
+
+[tool.setuptools.package-dir]
+orange_agent = "orange-agent/src/orange_agent"
+orange_common = "orange-common/src/orange_common"
+orange_gateway = "orange-gateway/src/orange_gateway"
+orange_tui = "orange-tui/src/orange_tui"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [
+    "orange-agent/src",
+    "orange-common/src",
+    "orange-gateway/src",
+    "orange-tui/src",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
