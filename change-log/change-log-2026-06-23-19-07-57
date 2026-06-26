@@ -1,0 +1,1 @@
+Updated the main Gateway config and template to use authenticated MongoDB credentials (`orange` / `orange123`) so startup no longer hits anonymous index creation failures. Added a regression test that loads the published Gateway config and asserts the Mongo credentials remain present.

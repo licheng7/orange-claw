@@ -1,0 +1,7 @@
+更新 README、评测数据集和文档/评测测试。
+
+- 重写 README 快速开始、配置文件使用指南、架构、Gateway 评测和最近实现功能说明，覆盖 Agent/Gateway/TUI/Worker 部署入口、配置字段和当前数据流。
+- 新增 evals/smoke.jsonl，提供 3 条单轮 JSONL smoke eval case，覆盖架构职责、定时任务 worker 和 eval v1 合约。
+- 新增 README 文档 smoke 测试，防止部署、配置、架构、eval 和新功能说明缺失。
+- 扩展 Gateway eval 测试，校验 smoke eval 数据集可解析并可通过本地 fake Agent 执行器跑通。
+- 运行相关测试和 lint；全量 pytest 曾启动但运行过久且已有 1 个服务测试失败标记，已停止，未作为本次通过结果。

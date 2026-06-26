@@ -1,0 +1,2 @@
+Removed agent.default_user_id and enforced required runtime user_id across agent memory, heartbeat, and workspace routing.
+Updated agent config templates, README guidance, and regression tests.

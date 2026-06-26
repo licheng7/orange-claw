@@ -1,0 +1,6 @@
+Fix review findings for cancellation, runtime wait cleanup, and config fallback.
+
+- Forward accepted Kafka conversation cancel requests from the worker to the Agent cancel endpoint.
+- Add regression coverage for remote Agent cancellation and runtime cancel-wait task cleanup.
+- Reuse the shared default/template config fallback in logging setup.
+- Document local config overrides versus published config templates in README.

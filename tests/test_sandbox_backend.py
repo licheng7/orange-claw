@@ -1,11 +1,10 @@
 import os
-import platform
-import shutil
 import sys
 import threading
 import time
 from pathlib import Path
 
+import orange_agent.sandbox as sandbox_module
 import pytest
 from deepagents.backends.sandbox import SandboxBackendProtocol
 from orange_agent.agent import _user_sandbox_backend_factory
@@ -101,7 +100,7 @@ def test_user_sandbox_backend_factory_rejects_missing_user_id(tmp_path: Path) ->
     )
     backend_for_runtime = _user_sandbox_backend_factory(config, UserWorkspaceManager(tmp_path))
 
-    with pytest.raises(RuntimeError, match="Invalid user_id"):
+    with pytest.raises(RuntimeError, match="user_id is required for agent runtime operations"):
         backend_for_runtime(FakeRuntime(None))
 
 
@@ -118,21 +117,36 @@ def test_execute_rejects_scripts_outside_workspace(tmp_path: Path) -> None:
     assert relative_response.exit_code == 1
     assert "inside the sandbox workspace" in relative_response.output
     assert absolute_response.exit_code == 1
-    assert "inside the sandbox workspace" in absolute_response.output
+    assert "script path must stay inside the sandbox workspace" in absolute_response.output
 
 
-def test_execute_maps_virtual_absolute_python_script_to_workspace(tmp_path: Path) -> None:
+def test_execute_uses_host_absolute_python_script_inside_workspace(tmp_path: Path) -> None:
+    """Reuse host absolute script paths when they already live in the workspace."""
+
     pytest.importorskip("RestrictedPython")
-    script_dir = tmp_path / "log"
-    script_dir.mkdir()
-    script = script_dir / "bubble_sort.py"
+    script = tmp_path / "log" / "bubble_sort.py"
+    script.parent.mkdir()
     script.write_text("print('sorted from workspace')\n", encoding="utf-8")
     backend = _backend(tmp_path)
 
-    response = backend.execute("python /log/bubble_sort.py")
+    response = backend.execute(f"python {script}")
 
     assert response.exit_code == 0
     assert response.output == "sorted from workspace\n"
+
+
+def test_execute_maps_orange_workspace_python_script_to_workspace(tmp_path: Path) -> None:
+    """Resolve /orange_workspace as the stable virtual workspace root for scripts."""
+
+    pytest.importorskip("RestrictedPython")
+    script = tmp_path / "script.py"
+    script.write_text("print('hello from orange workspace')\n", encoding="utf-8")
+    backend = _backend(tmp_path)
+
+    response = backend.execute("python3 /orange_workspace/script.py")
+
+    assert response.exit_code == 0
+    assert response.output == "hello from orange workspace\n"
 
 
 def test_python_script_runs_in_separate_restricted_process(tmp_path: Path) -> None:
@@ -228,7 +242,6 @@ def test_execute_times_out_and_truncates_output(tmp_path: Path) -> None:
     "command",
     [
         "echo ok",
-        "python -c 'print(1)'",
         "printf 'a\\nb\\n' | tail -n 1",
         "echo created > created.txt && cat created.txt",
     ],
@@ -241,9 +254,19 @@ def test_shell_commands_run_with_operators_inside_workspace(
 
     response = backend.execute(command)
 
-    _skip_if_nested_macos_sandbox_is_unavailable(response)
     assert response.exit_code == 0
     assert response.output.strip().endswith(("ok", "b", "created"))
+
+
+def test_shell_inline_python_runs_after_middleware_approval(tmp_path: Path) -> None:
+    """The backend can execute inline Python once middleware approval has allowed it."""
+
+    backend = _backend(tmp_path)
+
+    response = backend.execute("python -c 'print(1)'")
+
+    assert response.exit_code == 0
+    assert response.output.strip() == "1"
 
 
 def test_shell_commands_can_modify_workspace_files(tmp_path: Path) -> None:
@@ -253,7 +276,6 @@ def test_shell_commands_can_modify_workspace_files(tmp_path: Path) -> None:
 
     response = backend.execute("mkdir dir && touch dir/created.txt && rm existing.txt")
 
-    _skip_if_nested_macos_sandbox_is_unavailable(response)
     assert response.exit_code == 0
     assert (tmp_path / "dir" / "created.txt").is_file()
     assert not existing.exists()
@@ -262,12 +284,12 @@ def test_shell_commands_can_modify_workspace_files(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        'rm -f "/joke.txt"',
-        'unlink "/joke.txt"',
-        'bash -c \'rm -f "/joke.txt"\'',
+        "rm -f {target}",
+        "unlink {target}",
+        "bash -c 'rm -f {target}'",
     ],
 )
-def test_shell_virtual_absolute_path_deletes_workspace_file(
+def test_shell_host_absolute_path_deletes_workspace_file(
     tmp_path: Path,
     command: str,
 ) -> None:
@@ -275,23 +297,75 @@ def test_shell_virtual_absolute_path_deletes_workspace_file(
     joke.write_text("old", encoding="utf-8")
     backend = _backend(tmp_path)
 
-    response = backend.execute(command)
+    response = backend.execute(command.format(target=str(joke)))
 
-    _skip_if_nested_macos_sandbox_is_unavailable(response)
     assert response.exit_code == 0
     assert not joke.exists()
 
 
-def test_shell_ls_virtual_root_lists_workspace(tmp_path: Path) -> None:
+def test_shell_ls_root_is_blocked(tmp_path: Path) -> None:
     (tmp_path / "joke.txt").write_text("old", encoding="utf-8")
     backend = _backend(tmp_path)
 
     response = backend.execute('ls "/"')
 
-    _skip_if_nested_macos_sandbox_is_unavailable(response)
+    assert response.exit_code != 0
+    assert "must stay inside the sandbox workspace" in response.output
+
+
+def test_shell_cd_orange_workspace_virtual_root(tmp_path: Path) -> None:
+    """Map cd /orange_workspace to the current user's real workspace directory."""
+
+    backend = _backend(tmp_path)
+
+    response = backend.execute("cd /orange_workspace && pwd")
+
     assert response.exit_code == 0
-    assert "joke.txt" in response.output
-    assert "Applications" not in response.output
+    assert response.output.strip() == str(tmp_path.resolve())
+
+
+def test_shell_maps_orange_workspace_paths_for_common_file_commands(tmp_path: Path) -> None:
+    """Apply virtual workspace mapping to common file command operands."""
+
+    backend = _backend(tmp_path)
+
+    response = backend.execute(
+        "mkdir -p /orange_workspace/a && "
+        "touch /orange_workspace/a/x && "
+        "ls /orange_workspace/a && "
+        "cat /orange_workspace/a/x"
+    )
+
+    assert response.exit_code == 0
+    assert "x" in response.output
+    assert (tmp_path / "a" / "x").is_file()
+
+
+def test_shell_nested_bash_maps_virtual_workspace_paths(tmp_path: Path) -> None:
+    """Source the shell prelude for bash -c so nested commands keep virtual mapping."""
+
+    (tmp_path / "nested.txt").write_text("ok", encoding="utf-8")
+    backend = _backend(tmp_path)
+
+    response = backend.execute("bash -c 'cd /orange_workspace && ls'")
+
+    assert response.exit_code == 0
+    assert "nested.txt" in response.output
+
+
+def test_shell_maps_key_value_path_arguments(tmp_path: Path) -> None:
+    """Rewrite KEY=/orange_workspace/... arguments for commands that accept path values."""
+
+    source = tmp_path / "input.txt"
+    source.write_text("copy me", encoding="utf-8")
+    backend = _backend(tmp_path)
+
+    response = backend.execute(
+        "dd if=/orange_workspace/input.txt of=/orange_workspace/output.txt"
+    )
+
+    assert response.exit_code == 0
+    assert (tmp_path / "output.txt").read_text(encoding="utf-8") == "copy me"
 
 
 @pytest.mark.parametrize(
@@ -315,7 +389,6 @@ def test_shell_commands_cannot_access_files_outside_workspace(
 
     response = backend.execute(command)
 
-    _skip_if_nested_macos_sandbox_is_unavailable(response)
     assert response.exit_code != 0
     assert outside.read_text(encoding="utf-8") == "outside"
 
@@ -343,8 +416,6 @@ def test_shell_timeout_and_output_truncation(tmp_path: Path) -> None:
     timeout_response = backend.execute("while true; do :; done", timeout=1)
     output_response = backend.execute("printf '%s' 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'")
 
-    _skip_if_nested_macos_sandbox_is_unavailable(timeout_response)
-    _skip_if_nested_macos_sandbox_is_unavailable(output_response)
     assert timeout_response.exit_code == 124
     assert "timed out" in timeout_response.output
     assert output_response.truncated
@@ -401,6 +472,37 @@ def test_python_execute_cancellation_terminates_process(tmp_path: Path) -> None:
         os.kill(child_pid, 0)
 
 
+def test_run_process_uses_fork_safe_launcher(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """Parent process starts the launcher with posix_spawn-friendly subprocess options."""
+
+    popen_calls = []
+
+    class FakeProcess:
+        def __init__(self, args, **kwargs) -> None:  # noqa: ANN001
+            self.returncode = 0
+            popen_calls.append((args, kwargs))
+
+        def communicate(self, timeout=None):  # noqa: ANN001
+            return "hello\n", ""
+
+        def poll(self):  # noqa: ANN001
+            return self.returncode
+
+    monkeypatch.setattr("orange_agent.sandbox.subprocess.Popen", FakeProcess)
+    backend = _backend(tmp_path)
+
+    response = backend._run_process(["echo", "hello"], timeout=5)
+
+    launcher = str(Path(sandbox_module.__file__).with_name("sandbox_process_runner.py"))
+    assert response.exit_code == 0
+    args, kwargs = popen_calls[0]
+    assert args[:2] == [sys.executable, launcher]
+    assert "--setsid" in args
+    assert kwargs["cwd"] is None
+    assert kwargs["start_new_session"] is False
+    assert kwargs["close_fds"] is False
+
+
 def test_shell_command_rejected_when_disabled(tmp_path: Path) -> None:
     backend = _backend(tmp_path, shell_enabled=False)
 
@@ -410,9 +512,10 @@ def test_shell_command_rejected_when_disabled(tmp_path: Path) -> None:
     assert "shell execution is disabled" in response.output
 
 
-def test_shell_command_rejected_without_isolation_backend(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
-    monkeypatch.setattr("orange_agent.sandbox.platform.system", lambda: "Linux")
-    backend = _backend(tmp_path)
+def test_shell_command_rejected_when_shell_isolation_disabled(tmp_path: Path) -> None:
+    """The disabled shell isolation mode keeps only Python/Deno script execution."""
+
+    backend = _backend(tmp_path, shell_isolation="disabled")
 
     response = backend.execute("echo ok")
 
@@ -420,56 +523,54 @@ def test_shell_command_rejected_without_isolation_backend(tmp_path: Path, monkey
     assert _SHELL_ISOLATION_ERROR in response.output
 
 
-def test_shell_args_use_sandbox_exec_profile_with_network_rule(tmp_path: Path) -> None:
+def test_shell_args_use_process_runner_without_sandbox_exec(tmp_path: Path) -> None:
+    """Shell commands use the configured shell directly and never sandbox-exec."""
+
     backend = _backend(
         tmp_path,
         shell_executable="/bin/sh",
         network_enabled=True,
     )
-    backend._sandbox_exec = "/usr/bin/sandbox-exec"
 
     args = backend._build_process_args("echo ok && touch created.txt")
 
-    assert args[:3] == ["/usr/bin/sandbox-exec", "-p", args[2]]
-    assert args[3:5] == ["/bin/sh", "-lc"]
-    assert args[5].endswith("echo ok && touch created.txt")
-    assert "__orange_map_path" in args[5]
-    assert 'rm() { __orange_map_and_run rm "$@"; }' in args[5]
-    assert 'unlink() { __orange_map_and_run unlink "$@"; }' in args[5]
-    assert 'rmdir() { __orange_map_and_run rmdir "$@"; }' in args[5]
-    assert 'chmod() { __orange_map_and_run chmod "$@"; }' in args[5]
-    assert 'tee() { __orange_map_and_run tee "$@"; }' in args[5]
-    assert 'truncate() { __orange_map_and_run truncate "$@"; }' in args[5]
-    assert 'bash() { __orange_shell_and_run bash "$@"; }' in args[5]
-    assert 'sh() { __orange_shell_and_run sh "$@"; }' in args[5]
-    assert 'zsh() { __orange_shell_and_run zsh "$@"; }' in args[5]
-    assert '. \\"$__orange_prelude_file\\"' in args[5]
-    assert 'ls() { __orange_map_and_run ls "$@"; }' in args[5]
-    assert f"__orange_workspace={tmp_path.resolve()}" in args[5]
-    assert f"__orange_tmp_dir={tmp_path.resolve() / '.orange-tmp'}" in args[5]
-    assert "/*) printf '%s/%s\\n' \"$__orange_workspace\" \"${1#/}\" ;;" in args[5]
-    assert f'(allow file-read* (subpath "{tmp_path.resolve()}"))' in args[2]
-    assert f'(allow file-read-metadata (subpath "{tmp_path.resolve()}"))' in args[2]
-    assert f'(allow file-write* (subpath "{tmp_path.resolve()}"))' in args[2]
-    assert f'(allow file-write-create (subpath "{tmp_path.resolve()}"))' in args[2]
-    assert f'(allow file-write-unlink (subpath "{tmp_path.resolve()}"))' in args[2]
-    assert f'(literal "{tmp_path.resolve().parent}")' in args[2]
-    assert '(allow file-write* (subpath "/usr/bin"))' not in args[2]
-    assert '(literal "/etc/passwd")' not in args[2]
-    assert "(allow network*)" in args[2]
+    assert args[:2] == ["/bin/sh", "-lc"]
+    assert args[2].endswith("echo ok && touch created.txt")
+    assert "sandbox-exec" not in args
+    assert "__orange_map_path" in args[2]
+    assert 'rm() { __orange_map_and_run rm "$@"; }' in args[2]
+    assert 'unlink() { __orange_map_and_run unlink "$@"; }' in args[2]
+    assert 'rmdir() { __orange_map_and_run rmdir "$@"; }' in args[2]
+    assert 'chmod() { __orange_map_and_run chmod "$@"; }' in args[2]
+    assert 'tee() { __orange_map_and_run tee "$@"; }' in args[2]
+    assert 'truncate() { __orange_map_and_run truncate "$@"; }' in args[2]
+    assert 'bash() { __orange_shell_and_run bash "$@"; }' in args[2]
+    assert 'sh() { __orange_shell_and_run sh "$@"; }' in args[2]
+    assert 'zsh() { __orange_shell_and_run zsh "$@"; }' in args[2]
+    assert '. \\"$__orange_prelude_file\\"' in args[2]
+    assert 'ls() { __orange_map_and_run ls "$@"; }' in args[2]
+    assert f"__orange_workspace={tmp_path.resolve()}" in args[2]
+    assert f"__orange_tmp_dir={tmp_path.resolve() / '.orange-tmp'}" in args[2]
+    assert "/*) printf '%s\\n' \"$1\" ;;" in args[2]
+    assert "__orange_append_mapped_arg" in args[2]
+    assert '"$__orange_key=$(__orange_map_path "$__orange_value")"' in args[2]
 
 
-def test_shell_args_omit_network_when_disabled(tmp_path: Path) -> None:
-    backend = _backend(
-        tmp_path,
-        shell_executable="/bin/sh",
-        network_enabled=False,
-    )
-    backend._sandbox_exec = "/usr/bin/sandbox-exec"
+def test_process_env_omits_sensitive_service_variables(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """Execute subprocesses receive a small environment without configured secrets."""
 
-    args = backend._build_process_args("echo ok")
+    monkeypatch.setenv("OPENAI_API_KEY", "secret")
+    monkeypatch.setenv("DATABASE_URL", "postgres://secret")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    backend = _backend(tmp_path)
 
-    assert "(allow network*)" not in args[2]
+    env = backend._build_process_env()
+
+    assert env["HOME"] == str(tmp_path.resolve())
+    assert env["TMPDIR"] == str(tmp_path.resolve() / ".orange-tmp")
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert "OPENAI_API_KEY" not in env
+    assert "DATABASE_URL" not in env
 
 
 def test_deno_args_map_virtual_absolute_path_to_workspace(tmp_path: Path) -> None:
@@ -483,14 +584,14 @@ def test_deno_args_map_virtual_absolute_path_to_workspace(tmp_path: Path) -> Non
         network_enabled=False,
     )
 
-    args = backend._build_process_args("deno run /scripts/main.ts")
+    args = backend._build_process_args("deno run /orange_workspace/main.ts")
 
     assert args == [
         "/usr/bin/deno",
         "run",
         f"--allow-read={tmp_path.resolve()}",
         f"--allow-write={tmp_path.resolve()}",
-        str(script.resolve()),
+        str((tmp_path / "main.ts").resolve()),
     ]
 
 
@@ -504,15 +605,21 @@ def test_deno_args_allow_network_by_default(tmp_path: Path) -> None:
     assert "--allow-net" in args
 
 
-def _skip_if_nested_macos_sandbox_is_unavailable(response) -> None:  # noqa: ANN001
-    """Skip real shell isolation assertions when this process cannot apply sandbox-exec."""
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 -c 'print(1)'",
+        "python3 script.py && rm x",
+        "deno run ../main.ts",
+    ],
+)
+def test_script_command_fast_lane_rejects_unsafe_shapes(tmp_path: Path, command: str) -> None:
+    """Sandbox script builders only accept single workspace script commands."""
 
-    if (
-        platform.system() == "Darwin"
-        and shutil.which("sandbox-exec") is not None
-        and (
-            "sandbox_apply: Operation not permitted" in response.output
-            or (response.exit_code == 71 and "sandbox-exe" in response.output)
-        )
-    ):
-        pytest.skip("sandbox-exec cannot be nested in this test environment")
+    (tmp_path / "script.py").write_text("print('ok')\n", encoding="utf-8")
+    backend = _backend(tmp_path, deno_executable="/usr/bin/deno", shell_enabled=False)
+
+    response = backend.execute(command)
+
+    assert response.exit_code == 1
+    assert "Error:" in response.output

@@ -1,0 +1,5 @@
+Gateway Kafka config update:
+- Added `gateway.conversation.kafka` config models in `orange_gateway.config`, including enable flag, host/port, four orchestration topics, and consumer group fields.
+- Implemented Kafka host fallback so `gateway.conversation.kafka.host` reuses `gateway.mongodb.host` when omitted or blank, aligning Kafka IP with MongoDB by default.
+- Updated `config/templates/orange-claw.yaml` with documented Kafka config entries for the conversation orchestration pipeline.
+- Added gateway config tests covering Kafka defaults, explicit Kafka overrides, MongoDB-host fallback, and invalid Kafka field validation.

@@ -1,0 +1,1 @@
+Fixed the scheduler worker cancellation regression test to raise the module’s CancelledError directly, avoiding a test-only NameError.

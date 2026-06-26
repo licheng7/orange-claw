@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orange-channel-web-ui
+spec:
+  replicas: __REPLICAS__
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orange-channel-web-ui
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: orange-channel-web-ui
+    spec:
+      containers:
+        - name: orange-channel-web-ui
+          image: __IMAGE__
+          imagePullPolicy: IfNotPresent
+          args:
+            - web-ui
+            - start
+            - --host
+            - 0.0.0.0
+            - --port
+            - "3000"
+            - --gateway-url
+            - http://orange-gateway:8080
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: __CPU_REQUEST__
+              memory: __MEMORY_REQUEST__
+            limits:
+              cpu: __CPU_LIMIT__
+              memory: __MEMORY_LIMIT__

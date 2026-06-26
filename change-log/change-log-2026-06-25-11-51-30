@@ -1,0 +1,7 @@
+本次变更：
+
+1. 扩展共享日志配置，支持 logging.level、logging.file_level、logging.console_level，并校验标准日志级别取值。
+2. 保持 logging.log_dir 旧配置兼容，未配置日志级别时默认使用 INFO。
+3. 将 Redis checkpoint 正常 start/end 诊断日志调整为 DEBUG，减少默认 INFO 日志噪音。
+4. 保持 Redis checkpoint error 日志为 ERROR，确保失败信息仍会在默认日志级别输出。
+5. 更新 orange-agent 配置与模板中的 logging 中文注释，说明日志级别用途和可选值。

@@ -1,0 +1,33 @@
+# 变更日志 2026-06-26-18-31-53
+
+## 背景
+
+排查 `log/2026-06-26/orange-agent/orange-agent.log` 中的报错，发现 `memory_route_gate`
+节点（节点5，记忆路由判断）多次出现 `openai.APITimeoutError: Request timed out.`，
+日志显示 `elapsed_ms=5047`，即卡满该节点的分类模型超时（原 5 秒）后触发兜底降级到
+`full_recall`（reason=`fallback_history_marker`）。根因是百炼（bailian）qwen3.7-max 接口
+当日整体偏慢，5 秒的分类超时过于激进，导致模型分类频繁失败、退化为规则兜底。
+
+## 变更内容
+
+将 `memory_route_gate` 节点的单次分类模型调用超时 `model_timeout_seconds`
+由 5 秒调整为 30 秒，给上游较慢时留出完成分类的余量，减少不必要的规则兜底。
+
+涉及三处（保持 dataclass 默认值与两份 YAML 一致）：
+
+- `orange-agent/src/orange_agent/config.py`：`MemoryRouteGateNodeConfig.model_timeout_seconds`
+  默认值 `5.0` → `30.0`。
+- `config/templates/orange-agent.yaml`：节点5 `model_timeout_seconds` `5` → `30`，
+  并在字段注释补充“超时后回退为确定性规则降级”。
+- `config/orange-agent.yaml`：节点5原未显式声明该字段（依赖默认值），现显式补上
+  `model_timeout_seconds: 30` 及对应注释。
+
+## 影响与说明
+
+- 该值仅限界分类 HTTP 调用本身，超时仍会安全回退到确定性规则降级，行为语义不变，
+  只是放宽了快速失败的时限。
+- 现有测试（`tests/test_graph_config.py`、`tests/test_memory_route_gate_node.py`、
+  `tests/test_attachment_parse_node.py`）均使用显式超时值，不依赖旧的 5.0 默认值，
+  不受本次改动影响。
+- 未改动 `memory_search` 工具内部两次串行 LLM（query rewrite 与相关性筛选）的延迟问题，
+  该项后续单独处理。

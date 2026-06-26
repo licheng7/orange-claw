@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import math
@@ -11,9 +10,22 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from orange_common import get_background_task_manager
 from pydantic import BaseModel
 
 from orange_agent.config import AgentConfig
+from orange_agent.llm_tasks.runner import (
+    LlmTaskContext,
+    LlmTaskInvocationError,
+    LlmTaskOptions,
+    LlmTaskRunner,
+)
+from orange_agent.prompts.memory import (
+    render_memory_compression_summary_prompt,
+    render_memory_compression_summary_repair_prompt,
+    render_memory_compression_topic_prompt,
+)
+from orange_agent.prompts.repair import render_json_repair_prompt
 
 logger = logging.getLogger("orange_agent")
 
@@ -116,7 +128,7 @@ class MemoryCompressor:
             1,
             math.floor(len(turns) * self._config.memory.short_term.topic_compression_rate),
         )
-        topic_drafts = self._topic_drafts(turns, max_topics)
+        topic_drafts = await self._topic_drafts(turns, max_topics)
         turn_by_id = {turn["turn_id"]: turn for turn in turns}
         for draft in topic_drafts:
             selected_turns = [
@@ -159,7 +171,7 @@ class MemoryCompressor:
                 vector_status=vector_status,
             )
 
-    def _topic_drafts(self, turns: list[dict[str, Any]], max_topics: int) -> list[TopicDraft]:
+    async def _topic_drafts(self, turns: list[dict[str, Any]], max_topics: int) -> list[TopicDraft]:
         """Ask for topic groupings, falling back to one conversation topic on JSON failure."""
 
         chat_model = self._chat_model
@@ -170,24 +182,30 @@ class MemoryCompressor:
             "max_topics": max_topics,
             "turns": [_topic_turn_payload(turn) for turn in turns],
         }
-        try:
-            parsed = _invoke_json(
-                chat_model,
-                _topic_prompt(max_topics, payload),
-            )
-            raw_topics = parsed.get("topics")
-            if not isinstance(raw_topics, list):
-                raise ValueError("Topic extraction response must contain a topics list.")
-        except Exception as exc:  # noqa: BLE001
+        result = await LlmTaskRunner(chat_model).ainvoke_json(
+            prompt=_topic_prompt(max_topics, payload),
+            options=LlmTaskOptions(
+                name="memory_compression_topics",
+                timeout_seconds=8,
+                retry_attempts=1,
+                repair_json=True,
+            ),
+            context=LlmTaskContext(
+                user_id=turns[0]["user_id"] if turns else "",
+                session_id=turns[0]["session_id"] if turns else "",
+            ),
+            validator=_validate_topic_response,
+            fallback=lambda exc: {"topics": []},
+        )
+        raw_topics = result.value.get("topics")
+        if result.used_fallback or not isinstance(raw_topics, list):
             logger.warning(
                 "agent.memory.compression.topic_fallback user_id=%s session_id=%s "
-                "turn_count=%s error_type=%s error=%s",
+                "turn_count=%s error_type=%s",
                 turns[0]["user_id"] if turns else "",
                 turns[0]["session_id"] if turns else "",
                 len(turns),
-                type(exc).__name__,
-                str(exc),
-                exc_info=True,
+                result.error_type or "",
             )
             return _fallback_topic_drafts(turns)
 
@@ -426,7 +444,14 @@ class MemoryCompressor:
             "keywords": draft.keywords,
             "summary": summary,
         }
-        asyncio.create_task(prediction_writer.generate_and_store(fact))
+        get_background_task_manager(
+            "orange-agent.successful-turn-background",
+            max_concurrency=2,
+            logger_name="orange_agent",
+        ).spawn(
+            lambda: prediction_writer.generate_and_store(fact),
+            name="memory-prediction-write",
+        )
 
 
 class MilvusMemoryVectorStore:
@@ -793,82 +818,21 @@ def _secret_value(value: Any) -> Any:
 
 
 def _invoke_json(chat_model: Any, prompt: str) -> dict[str, Any]:
-    """Invoke a chat model and parse a strict JSON object from common response shapes."""
+    """Invoke a chat model through the shared runner and return a parsed JSON object."""
 
     if chat_model is None:
         raise RuntimeError("Chat model is required for memory compression.")
-    response = chat_model.invoke(prompt)
-    diagnostics = _response_diagnostics(response)
     try:
-        content = _response_content(response)
-    except ValueError as exc:
+        return LlmTaskRunner(chat_model).invoke_json(
+            prompt=prompt,
+            options=LlmTaskOptions(name="memory_json", repair_json=True),
+            context=LlmTaskContext(),
+            validator=lambda parsed: parsed,
+        ).value
+    except LlmTaskInvocationError as exc:
         raise JSONInvocationError(
-            str(exc),
-            diagnostics={
-                **diagnostics,
-                "repair_attempted": False,
-                "repair_failed": False,
-            },
-        ) from exc
-    diagnostics["content_chars"] = len(content) if isinstance(content, str) else None
-    if not isinstance(content, str) or not content.strip():
-        raise JSONInvocationError(
-            "LLM response content must be non-empty text.",
-            diagnostics={
-                **diagnostics,
-                "repair_attempted": False,
-                "repair_failed": False,
-            },
-        )
-    try:
-        return _parse_json_object(content)
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        original_error = str(exc)
-
-    repair_response = chat_model.invoke(_json_repair_prompt(prompt, content))
-    repair_diagnostics = _response_diagnostics(repair_response)
-    try:
-        repair_content = _response_content(repair_response)
-    except ValueError as exc:
-        raise JSONInvocationError(
-            original_error,
-            diagnostics={
-                **diagnostics,
-                "repair_attempted": True,
-                "repair_failed": True,
-                "repair_response": {
-                    **repair_diagnostics,
-                    "error": str(exc),
-                },
-            },
-        ) from exc
-    repair_diagnostics["content_chars"] = (
-        len(repair_content) if isinstance(repair_content, str) else None
-    )
-    if not isinstance(repair_content, str) or not repair_content.strip():
-        raise JSONInvocationError(
-            original_error,
-            diagnostics={
-                **diagnostics,
-                "repair_attempted": True,
-                "repair_failed": True,
-                "repair_response": repair_diagnostics,
-            },
-        )
-    try:
-        return _parse_json_object(repair_content)
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise JSONInvocationError(
-            original_error,
-            diagnostics={
-                **diagnostics,
-                "repair_attempted": True,
-                "repair_failed": True,
-                "repair_response": {
-                    **repair_diagnostics,
-                    "error": str(exc),
-                },
-            },
+            exc.base_message,
+            diagnostics=exc.diagnostics,
         ) from exc
 
 
@@ -931,37 +895,25 @@ def _is_unsupported_response_format_error(error: Exception) -> bool:
 
 
 def _json_repair_prompt(original_prompt: str, invalid_response: str) -> str:
-    """Build the single repair prompt used after a non-empty invalid JSON response."""
+    """Return centralized JSON repair prompt text for legacy callers."""
 
-    capped_response = invalid_response[:_JSON_REPAIR_RESPONSE_LIMIT]
-    if len(invalid_response) > _JSON_REPAIR_RESPONSE_LIMIT:
-        capped_response += "\n...[truncated]"
-    return (
-        "The previous response was not valid JSON. Return only a valid JSON object "
-        "matching the original requested shape. Do not add explanation, markdown, "
-        "or code fences.\n\n"
-        "Original instruction:\n"
-        f"{original_prompt}\n\n"
-        "Invalid response:\n"
-        f"{capped_response}"
-    )
+    return render_json_repair_prompt(
+        original_prompt=original_prompt,
+        messages=None,
+        invalid_response=invalid_response,
+        response_limit=_JSON_REPAIR_RESPONSE_LIMIT,
+    ).text
 
 
 def _summary_repair_prompt(draft: TopicDraft, previous_output: str) -> str:
-    """Build the plain-text repair prompt for an invalid structured summary response."""
+    """Return centralized summary repair prompt text for legacy callers."""
 
-    capped_output = previous_output[:_SUMMARY_REPAIR_RESPONSE_LIMIT]
-    if len(previous_output) > _SUMMARY_REPAIR_RESPONSE_LIMIT:
-        capped_output += "\n...[truncated]"
-    return (
-        "The previous compression response could not be used as structured output. "
-        "Rewrite the previous response into a concise plain-text memory summary. "
-        "Do not return JSON, markdown fences, or explanations about formatting.\n\n"
-        f"Topic: {draft.topic}\n"
-        f"Title: {draft.title}\n\n"
-        "Previous model output:\n"
-        f"{capped_output}"
-    )
+    return render_memory_compression_summary_repair_prompt(
+        topic=draft.topic,
+        title=draft.title,
+        previous_output=previous_output,
+        response_limit=_SUMMARY_REPAIR_RESPONSE_LIMIT,
+    ).text
 
 
 def _structured_error_raw_content(error: Exception) -> str | None:
@@ -1171,12 +1123,9 @@ def _parse_json_object(content: str) -> dict[str, Any]:
 
 
 def _topic_prompt(max_topics: int, payload: dict[str, Any]) -> str:
-    return (
-        "Return strict JSON only. Identify conversation topics for the given turns. "
-        f"Use at most {max_topics} topics. Each topic must include topic, title, "
-        "keywords, and turn_ids. Payload:\n"
-        f"{json.dumps(payload, ensure_ascii=False)}"
-    )
+    """Return centralized memory topic grouping prompt text for legacy callers."""
+
+    return render_memory_compression_topic_prompt(max_topics, payload).text
 
 
 def _fallback_topic_drafts(turns: list[dict[str, Any]]) -> list[TopicDraft]:
@@ -1192,13 +1141,23 @@ def _fallback_topic_drafts(turns: list[dict[str, Any]]) -> list[TopicDraft]:
     ]
 
 
+def _validate_topic_response(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Validate topic extraction JSON before normalizing individual topic drafts."""
+
+    if not isinstance(parsed.get("topics"), list):
+        raise ValueError("Topic extraction response must contain a topics list.")
+    return parsed
+
+
 def _compression_prompt(draft: TopicDraft, target_tokens: int, source_text: str) -> str:
-    return (
-        "Return strict JSON only with a non-empty summary string. "
-        f"Compress the topic '{draft.title}' to about {target_tokens} tokens while "
-        "preserving user preferences, decisions, tasks, and durable facts.\n"
-        f"{source_text}"
-    )
+    """Return centralized topic summary compression prompt text for legacy callers."""
+
+    return render_memory_compression_summary_prompt(
+        topic=draft.topic,
+        title=draft.title,
+        target_tokens=target_tokens,
+        source_text=source_text,
+    ).text
 
 
 def _fallback_summary(

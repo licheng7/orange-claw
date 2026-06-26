@@ -1,0 +1,5 @@
+默认启用自定义 SubAgent registry。
+
+- 将 AgentSubAgentsConfig.enabled 默认值改为 true。
+- 将 config/orange-claw.yaml 与 config/templates/orange-claw.yaml 中的 agent.subagents.enabled 默认值改为 true，并更新注释说明 definitions 会注册到 DeepAgents task 工具。
+- 更新配置与构建测试，覆盖默认开启、无 definitions 时空注册，以及显式 false 关闭自定义 SubAgent registry 的回归场景。

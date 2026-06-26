@@ -1,0 +1,1 @@
+gateway-sw no longer calls Agent directly; scheduled tasks and pending onboarding normalization now route through Gateway internal ingress, CLI gateway_url wiring fixed, and tests updated.

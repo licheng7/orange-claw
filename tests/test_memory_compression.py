@@ -1279,11 +1279,20 @@ def test_memory_compressor_schedules_prediction_after_fact_vector_write(monkeypa
     prediction_writer = FakePredictionWriter()
     scheduled = []
 
-    def fake_create_task(coro):  # noqa: ANN001, ANN202
-        scheduled.append(coro)
-        return SimpleNamespace()
+    class FakeBackgroundManager:
+        """Capture scheduled prediction coroutines from the compressor."""
 
-    monkeypatch.setattr("orange_agent.memory_compression.asyncio.create_task", fake_create_task)
+        def spawn(self, factory, *, name: str):  # noqa: ANN001, ANN202
+            """Record the coroutine returned by the background task factory."""
+
+            _ = name
+            scheduled.append(factory())
+            return SimpleNamespace()
+
+    monkeypatch.setattr(
+        "orange_agent.memory_compression.get_background_task_manager",
+        lambda *args, **kwargs: FakeBackgroundManager(),  # noqa: ARG005
+    )
     compressor = MemoryCompressor(
         config=_config(
             memory={

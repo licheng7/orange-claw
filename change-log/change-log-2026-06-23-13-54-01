@@ -1,0 +1,5 @@
+# Change Log
+
+- 为 orange-agent、orange-gateway、orange-gateway/gateway-sw 和 orange-channel/web-ui 补齐独立 deploy 目录。
+- 新增各模块 Dockerfile、镜像构建脚本和 Kubernetes 部署清单。
+- 为 gateway scheduler worker 增补独立配置文件，便于单独部署。

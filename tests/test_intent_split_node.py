@@ -1,6 +1,7 @@
 import pytest
 from orange_agent.config import IntentSplitNodeConfig
 from orange_agent.graph.nodes.intent_split import INTENT_SPLIT_STATE_KEY, IntentSplitNode
+from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 
 
 class FakeSplitMessage:
@@ -190,6 +191,26 @@ async def test_intent_split_empty_input_returns_empty_result() -> None:
 
 
 @pytest.mark.asyncio
+async def test_intent_split_skips_when_memory_route_is_not_full_recall() -> None:
+    model = FakeSplitModel('[{"sub_intent":"不应调用"}]')
+    node = IntentSplitNode(_enabled_config(), model=model)
+
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "继续"}],
+            MEMORY_ROUTE_RESULT_STATE_KEY: {
+                "mode": "rewrite_only",
+                "reason": "test",
+                "confidence": 1.0,
+            },
+        }
+    )
+
+    assert result == {INTENT_SPLIT_STATE_KEY: []}
+    assert model.calls == []
+
+
+@pytest.mark.asyncio
 async def test_intent_split_falls_back_on_model_failure_or_bad_json() -> None:
     failing_node = IntentSplitNode(
         _enabled_config(),
@@ -239,6 +260,94 @@ async def test_intent_split_falls_back_to_rewrite_on_model_failure_or_bad_json()
             {"sub_intent": "rewritten hello", "keywords": [], "intent_type": "read"}
         ]
     }
+
+
+@pytest.mark.asyncio
+async def test_intent_split_parses_markdown_fenced_json() -> None:
+    model = FakeSplitModel(
+        '```json\n[{"sub_intent":"查天气","keywords":["天气"],"intent_type":"read"}]\n```'
+    )
+    node = IntentSplitNode(_enabled_config(), model=model)
+
+    result = await node({"messages": [{"role": "user", "content": "查天气"}]})
+
+    assert result == {
+        INTENT_SPLIT_STATE_KEY: [
+            {"sub_intent": "查天气", "keywords": ["天气"], "intent_type": "read"}
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_intent_split_parses_python_literal_response() -> None:
+    model = FakeSplitModel(
+        """[
+    {'sub_intent': '查天气', 'keywords': ['天气'], 'intent_type': 'read'}
+]"""
+    )
+    node = IntentSplitNode(_enabled_config(), model=model)
+
+    result = await node({"messages": [{"role": "user", "content": "查天气"}]})
+
+    assert result == {
+        INTENT_SPLIT_STATE_KEY: [
+            {"sub_intent": "查天气", "keywords": ["天气"], "intent_type": "read"}
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_intent_split_parses_bare_keys_response() -> None:
+    model = FakeSplitModel(
+        '[{sub_intent: "查天气", keywords: ["天气"], intent_type: "read"}]'
+    )
+    node = IntentSplitNode(_enabled_config(), model=model)
+
+    result = await node({"messages": [{"role": "user", "content": "查天气"}]})
+
+    assert result == {
+        INTENT_SPLIT_STATE_KEY: [
+            {"sub_intent": "查天气", "keywords": ["天气"], "intent_type": "read"}
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_intent_split_extracts_json_from_explanatory_text() -> None:
+    model = FakeSplitModel(
+        '下面是拆分结果：\n[{"sub_intent":"查天气","keywords":["天气"],"intent_type":"read"}]\n谢谢'
+    )
+    node = IntentSplitNode(_enabled_config(), model=model)
+
+    result = await node({"messages": [{"role": "user", "content": "查天气"}]})
+
+    assert result == {
+        INTENT_SPLIT_STATE_KEY: [
+            {"sub_intent": "查天气", "keywords": ["天气"], "intent_type": "read"}
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_intent_split_logs_compact_warning_for_unparseable_response(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("WARNING", logger="orange_agent")
+    model = FakeSplitModel("not json at all")
+    node = IntentSplitNode(_enabled_config(), model=model)
+
+    result = await node({"messages": [{"role": "user", "content": "查天气"}]})
+
+    assert result == {
+        INTENT_SPLIT_STATE_KEY: [
+            {"sub_intent": "查天气", "keywords": [], "intent_type": "read"}
+        ]
+    }
+    assert any(
+        "agent.graph.intent_split.parse_failed" in record.message for record in caplog.records
+    )
+    assert all(record.exc_info is None for record in caplog.records)
+    assert "Traceback" not in caplog.text
 
 
 @pytest.mark.asyncio

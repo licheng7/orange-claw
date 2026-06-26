@@ -1,0 +1,5 @@
+本次变更修复了 Gateway 心跳与调度任务中的 datetime 混用问题。
+
+1. 将共享的 duration 计算改为先把 naive datetime 按 UTC 归一化，再计算毫秒差值。
+2. 让 heartbeat 持久化改用共享 duration helper，去掉本地重复实现。
+3. 新增回归测试，覆盖 naive started_at 和 aware finished_at 的混合输入，确认不会再抛出 TypeError。

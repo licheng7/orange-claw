@@ -1,0 +1,5 @@
+本次变更:
+1. 收紧 DeepAgents 文件后端边界，只保留本地用户 workspace 作为文件工具可见范围。
+2. 移除 Mongo 长记忆和 skills 目录对 glob/grep/ls/read_file 的暴露，避免文件工具越界访问非 workspace 目录。
+3. 更新系统提示与长记忆上下文元数据，明确 /memories/ 是内部 Mongo key，不是文件路径。
+4. 补充并调整相关回归测试，验证 backend 不再携带 /memories/ 或 skills 路由。

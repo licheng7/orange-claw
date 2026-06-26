@@ -918,16 +918,36 @@ class PlainRedisCheckpointSaver(BaseCheckpointSaver[str]):
         """Return blob keys referenced by checkpoint channel versions."""
 
         blob_keys: set[str] = set()
-        for checkpoint_id in checkpoint_ids:
-            summary = self._load_checkpoint_summary(thread_id, checkpoint_ns, checkpoint_id)
-            if summary is None:
+        if not checkpoint_ids:
+            return blob_keys
+        keys = [
+            self._checkpoint_key(thread_id, checkpoint_ns, checkpoint_id)
+            for checkpoint_id in checkpoint_ids
+        ]
+        for record in self._pipeline_hgetall(keys):
+            versions = self._channel_versions_from_record(record)
+            if versions is None:
                 continue
-            _, versions = summary
             blob_keys.update(
                 self._blob_key(thread_id, checkpoint_ns, channel, version)
                 for channel, version in versions.items()
             )
         return blob_keys
+
+    def _channel_versions_from_record(self, record: dict[Any, Any]) -> ChannelVersions | None:
+        """Decode channel versions from a checkpoint hash, tolerating str/bytes field keys.
+
+        Returns None when the hash has no serialized checkpoint field. Used by the pipelined
+        prune path so blob-key discovery costs one round trip instead of per-checkpoint hgets.
+        """
+
+        checkpoint_record = record.get("checkpoint")
+        if checkpoint_record is None:
+            checkpoint_record = record.get(b"checkpoint")
+        if checkpoint_record is None:
+            return None
+        checkpoint = self.serde.loads_typed(_decode_typed(_to_text(checkpoint_record)))
+        return checkpoint.get("channel_versions", {})
 
     def _threads_key(self) -> str:
         """Return the set key containing all known thread IDs."""
@@ -1026,9 +1046,9 @@ def _log_checkpoint_start(
     metadata: dict[str, str],
     **fields: Any,
 ) -> None:
-    """Log a checkpoint operation start with safe scalar fields."""
+    """Log a checkpoint operation start at DEBUG with safe scalar fields."""
 
-    logger.info(
+    logger.debug(
         "checkpoint.%s.start thread_id=%s namespace=%s checkpoint_id=%s %s",
         operation,
         metadata["thread_id"],
@@ -1044,9 +1064,9 @@ def _log_checkpoint_end(
     metadata: dict[str, str],
     **fields: Any,
 ) -> None:
-    """Log a successful checkpoint operation with elapsed milliseconds."""
+    """Log a successful checkpoint operation at DEBUG with elapsed milliseconds."""
 
-    logger.info(
+    logger.debug(
         "checkpoint.%s.end thread_id=%s namespace=%s checkpoint_id=%s elapsed_ms=%.3f %s",
         operation,
         metadata["thread_id"],
@@ -1064,7 +1084,7 @@ def _log_checkpoint_error(
     exc: Exception,
     **fields: Any,
 ) -> None:
-    """Log a failed checkpoint operation and preserve the original exception."""
+    """Log a failed checkpoint operation at ERROR and preserve the exception."""
 
     logger.error(
         (

@@ -28,7 +28,7 @@ def run(
 ) -> None:
     """Create the agent or start its HTTP service with the selected provider."""
 
-    logger = setup_logging("orange-agent")
+    logger = setup_logging("orange-agent", config_path=config_path)
 
     config = load_agent_config(path=config_path, provider_name=provider)
     graph_config = load_graph_config(path=graph_config_path)
@@ -77,19 +77,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--provider",
         default="bailian",
-        help="Provider key under api_keys in config/orange-claw.yaml.",
+        help="Provider key under api_keys in config/orange-agent.yaml.",
     )
     parser.add_argument(
         "--config",
         default=None,
         type=Path,
-        help="Path to orange-claw.yaml. Defaults to the repository config.",
+        help="Path to orange-agent.yaml. Defaults to the repository config.",
     )
     parser.add_argument(
         "--graph-config",
         default=None,
         type=Path,
-        help="Path to graph-config.yaml. Defaults to the repository graph config.",
+        help="Path to graph settings. Defaults to the repository orange-agent.yaml.",
     )
     parser.add_argument(
         "--check",

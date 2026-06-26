@@ -1,0 +1,5 @@
+修复 Agent 启动找不到配置文件的问题。
+本次变更：
+1. Agent 配置加载支持 `config/orange-agent.yaml` 与旧的 `config/orange-claw.yaml` 回退。
+2. Graph 配置加载支持 `config/orange-agent.yaml` 与旧的 `config/graph-config.yaml` 回退。
+3. 增加配置路径兼容回归测试，避免后续启动再次断在旧配置文件名上。

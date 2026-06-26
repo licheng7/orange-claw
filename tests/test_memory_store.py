@@ -730,6 +730,66 @@ def test_mongo_memory_store_recent_profile_prunes_oldest_and_isolates_sessions()
     )[0]["label"] == "Other user"
 
 
+def test_mongo_memory_store_reflection_candidate_and_evaluation_persistence() -> None:
+    """Verify reflection rows are stored and queried through dedicated APIs."""
+
+    long_term_collection = FakeCollection()
+    compressed_collection = FakeCollection()
+    recent_profile_collection = FakeCollection()
+    short_term_turn_collection = FakeCollection()
+    reflection_candidate_collection = FakeCollection()
+    reflection_evaluation_collection = FakeCollection()
+    store = MongoMemoryStore(
+        long_term_collection,
+        compressed_collection,
+        recent_profile_collection,
+        short_term_turn_collection,
+        reflection_candidate_collection,
+        reflection_evaluation_collection,
+    )
+
+    store.upsert_reflection_candidate(
+        user_id="user-1",
+        session_id="session-1",
+        issue_type="tool_failure",
+        evidence="tool failed",
+        user_correction="fix it",
+        assistant_miss="missed retry",
+        trace_id="trace-1",
+        source_turn_ids=["turn-1"],
+        confidence=0.9,
+        memory_target="experience_rules",
+        expiry_at="2026-01-01T00:00:00+00:00",
+    )
+    store.record_reflection_evaluation(
+        {
+            "trace_id": "trace-1",
+            "user_id": "user-1",
+            "session_id": "session-1",
+            "turn_id": "turn-1",
+            "issue_type": "tool_failure",
+            "score": 0.9,
+            "signals": ["tool_failure"],
+            "should_reflect": True,
+            "created_at": "2026-01-01T00:00:00+00:00",
+        }
+    )
+
+    candidates = store.recent_reflection_candidates(
+        user_id="user-1",
+        issue_type="tool_failure",
+        limit=10,
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0]["issue_type"] == "tool_failure"
+    assert reflection_evaluation_collection.documents[0]["trace_id"] == "trace-1"
+    assert any(
+        index["kwargs"].get("name") == "reflection_candidate_unique"
+        for index in reflection_candidate_collection.indexes
+    )
+
+
 def _matches(document: dict[str, Any], query: dict[str, Any]) -> bool:
     for key, expected in query.items():
         if key == "$or":

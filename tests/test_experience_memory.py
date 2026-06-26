@@ -6,17 +6,19 @@ from logging import WARNING
 from typing import Any
 
 from orange_agent.config import AgentConfig
-from orange_agent.experience_memory import (
+from orange_agent.experience.legacy import (
     _EXTRACT_PROMPT_MAX_CHARS,
-    ExperienceLessonMemory,
-    ExperienceLessonTurn,
-    LessonExtractionOutput,
-    MilvusExperienceLessonStore,
-    StructuredExperienceLesson,
     _empty_lesson,
     _extract_prompt,
     _lesson_from_extraction_decision,
 )
+from orange_agent.experience.models import (
+    ExperienceLessonTurn,
+    LessonExtractionOutput,
+    StructuredExperienceLesson,
+)
+from orange_agent.experience.service import ExperienceLessonMemory
+from orange_agent.experience.store import MilvusExperienceLessonStore
 from orange_agent.memory_compression import StructuredOutputInvocationError
 
 
@@ -653,12 +655,160 @@ def test_experience_memory_user_correction_prompt_includes_history_and_current_t
     assert len(vector_store.inserts) == 1
     prompt = chat.prompts[0]
     assert "recent_history" in prompt
-    assert "当前轮次强相关" in prompt
-    assert "recent_history 只用于判断本轮纠错链或多轮调整链" in prompt
+    assert "先按下面顺序判断" in prompt
+    assert "recent_history 只能用来确认纠错链、多轮修改链或失败恢复链" in prompt
     assert "严禁从无关的长期记忆" in prompt
+    assert "user_correction：用户明确纠正、质疑、不满、指出错误或遗漏" in prompt
+    assert "user_satisfaction_after_iterations" in prompt
+    assert "self_recovery" in prompt
     assert "unittest discover" in prompt
     assert "你之前的回复是不对的" in prompt
     assert "已改为使用 pytest -q" in prompt
+
+
+def test_experience_memory_stores_user_challenge_as_correction_lesson() -> None:
+    chat = FakeChatModel(
+        [
+            {
+                "should_store": True,
+                "trigger_type": "user_correction",
+                "target_turn_ids": ["turn-resume"],
+                "reason": "用户质疑上一轮答非所问，当前轮已重新按原请求总结。",
+                "lesson": {
+                    "scenario": "原始请求是重新总结张中昆这个人的简历。",
+                    "guidance": (
+                        "用户质疑“你回复我的是啥”时，先回看同一问题链条中的"
+                        "原始请求和上一轮回复，再直接修正答非所问。"
+                    ),
+                    "lesson": (
+                        "原始用户请求：重新总结张中昆这个人的简历。被质疑的 Agent "
+                        "回复摘要：上一轮总结成了错误主题。用户质疑点：答非所问，"
+                        "没有满足重新总结张中昆简历的要求。未来回复策略：先核对"
+                        "recent_history 中的原请求和被质疑回复，避免混淆主题。"
+                    ),
+                    "trigger_reasons": ["答非所问", "用户质疑", "避免混淆主题"],
+                    "solved": True,
+                },
+            }
+        ]
+    )
+    vector_store = FakeVectorStore()
+    memory = ExperienceLessonMemory(
+        config=_config(),
+        chat_model=chat,
+        embeddings=FakeEmbeddings(),
+        vector_store=vector_store,
+    )
+    turn = ExperienceLessonTurn(
+        user_id="user-1",
+        session_id="session-1",
+        user_message="我让你重新总结张中昆这个人的简历，你回复我的是啥？",
+        agent_output="抱歉，上一轮答非所问。下面重新总结张中昆的简历...",
+        tool_calls=[],
+        runtime_events=[],
+        extracted_at="2026-06-03T00:00:00+00:00",
+        source_turn_id="turn-challenge",
+        recent_history=[
+            {
+                "turn_id": "turn-resume",
+                "user_message": "重新总结张中昆这个人的简历",
+                "agent_message": "这是关于另一个错误主题的总结。",
+            }
+        ],
+    )
+
+    asyncio.run(memory.store_from_turn(turn))
+
+    assert len(vector_store.inserts) == 1
+    inserted = vector_store.inserts[0]
+    assert "张中昆" in inserted["scenario"]
+    assert "你回复我的是啥" in inserted["guidance"]
+    assert "原始用户请求" in inserted["lesson"]
+    assert "被质疑的 Agent 回复摘要" in inserted["lesson"]
+    assert "用户质疑点" in inserted["lesson"]
+    assert "未来回复策略" in inserted["lesson"]
+    assert "答非所问" in inserted["lesson"]
+    assert "user_correction" in inserted["trigger_reasons"]
+    assert "答非所问" in inserted["trigger_reasons"]
+    assert "用户质疑" in inserted["trigger_reasons"]
+    assert "避免混淆主题" in inserted["trigger_reasons"]
+    assert "target_turn_ids=turn-resume" in inserted["trigger_reasons"]
+    assert any("用户质疑上一轮答非所问" in item for item in inserted["trigger_reasons"])
+    assert "原始用户请求" in inserted["lesson"]
+    assert "被质疑的 Agent 回复摘要" in inserted["lesson"]
+    assert "用户质疑点" in inserted["lesson"]
+    assert "未来回复策略" in inserted["lesson"]
+
+
+def test_experience_memory_skips_plain_history_recall_without_dissatisfaction() -> None:
+    chat = FakeChatModel(
+        [
+            {
+                "should_store": False,
+                "trigger_type": "none",
+                "target_turn_ids": [],
+                "reason": "用户只是要求回顾上一轮内容，没有质疑或不满。",
+                "lesson": {},
+            }
+        ]
+    )
+    vector_store = FakeVectorStore()
+    memory = ExperienceLessonMemory(
+        config=_config(),
+        chat_model=chat,
+        embeddings=FakeEmbeddings(),
+        vector_store=vector_store,
+    )
+    turn = ExperienceLessonTurn(
+        user_id="user-1",
+        session_id="session-1",
+        user_message="上一轮你说了什么？",
+        agent_output="上一轮我说明了 pytest 的运行方式。",
+        tool_calls=[],
+        runtime_events=[],
+        extracted_at="2026-06-03T00:00:00+00:00",
+        source_turn_id="turn-recall",
+        recent_history=[
+            {
+                "turn_id": "turn-tests",
+                "user_message": "怎么跑测试？",
+                "agent_message": "可以运行 python -m pytest。",
+            }
+        ],
+    )
+
+    asyncio.run(memory.store_from_turn(turn))
+
+    assert vector_store.inserts == []
+    assert vector_store.searches == []
+    prompt = chat.prompts[0]
+    assert "普通问答、单轮成功、普通追问、新需求" in prompt
+    assert "谢谢" in prompt
+    assert "好的" in prompt
+    assert "继续" in prompt
+    assert "上一轮你说了什么？" in prompt
+
+
+def test_extract_prompt_rejects_plain_thanks_and_new_requests() -> None:
+    prompt = _extract_prompt(
+        ExperienceLessonTurn(
+            user_id="user-1",
+            session_id="session-1",
+            user_message="谢谢，顺便帮我写个新功能。",
+            agent_output="好的，已确认。",
+            tool_calls=[],
+            runtime_events=[],
+            extracted_at="2026-06-03T00:00:00+00:00",
+            source_turn_id="turn-thanks",
+        )
+    )
+
+    assert "单纯感谢" in prompt
+    assert "新需求" in prompt
+    assert "谢谢" in prompt
+    assert "好的" in prompt
+    assert "user_correction" in prompt
+    assert "普通问答、单轮成功、普通追问、新需求" in prompt
 
 
 def test_extract_prompt_limits_history_to_direct_correction_chain() -> None:
@@ -688,11 +838,128 @@ def test_extract_prompt_limits_history_to_direct_correction_chain() -> None:
     prompt = _extract_prompt(turn)
 
     assert "recent_history" in prompt
+    assert "用户明确纠正、质疑、不满、指出错误或遗漏" in prompt
+    assert "当前轮次是否已经成功处理了该问题" in prompt
+    assert "对于 user_correction，lesson 尽量沉淀" in prompt
+    assert "原始用户请求" in prompt
+    assert "被质疑的 Agent 回复摘要" in prompt
+    assert "用户质疑点" in prompt
+    assert "未来回复策略" in prompt
     assert "版本一里丢掉了用户指定的过滤条件" in prompt
-    assert "本轮纠错链或多轮调整链" in prompt
+    assert "recent_history 只能用来确认纠错链、多轮修改链或失败恢复链" in prompt
+    assert "失败恢复链" in prompt
     assert "同一问题链条" in prompt
     assert "严禁从无关的长期记忆" in prompt
-    assert "若无法证明经验与当前轮次强相关，一律设置 should_store=false" in prompt
+    assert "如果无法证明与当前轮次强相关，一律设置 should_store=false" in prompt
+
+
+def test_extract_prompt_requires_successful_recovery_for_runtime_errors() -> None:
+    prompt = _extract_prompt(
+        ExperienceLessonTurn(
+            user_id="user-1",
+            session_id="session-1",
+            user_message="修复失败",
+            agent_output="仍然失败。",
+            tool_calls=[],
+            runtime_events=[
+                {"event": "on_chain_error", "name": "planner"},
+                {"event": "on_tool_error", "name": "search"},
+            ],
+            extracted_at="2026-06-03T00:00:00+00:00",
+            source_turn_id="turn-error",
+        )
+    )
+
+    assert "failure、error、exception、empty result、retry" in prompt
+    assert "恢复成功" in prompt
+    assert "调整工具、参数、流程、检索策略或回答策略" in prompt
+    assert "未恢复成功的失败" in prompt
+
+
+def test_experience_memory_does_not_store_failed_runtime_error_without_recovery() -> None:
+    chat = FakeChatModel(
+        [
+            {
+                "should_store": False,
+                "trigger_type": "none",
+                "target_turn_ids": [],
+                "reason": "runtime_events only show failure and the turn never recovered.",
+                "lesson": {},
+            }
+        ]
+    )
+    vector_store = FakeVectorStore()
+    memory = ExperienceLessonMemory(
+        config=_config(),
+        chat_model=chat,
+        embeddings=FakeEmbeddings(),
+        vector_store=vector_store,
+    )
+    turn = ExperienceLessonTurn(
+        user_id="user-1",
+        session_id="session-1",
+        user_message="修复失败",
+        agent_output="还是失败。",
+        tool_calls=[],
+        runtime_events=[{"event": "on_tool_error", "name": "search", "run_id": "run-1"}],
+        extracted_at="2026-06-03T00:00:00+00:00",
+        source_turn_id="turn-error",
+    )
+
+    asyncio.run(memory.store_from_turn(turn))
+
+    assert vector_store.inserts == []
+    assert "self_recovery" in chat.prompts[0]
+
+
+def test_experience_memory_allows_self_recovery_after_error() -> None:
+    chat = FakeChatModel(
+        [
+            {
+                "should_store": True,
+                "trigger_type": "self_recovery",
+                "target_turn_ids": ["turn-err"],
+                "reason": "The turn recovered after retrying with a narrower query.",
+                "lesson": {
+                    "scenario": "A search step failed and then recovered.",
+                    "guidance": "Retry with a narrower query after an empty result or failure.",
+                    "lesson": (
+                        "When a runtime error is followed by a successful retry, "
+                        "store the retry tactic."
+                    ),
+                    "trigger_reasons": ["self_recovery", "retry", "empty result"],
+                    "solved": True,
+                },
+            }
+        ]
+    )
+    vector_store = FakeVectorStore()
+    memory = ExperienceLessonMemory(
+        config=_config(),
+        chat_model=chat,
+        embeddings=FakeEmbeddings(),
+        vector_store=vector_store,
+    )
+    turn = ExperienceLessonTurn(
+        user_id="user-1",
+        session_id="session-1",
+        user_message="修复失败",
+        agent_output="已通过缩小检索范围恢复成功。",
+        tool_calls=[],
+        runtime_events=[
+            {"event": "on_tool_error", "name": "search", "run_id": "run-1"},
+            {"event": "on_tool_end", "name": "search", "run_id": "run-2"},
+        ],
+        extracted_at="2026-06-03T00:00:00+00:00",
+        source_turn_id="turn-err",
+    )
+
+    asyncio.run(memory.store_from_turn(turn))
+
+    assert len(vector_store.inserts) == 1
+    assert "self_recovery" in vector_store.inserts[0]["trigger_reasons"]
+    assert "retry" in vector_store.inserts[0]["trigger_reasons"]
+    assert vector_store.inserts[0]["lesson"].startswith("When a runtime error")
 
 
 def test_experience_memory_stores_user_satisfaction_after_iterations() -> None:

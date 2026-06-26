@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -47,8 +48,10 @@ class ShortTermMemoryLoadNode:
             return empty
 
         try:
-            pending_turns = await self._load_pending_turns(user_id, session_id)
-            recent_turns = await self._load_recent_turns(user_id, session_id)
+            pending_turns, recent_turns = await asyncio.gather(
+                self._load_pending_turns(user_id, session_id),
+                self._load_recent_turns(user_id, session_id),
+            )
         except Exception:  # noqa: BLE001
             logger.exception(
                 "agent.graph.short_term_memory_load.redis_load_failed session_id=%s user_id=%s",

@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: orange-channel-web-ui
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: orange-channel-web-ui
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

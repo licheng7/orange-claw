@@ -1,0 +1,7 @@
+Hardened Agent and Gateway production runtime behavior.
+
+- Replaced full Agent chat prompt and answer log fields with bounded redacted previews plus length metadata.
+- Serialized lazy Agent construction behind an async lock so concurrent first requests share one build.
+- Added daemon background task support so Gateway long-running loops stay tracked without consuming finite-job concurrency.
+- Marked Gateway Kafka egress, heartbeat, session mailbox, and scheduler notification loops as daemon background tasks.
+- Added regression coverage for preview-only chat logs, concurrent lazy Agent initialization, and daemon-loop capacity.

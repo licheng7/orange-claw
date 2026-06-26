@@ -1,0 +1,7 @@
+Add heartbeat run persistence.
+
+- Added Mongo heartbeat run storage for Gateway online heartbeat rounds, including running, skipped, succeeded, and failed lifecycle updates.
+- Added gateway.mongodb.heartbeat_runs_collection config and YAML comments.
+- Added /v1/heartbeat-runs API response models and endpoint for user/session run history.
+- Wired best-effort heartbeat persistence into GatewayHeartbeatRunner without writing heartbeat data to scheduled_task_runs.
+- Added focused config, store, runner, and API tests.

@@ -1,0 +1,22 @@
+本次评估：Gateway 修复批次 - 阶段3（第三梯队 P3/P4/S8 + D1/D2/D3）评估结论。
+
+用户授权"评估做吧、尽可能完善"。经逐项读码核实，第三梯队多数项是评审子代理高估的非问题，或属高风险低收益的纯外观重构。结论：本阶段以"严谨评估 + 不做无收益改动"为主，不对工作中的代码做 churn-for-churn 的改动。详述如下。
+
+## S8（egress 跨实例去重）—— 非真实问题，主动不改
+核实 channel/egress.py：egress consumer group 为 per-instance（`{consumer_group}-egress-{hostname-pid}`），是**有意的广播投递**——每个 Gateway 实例都消费全部 egress 事件，以推送给"自己本地连接的 WebSocket 客户端"。一个客户端只连到某一个实例，跨实例的"重复"不会到达同一个客户端。现有内存 OrderedDict 去重正确处理的是"单实例内的 at-least-once 重投"。
+若按评审建议加 Redis 跨实例去重，反而会**错误地**让实例 B 因为实例 A 推过就跳过推送给 B 的本地客户端。故 S8 不应做。
+
+## P3（轮询频率）—— 已可配且默认合理，不改
+config.py 中 lease_renewal_interval_seconds=30、stuck_scan_interval_seconds=30、recovery_batch_size=20 均已是配置项且默认合理；recovery 扫描已被 batch_size 上界限制。改默认值会影响恢复延迟语义、且可能波及测试，收益不明。保持现状。
+
+## P4（evals 内存）—— 并发已被 semaphore 限制，不改
+run_eval_cases 已用 asyncio.Semaphore(concurrency) 限制真实并发；评审担心的"一次创建所有 task 导致 OOM"被高估——N 个挂在 semaphore 上的轻量 task 内存开销有限（千级 case 仅数 MB）。分批调度会使取消处理（CancelledError 分支）复杂化，收益边际，不做。
+
+## D1（拆分 create_app）—— 已合理分解，强拆得不偿失，不做
+create_app 约 392 行，worker 启动逻辑已分解为内聚的嵌套 start_* 闭包 + lifespan 编排，其余为依赖装配的线性 wiring。把闭包提到模块级需传入约 16 个参数，形成超长参数列表，可读性不升反降，且有 wiring 出错风险。当前嵌套闭包是此类装配的合适模式。保持现状。
+
+## D2 / D3（路由业务下沉 / 拆 781 行 websocket handler）—— 纯外观重构，高回归风险，建议单独立项
+这两项是 SRP 整洁度改造，不修 bug、不改善正确性/性能。routes/http.py 的编排逻辑已是模块级 helper（非内联在路由里）；websocket handler 虽大但职责连贯。在大文件上做外观拆分回归面广、收益纯属"代码组织"。用户的核心目标（稳定性、多节点正确性）已由阶段1/2 完整覆盖。建议作为专门的重构任务单独开展并配套补测，不在本批做。
+
+## 总结
+阶段3 经严谨核实：S8/P3/P4 为非问题或已合理；D1 强拆无净收益；D2/D3 为高风险外观重构、建议单独立项。本阶段不引入代码改动，避免对正常工作的代码做无收益 churn。阶段1（S1/S3/S4/D4）与阶段2（P1/P2/S5/S6/S7）的实质修复已完成并全部通过测试（gateway 相关 415 passed，ruff 干净）。

@@ -1,0 +1,32 @@
+本次变更：为 _route_execution_nodes 的 fast_path 增加显式分支并补测试锚点。
+
+背景：
+review memory_route_gate 时发现，runtime.py 的 _route_execution_nodes（按 route mode 决定执行哪些
+记忆流节点）四种 mode 里唯独 fast_path 没有自己的 if/elif 分支。fast_path 的预期行为（跳过所有
+记忆流节点）此前靠“不匹配任何分支、穿过整个判断后 nodes 只剩附件”这一隐式 fallthrough 碰巧得到，
+存在三个隐患：
+1. 脆弱：一旦有人改 _route_execution_nodes（加公共前置节点/调整结构），fast_path 易被无声破坏，
+   且无测试锚定；
+2. 语义割裂：无效/未知 mode 经 _route_mode 兜底为 full_recall（保守），而 fast_path 这个合法 mode
+   走“全空”（激进），两者都依赖隐式 fallthrough 却得到相反结果，意图不可见；
+3. 可读性：读代码者会困惑“fast_path 哪去了”。
+
+注：这是设计隐患（latent），当前行为正确，不是会立即报错的 bug。
+
+修复：
+- runtime.py _route_execution_nodes 增加显式分支
+  `elif route_mode == "fast_path": pass`，并加注释说明“fast_path 有意跳过所有记忆流节点，附件
+  （若有）已在上面加入；保留显式分支使跳过成为可见规则并有独立测试锚点，而非意外 fallthrough”。
+  行为与此前完全一致，仅把意图显式化。
+
+测试（新增 tests/test_route_execution_nodes.py）：
+- 直接单测纯函数 _route_execution_nodes，锚定四种 mode：
+  - fast_path 无附件 → []；fast_path 有附件 → ["attachment_parse"]；
+  - rewrite_only → [short_term_memory_load, query_rewrite]；
+  - full_recall → 全套六节点；
+  - clarify（即便有附件）→ []；
+  - 未知 mode → 兜底 full_recall 全套（与 fast_path 的“全空”区分开，防止二者再被混为隐式 fallthrough）。
+
+验证：
+- python -m pytest tests/test_route_execution_nodes.py 及 test_agent_service_streaming.py 的
+  fast_path/rewrite_only/full_recall 集成用例全部通过（行为未变）；ruff check 改动文件通过。

@@ -120,15 +120,23 @@ def test_normalize_recent_profile_items_ignores_empty_unknown_and_duplicate_labe
             "category": "interests",
             "label": "Python Testing",
             "normalized_label": "python testing",
+            "semantic_key": "python testing",
             "details": None,
             "source_turn_id": "turn-1",
+            "source_turn_ids": ["turn-1"],
+            "support_count": 1,
+            "status": "candidate",
         },
         {
             "category": "hobbies",
             "label": "Climbing",
             "normalized_label": "climbing",
+            "semantic_key": "climbing",
             "details": None,
             "source_turn_id": "turn-1",
+            "source_turn_ids": ["turn-1"],
+            "support_count": 1,
+            "status": "candidate",
         },
     ]
 
@@ -183,8 +191,12 @@ def test_recent_profile_updater_repairs_non_json_before_normalizing_items() -> N
             "category": "interests",
             "label": "FastAPI",
             "normalized_label": "fastapi",
+            "semantic_key": "fastapi",
             "details": "Current project framework.",
             "source_turn_id": "turn-1",
+            "source_turn_ids": ["turn-1"],
+            "support_count": 1,
+            "status": "candidate",
         }
     ]
 

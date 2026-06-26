@@ -1,0 +1,26 @@
+本次变更：Gateway 修复批次 - 阶段2（第二梯队，去 S2：P1/P2/S5/S6/S7）。
+
+## P1：复用 httpx client（短 RPC 连接池）
+- agent_client.py 新增 _reuse_or_new_client 异步上下文：传入共享 client 则复用，否则按原行为每次新建（调用方/测试不传时零变化）。
+- 6 个短 RPC 函数（write/normalize/normalize_and_write onboarding、initialize_user_identity、cancel_agent_session、prepare_agent_heartbeat）新增 keyword-only client 参数，内部走 _reuse_or_new_client。
+- factory.py 在 lifespan 启动时创建一个共享 AsyncClient（_bind_shared_agent_http_client），仅对仍是真实实现的 agent 依赖（canceler/heartbeat/onboarding writer/normalizer/identity）用 functools.partial 绑定该 client；关闭时 _close_shared_agent_http_client aclose。注入的 fake 不受影响。
+- 顺带修正 S1 遗漏：stream_agent_events 之前仍用旧常量 _AGENT_STREAM_TIMEOUT，现改为 _stream_timeout(read_timeout)，read_timeout 真正生效；删除死常量。
+
+## P2：WebSocket 推送并发化
+- websocket_manager.py send_to_session 由串行 await 改为 asyncio.gather 并发发送，一个慢客户端不再拖累同 session 其它连接；stale 连接仍在锁内清理。
+
+## S5：Mongo 关键路径加超时（根因修复）
+- 发现 conversation worker 的 store 调用（renew_active_lease/stale_running_snapshots/get_message 等）全部是直接同步调用，且 PyMongo socketTimeoutMS 默认无限——慢查询会无限阻塞 worker 主循环。
+- 在 MongoSessionConfig 新增 server_selection_timeout_ms(10s)/connect_timeout_ms(10s)/socket_timeout_ms(30s) 与 client_timeout_kwargs() 助手；6 个 MongoClient 构造点（sessions/scheduling/heartbeat/maintenance/conversation/evals store）统一注入。让阻塞调用自身超时报错，所有调用（无论 to_thread 与否）都获得上界。模板与本地 YAML 加中文注释。
+
+## S6：优雅关闭等待 in-flight
+- conversation/worker.py run_forever finally：cancel loop/actor/active 任务后，用 asyncio.wait 加 SHUTDOWN_DRAIN_SECONDS(10s) 上界等待其走完终态（审计/finally），再 close Kafka，给 offset 提交与状态持久化留窗口；有界，避免卡死的任务阻塞关闭。
+
+## S7：指数退避
+- scheduling/worker.py 对可恢复基础设施错误（startup 与 tick 两处）由固定 poll_interval 退避改为指数退避：起始 = poll_interval，每次错误 ×2 封顶 max(poll_interval*16, 60s)，带 0.8~1.2 抖动；tick 成功即 _reset_error_backoff 复位。正常 poll 节奏不变（成功路径仍 poll_interval、无抖动），故现有测试不受影响。
+
+## 测试
+- 全 gateway 相关测试集 291 passed，ruff orange-gateway/ 干净。
+- 未新增专门单测的项（P1 连接池绑定、S5 超时 kwargs、S6 drain、S7 退避）均为对现有行为的增强且被现有测试覆盖路径间接验证；S5 的 client_timeout_kwargs 已用 python -c 验证返回值正确。
+
+说明：S2（Mongo 写 + Kafka publish 跨存储一致性/outbox）按用户决策本批不做。

@@ -1,0 +1,7 @@
+Fix LangChain Web channel event delivery and cancel envelope handling.
+
+- Added dequeued and queue_position_changed outbound signal support.
+- Made LangChain Web SSE broker publishing best-effort so adapter or broker failures do not poison Kafka egress commits.
+- Preserved tenant_id and conversation_id for LangChain Web Kafka cancel ingress.
+- Restricted LangChain Web transport configuration to implemented SSE mode.
+- Added focused regression tests for adapter mapping, egress publish behavior, Kafka cancel keys, and transport validation.

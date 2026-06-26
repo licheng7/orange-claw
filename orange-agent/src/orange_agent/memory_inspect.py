@@ -13,7 +13,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from orange_agent.config import AgentConfig
-from orange_agent.experience_memory import (
+from orange_agent.experience.normalization import (
     _escape_filter_value,
     _normalize_search_results,
 )
@@ -53,10 +53,12 @@ STORED_IN_LABELS = {
 }
 
 _PROFILE_CATEGORY_BY_KEY = {
-    LONG_TERM_MEMORY_KEYS[0]: "user_preferences",
-    LONG_TERM_MEMORY_KEYS[1]: "recent_interests",
-    LONG_TERM_MEMORY_KEYS[2]: "explicit_memories",
+    LONG_TERM_MEMORY_KEYS[0]: "user_identity",
+    LONG_TERM_MEMORY_KEYS[1]: "user_preferences",
+    LONG_TERM_MEMORY_KEYS[2]: "recent_interests",
+    LONG_TERM_MEMORY_KEYS[3]: "explicit_memories",
 }
+USER_IDENTITY_MEMORY_KEY = "/memories/user_identity.json"
 
 
 @dataclass(frozen=True)
@@ -144,7 +146,7 @@ class LongTermMemoryManagerTool:
     ) -> str:
         """Return grouped memory records, isolating failures to individual dimensions."""
 
-        context = _search_context(runtime, self._config.default_user_id)
+        context = _search_context(runtime)
         request, warnings = _inspect_request(
             query=query,
             dimensions=dimensions,
@@ -229,6 +231,11 @@ class LongTermMemoryManagerTool:
             store_item = self._memory_store.get(namespace, key)
             document = _profile_document(store_item)
             category = _PROFILE_CATEGORY_BY_KEY.get(key, "profile")
+            if key == USER_IDENTITY_MEMORY_KEY:
+                identity_item = _identity_profile_item(document)
+                if identity_item is not None and _matches_query(identity_item, query):
+                    items.append(identity_item)
+                continue
             for entry in document.get("entries", []):
                 if not isinstance(entry, dict):
                     continue
@@ -729,7 +736,7 @@ def _dimension_category(dimension: str) -> str:
 
 
 def _profile_document(store_item: Any) -> dict[str, Any]:
-    """Parse a filesystem memory item into a JSON object with entries."""
+    """Parse a filesystem memory item into a JSON profile document."""
 
     if store_item is None:
         return {"entries": []}
@@ -746,6 +753,34 @@ def _profile_document(store_item: Any) -> dict[str, Any]:
     except json.JSONDecodeError:
         return {"entries": []}
     return parsed if isinstance(parsed, dict) else {"entries": []}
+
+
+def _identity_profile_item(document: dict[str, Any]) -> dict[str, Any] | None:
+    """Return one inspect item representing onboarding identity key-value fields."""
+
+    fields = document.get("fields")
+    if not isinstance(fields, dict):
+        return None
+    normalized_fields = {
+        str(key).strip(): str(value).strip()
+        for key, value in fields.items()
+        if str(key).strip()
+    }
+    if not normalized_fields:
+        return None
+    return {
+        "dimension": LONG_TERM_PROFILE,
+        "category": "user_identity",
+        "stored_in": STORED_IN_LABELS[LONG_TERM_PROFILE],
+        "text": json.dumps(normalized_fields, ensure_ascii=False, sort_keys=True),
+        "fields": normalized_fields,
+        "evidence": str(document.get("source") or "onboarding"),
+        "text_dates": [],
+        "mentioned_at": _safe_value(document.get("updated_at", "")),
+        "updated_at": _safe_value(document.get("updated_at", "")),
+        "onboarding_id": str(document.get("onboarding_id") or ""),
+        "session_id": str(document.get("session_id") or ""),
+    }
 
 
 def _compressed_fact_item(document: dict[str, Any]) -> dict[str, Any]:

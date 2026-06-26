@@ -1,0 +1,7 @@
+Agent observability and Gateway eval APIs
+
+- Added Agent observation configuration and Mongo-backed run/event/artifact store.
+- Wrapped Agent chat streaming so succeeded, failed, canceled, and interrupted runs receive terminal observation status.
+- Added Gateway eval dataset upload, eval run creation, progress query, and result pagination APIs.
+- Added JSONL case validation, deterministic rule judging, optional LLM judge hook, and async case execution.
+- Added tests for Agent observation persistence/redaction and Gateway eval upload/run/result behavior.

@@ -1,0 +1,8 @@
+线上高并发与可靠性改造
+
+- 加固 Gateway conversation Kafka 链路：producer 使用 all-acks、幂等生产、可配置 timeout/backoff；consumer 改为 manual commit，worker 仅在业务处理和后续 publish 成功后提交 offset。
+- 增加 conversation running lease：活跃消息 claim 时写入 active_lease_id、locked_by、locked_until，执行期间续租；worker 周期扫描过期 running conversation 并重派 command，terminal message 不重复执行。
+- 新增 Agent durable post-turn job 存储与 worker：Mongo 保存成功 turn 事实源和后处理 job，支持原子 claim、lease 续租、retrying/dead_letter/succeeded 状态。
+- 新增 orange-agent-post-turn-worker CLI，并补充 pyproject 入口和 service 包发布配置。
+- 更新 config/templates/orange-claw.yaml 注释，补充 Gateway Kafka/lease/recovery 与 Agent post_turn_jobs 配置项。
+- 增加 focused tests 覆盖 Kafka 可靠参数、manual commit、conversation lease 相关 store 索引、Agent post-turn job 创建/claim/retry/dead-letter、配置默认值。

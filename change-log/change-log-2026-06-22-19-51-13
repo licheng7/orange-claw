@@ -1,0 +1,5 @@
+默认启用 DeepAgents general-purpose SubAgent。
+
+- 将 AgentSubAgentsConfig.general_purpose_enabled 默认值改为 true。
+- 将 config/orange-claw.yaml 与 config/templates/orange-claw.yaml 中的 general_purpose_enabled 默认值改为 true，并更新注释说明内置 task 工具通用委派路径。
+- 更新 agent 配置与构建测试，覆盖默认启用以及显式 false 关闭 general-purpose 的回归场景。

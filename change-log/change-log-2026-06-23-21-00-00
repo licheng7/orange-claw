@@ -1,0 +1,1 @@
+Handled asyncio cancellation in the gateway scheduler worker CLI so Ctrl+C no longer leaks a traceback when asyncio.run surfaces task cancellation.

@@ -1,10 +1,19 @@
 import asyncio
+import threading
+import time
 from logging import INFO
 
 import pytest
 from fastapi.testclient import TestClient
 from orange_gateway import GatewayConfig, create_app
-from orange_gateway.agent_client import AgentStreamError
+from orange_gateway.agent_client import AgentMemoryError, AgentStreamError
+from orange_gateway.app import _log_scheduler_notification_task_done
+from orange_gateway.onboarding import ONBOARDING_STEPS, ask_payload, is_skippable_reply
+from orange_gateway.scheduler_notifications import (
+    RedisSchedulerNotificationListener,
+    dispatch_scheduler_notification,
+)
+from orange_gateway.websocket_manager import ConnectionManager
 
 
 def _without_trace(payload: dict[str, object]) -> dict[str, object]:
@@ -21,6 +30,41 @@ def _assert_oc_trace_id(payload: dict[str, object]) -> None:
     trace_id = payload.get("trace_id")
     assert isinstance(trace_id, str)
     assert trace_id.startswith("oc-")
+
+
+async def _noop_identity_initializer(agent_url, payload):  # noqa: ANN001
+    """Initialize no remote memory for Gateway tests that do not inspect this call."""
+
+    return None
+
+
+async def _identity_onboarding_normalizer(agent_url, payload):  # noqa: ANN001
+    """Return onboarding data unchanged for tests that only need a successful cleanup."""
+
+    return dict(payload["onboarding_data"])
+
+
+def test_onboarding_questions_show_skip_hint_only_when_step_is_skippable() -> None:
+    """Verify required steps omit skip hints while optional steps expose skip guidance."""
+
+    for step in ONBOARDING_STEPS:
+        payload = ask_payload(
+            onboarding_id="onboarding:user-1",
+            session_id="session-1",
+            user_id="user-1",
+            step=step,
+        )
+        if step.skippable:
+            assert "skip" in str(payload["message"]).lower()
+        else:
+            assert "skip" not in str(payload["message"]).lower()
+
+
+def test_onboarding_greeting_step_does_not_accept_skip() -> None:
+    """Verify the required connectivity confirmation step cannot defer onboarding."""
+
+    assert not is_skippable_reply("greeting", "/skip")
+    assert is_skippable_reply("assistant_name", "/skip")
 
 
 def _receive_without_trace(websocket) -> dict[str, object]:  # noqa: ANN001
@@ -43,6 +87,8 @@ class RecordingSessionStore:
         self.new_session_id = "new-session-1"
         self.input_records: list[dict[str, object]] = []
         self.raise_on_create_input_record = False
+        self.users: dict[str, dict[str, object]] = {}
+        self.enable_onboarding_for_new_users = False
 
     def ensure_active_session(
         self,
@@ -76,6 +122,114 @@ class RecordingSessionStore:
         self.active_sessions[user_id] = self.new_session_id
         return self.new_session_id
 
+    def ensure_user_for_hello(
+        self,
+        *,
+        user_id: str,
+        requested_session_id: str,
+        terminal_info: dict[str, object],
+    ) -> dict[str, object]:
+        """Create a fake user and return hello metadata used by onboarding tests."""
+
+        session_id = self.ensure_active_session(
+            user_id=user_id,
+            requested_session_id=requested_session_id,
+            terminal_info=terminal_info,
+        )
+        if user_id not in self.users:
+            self.users[user_id] = {
+                "user_id": user_id,
+                "onboarding_status": (
+                    "in_progress" if self.enable_onboarding_for_new_users else "completed"
+                ),
+                "onboarding_step": "greeting",
+                "onboarding_data": {},
+            }
+        elif self.users[user_id]["onboarding_status"] == "deferred":
+            self.users[user_id].update(
+                {
+                    "onboarding_status": "in_progress",
+                    "onboarding_step": "greeting",
+                    "onboarding_data": {},
+                }
+            )
+        user = self.users[user_id]
+        return {
+            "user_id": user_id,
+            "session_id": session_id,
+            "should_onboard": user["onboarding_status"] == "in_progress",
+            "onboarding_id": f"onboarding:{user_id}",
+            "onboarding_step": user["onboarding_step"],
+            "onboarding_data": user["onboarding_data"],
+            "onboarding_status": user["onboarding_status"],
+        }
+
+    def get_user(self, user_id: str) -> dict[str, object] | None:
+        """Return a fake user document by user ID."""
+
+        return self.users.get(user_id)
+
+    def update_onboarding_progress(
+        self,
+        *,
+        user_id: str,
+        onboarding_step: str,
+        onboarding_data: dict[str, object],
+    ) -> None:
+        """Persist fake onboarding progress for assertions."""
+
+        self.users[user_id].update(
+            {
+                "onboarding_status": "in_progress",
+                "onboarding_step": onboarding_step,
+                "onboarding_data": onboarding_data,
+            }
+        )
+
+    def defer_onboarding(
+        self,
+        *,
+        user_id: str,
+        onboarding_step: str,
+        onboarding_data: dict[str, object],
+    ) -> None:
+        """Mark fake onboarding deferred."""
+
+        self.users[user_id].update(
+            {
+                "onboarding_status": "deferred",
+                "onboarding_step": onboarding_step,
+                "onboarding_data": onboarding_data,
+            }
+        )
+
+    def mark_onboarding_pending_normalization(
+        self,
+        *,
+        user_id: str,
+        onboarding_data: dict[str, object],
+    ) -> None:
+        """Mark fake onboarding pending normalization while preserving raw answers."""
+
+        self.users[user_id].update(
+            {
+                "onboarding_status": "pending_normalization",
+                "onboarding_step": "pending_normalization",
+                "onboarding_data": onboarding_data,
+            }
+        )
+
+    def complete_onboarding(self, *, user_id: str, onboarding_data: dict[str, object]) -> None:
+        """Mark fake onboarding complete."""
+
+        self.users[user_id].update(
+            {
+                "onboarding_status": "completed",
+                "onboarding_step": "completed",
+                "onboarding_data": onboarding_data,
+            }
+        )
+
     def create_input_record(
         self,
         *,
@@ -83,22 +237,33 @@ class RecordingSessionStore:
         session_id: str,
         terminal_info: dict[str, object],
         input_text: str,
+        reply_to_interrupt_id: str | None = None,
     ) -> str:
+        """Record a queued audit input and link interrupt replies to waiting parents."""
+
         if self.raise_on_create_input_record:
             raise RuntimeError("audit unavailable")
         input_id = f"input-{len(self.input_records) + 1}"
-        self.input_records.append(
-            {
-                "input_id": input_id,
-                "user_id": user_id,
-                "session_id": session_id,
-                "terminal_info": terminal_info,
-                "input": _truncate_audit_text(input_text),
-                "status": "queued",
-                "result": "",
-                "response_time_ms": None,
-            }
-        )
+        record: dict[str, object] = {
+            "input_id": input_id,
+            "user_id": user_id,
+            "session_id": session_id,
+            "terminal_info": terminal_info,
+            "input": _truncate_audit_text(input_text),
+            "status": "queued",
+            "result": "",
+            "response_time_ms": None,
+        }
+        if reply_to_interrupt_id is not None:
+            record["reply_to_interrupt_id"] = reply_to_interrupt_id
+            parent = self._interrupt_parent(
+                user_id=user_id,
+                session_id=session_id,
+                interrupt_id=reply_to_interrupt_id,
+            )
+            if parent is not None:
+                record["parent_input_id"] = parent["input_id"]
+        self.input_records.append(record)
         return input_id
 
     def complete_input_record(
@@ -151,11 +316,228 @@ class RecordingSessionStore:
             }
         )
 
+    def mark_input_waiting_for_user(
+        self,
+        *,
+        input_id: str,
+        result: str,
+        interrupt_id: str,
+        interrupt_kind: str,
+        interrupt_message: str,
+        interrupt_options: list[object],
+        response_time_ms: int,
+    ) -> None:
+        """Record that an audited input stopped on an agent interrupt."""
+
+        record = self._input_record(input_id)
+        record.update(
+            {
+                "status": "waiting_for_user",
+                "result": _truncate_audit_text(result),
+                "interrupt_id": interrupt_id,
+                "interrupt_kind": interrupt_kind,
+                "interrupt_message": _truncate_audit_text(interrupt_message),
+                "interrupt_options": interrupt_options,
+                "response_time_ms": response_time_ms,
+            }
+        )
+
     def _input_record(self, input_id: str) -> dict[str, object]:
+        """Return a mutable fake input record by input ID."""
+
         for record in self.input_records:
             if record["input_id"] == input_id:
                 return record
         raise AssertionError(f"Missing input record {input_id}.")
+
+    def _interrupt_parent(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        interrupt_id: str,
+    ) -> dict[str, object] | None:
+        """Return the fake waiting record that owns an interrupt ID."""
+
+        for record in self.input_records:
+            if (
+                record.get("user_id") == user_id
+                and record.get("session_id") == session_id
+                and record.get("status") == "waiting_for_user"
+                and record.get("interrupt_id") == interrupt_id
+            ):
+                return record
+        return None
+
+
+class FakePushWebSocket:
+    """Minimal WebSocket-like object that records JSON payloads sent by tests."""
+
+    def __init__(self) -> None:
+        """Initialize an empty sent payload list."""
+
+        self.sent: list[dict[str, object]] = []
+
+    async def send_json(self, payload: dict[str, object]) -> None:
+        """Record a JSON payload sent through the connection manager."""
+
+        self.sent.append(payload)
+
+
+class FailingPushWebSocket(FakePushWebSocket):
+    """WebSocket-like object that fails sends to exercise stale cleanup."""
+
+    async def send_json(self, payload: dict[str, object]) -> None:
+        """Raise a deterministic send failure."""
+
+        raise RuntimeError("socket closed")
+
+
+class RecordingSchedulerNotificationListener:
+    """Scheduler notification listener test double used by app startup tests."""
+
+    def __init__(self) -> None:
+        """Initialize listener lifecycle counters and an event for startup sync."""
+
+        self.started = threading.Event()
+        self.closed = 0
+
+    async def listen(self, handler) -> None:  # noqa: ANN001
+        """Record that the background listener task has started, then wait forever."""
+
+        self.started.set()
+        await asyncio.Event().wait()
+
+    async def close(self) -> None:
+        """Record Gateway shutdown cleanup calls."""
+
+        self.closed += 1
+
+
+class RecordingKafkaProducer:
+    """Kafka producer test double that records keyed JSON messages."""
+
+    def __init__(self) -> None:
+        """Initialize an empty publish call list."""
+
+        self.messages: list[dict[str, object]] = []
+        self.stopped = False
+
+    async def send(self, topic: str, *, key: str, value: dict[str, object]) -> None:
+        """Record one Kafka publish call."""
+
+        self.messages.append({"topic": topic, "key": key, "value": value})
+
+    async def stop(self) -> None:
+        """Record producer cleanup."""
+
+        self.stopped = True
+
+
+class IdleChannelEgressWorker:
+    """No-op egress worker used so Kafka-enabled app startup does not connect externally."""
+
+    def __init__(self) -> None:
+        """Initialize cleanup tracking."""
+
+        self.closed = False
+
+    async def run_forever(self) -> None:
+        """Wait forever until the test app cancels the task."""
+
+        await asyncio.Event().wait()
+
+    async def close(self) -> None:
+        """Record egress worker cleanup."""
+
+        self.closed = True
+
+
+class FakeSchedulerPubSub:
+    """Redis Pub/Sub test double that yields scripted messages."""
+
+    def __init__(self, messages: list[dict[str, object]]) -> None:
+        """Store messages and record subscription and close calls."""
+
+        self.messages = messages
+        self.subscribed_channels: list[str] = []
+        self.closed = 0
+
+    async def subscribe(self, channel: str) -> None:
+        """Record the subscribed Redis channel."""
+
+        self.subscribed_channels.append(channel)
+
+    async def listen(self):  # noqa: ANN202
+        """Yield scripted Pub/Sub messages to the listener loop."""
+
+        for message in self.messages:
+            yield message
+
+    async def aclose(self) -> None:
+        """Record Pub/Sub cleanup."""
+
+        self.closed += 1
+
+
+class FakeSchedulerRedisClient:
+    """Redis client test double that returns a scripted Pub/Sub object."""
+
+    def __init__(self, pubsub: FakeSchedulerPubSub) -> None:
+        """Store the Pub/Sub object returned by Redis pubsub()."""
+
+        self.pubsub_instance = pubsub
+        self.closed = 0
+
+    def pubsub(self) -> FakeSchedulerPubSub:
+        """Return the configured fake Pub/Sub instance."""
+
+        return self.pubsub_instance
+
+    async def aclose(self) -> None:
+        """Record Redis client cleanup."""
+
+        self.closed += 1
+
+
+class StartupProducer:
+    """Kafka producer test double for Gateway startup readiness tests."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        """Configure optional startup failure and initialize lifecycle counters."""
+
+        self.fail = fail
+        self.started = 0
+        self.stopped = 0
+
+    async def start(self) -> None:
+        """Record startup or raise the configured failure."""
+
+        self.started += 1
+        if self.fail:
+            raise RuntimeError("kafka unavailable")
+
+    async def send(self, topic, *, key, value):  # noqa: ANN001
+        """Satisfy the producer interface for tests that do not publish."""
+
+        return None
+
+    async def stop(self) -> None:
+        """Record producer cleanup."""
+
+        self.stopped += 1
+
+
+def _kafka_gateway_config() -> GatewayConfig:
+    """Return Gateway config with Kafka enabled and optional loops disabled."""
+
+    config = GatewayConfig(
+        agent_url="http://agent.test",
+        conversation={"kafka": {"enabled": True}},
+    )
+    config.heartbeat.enabled = False
+    config.scheduler.notification.enabled = False
+    return config
 
 
 def test_health_endpoint() -> None:
@@ -167,6 +549,85 @@ def test_health_endpoint() -> None:
     assert response.json() == {"status": "ok", "service": "orange-gateway"}
 
 
+def test_gateway_ready_reports_kafka_ingress_started() -> None:
+    """Verify Kafka enabled Gateway starts ingress producer before readiness is ok."""
+
+    producer = StartupProducer()
+    app = create_app(
+        _kafka_gateway_config(),
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+
+    with TestClient(app) as client:
+        payload = client.get("/ready").json()
+
+    assert producer.started == 1
+    assert producer.stopped == 1
+    assert payload["components"]["kafka_ingress_producer"]["status"] == "ok"
+
+
+def test_gateway_kafka_ingress_startup_failure_marks_unready() -> None:
+    """Verify required Kafka producer startup failure blocks Gateway startup."""
+
+    producer = StartupProducer(fail=True)
+    app = create_app(
+        _kafka_gateway_config(),
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+
+    with pytest.raises(RuntimeError, match="kafka unavailable"):
+        with TestClient(app):
+            pass
+
+    snapshot = app.state.runtime_health.snapshot()
+    assert snapshot["status"] == "unready"
+    assert snapshot["components"]["kafka_ingress_producer"]["status"] == "unready"
+
+
+def test_gateway_daemon_background_loops_do_not_starve_finite_jobs() -> None:
+    """Verify Gateway daemon loops leave process-background capacity for finite jobs."""
+
+    async def run() -> None:
+        app = create_app(GatewayConfig(agent_url="http://agent.test"))
+        manager = app.state.process_background_tasks
+        daemon_started = [asyncio.Event() for _ in range(4)]
+        daemon_gate = asyncio.Event()
+        finite_started = asyncio.Event()
+
+        async def daemon_loop(index: int) -> None:
+            """Simulate one enabled Gateway daemon loop waiting forever."""
+
+            daemon_started[index].set()
+            await daemon_gate.wait()
+
+        async def finite_job() -> None:
+            """Record that request-created Gateway work can still begin."""
+
+            finite_started.set()
+
+        daemon_tasks = [
+            manager.spawn(
+                lambda index=index: daemon_loop(index),
+                name=f"gateway-daemon-{index}",
+                daemon=True,
+            )
+            for index in range(4)
+        ]
+        for started in daemon_started:
+            await started.wait()
+
+        finite_task = manager.spawn(finite_job, name="gateway-finite-job")
+        await asyncio.wait_for(finite_started.wait(), timeout=1)
+        await finite_task
+        daemon_gate.set()
+        await asyncio.gather(*daemon_tasks)
+        await manager.close()
+
+    asyncio.run(run())
+
+
 def test_capabilities_endpoint() -> None:
     client = TestClient(create_app())
 
@@ -176,13 +637,239 @@ def test_capabilities_endpoint() -> None:
     assert response.json() == {
         "capabilities": [
             "health",
+            "readiness",
             "capabilities",
             "websocket",
             "agent-sse",
             "agent-cancel",
+            "chat-attachments",
             "scheduled-tasks",
+            "heartbeat",
+            "heartbeat-runs",
+            "session-mailbox",
+            "langchain-web-channel",
+            "eval-datasets",
+            "eval-runs",
         ]
     }
+
+
+def test_langchain_web_messages_returns_404_when_disabled() -> None:
+    """Verify the LangChain Web channel is opt-in through Gateway config."""
+
+    client = TestClient(
+        create_app(
+            GatewayConfig(
+                agent_url="http://agent.test",
+                langchain_web={"enabled": False},
+            )
+        )
+    )
+
+    response = client.post(
+        "/v1/channels/langchain-web/messages",
+        json={"user_id": "user-1", "session_id": "abc", "content": "hello"},
+    )
+
+    assert response.status_code == 404
+
+
+def test_langchain_web_messages_kafka_mode_enqueues_canonical_ingress() -> None:
+    """Verify LangChain Web POST uses the same Kafka ingress as other channels."""
+
+    producer = RecordingKafkaProducer()
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            langchain_web={"enabled": True},
+            conversation={"kafka": {"enabled": True}},
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/channels/langchain-web/messages",
+        json={
+            "message_id": "ui-message-1",
+            "trace_id": "trace-1",
+            "tenant_id": "tenant-1",
+            "user_id": "user-1",
+            "conversation_id": "conversation-1",
+            "session_id": "session-1",
+            "content": "hello",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "accepted"
+    assert body["idempotency_key"] == "langchain-web:tenant-1:ui-message-1"
+    assert [event["event"] for event in body["events"]] == ["delivery_ack", "queued"]
+    assert len(producer.messages) == 1
+    published = producer.messages[0]
+    assert published["topic"] == "channel.ingress"
+    assert published["key"] == "langchain-web:tenant-1:conversation-1"
+    value = published["value"]
+    assert value["channel"] == "langchain-web"
+    assert value["tenant_id"] == "tenant-1"
+    assert value["conversation_id"] == "conversation-1"
+    assert value["idempotency_key"] == "ui-message-1"
+    assert value["body"] == "hello"
+
+
+def test_langchain_web_messages_local_mode_returns_standard_events() -> None:
+    """Verify local mode streams Agent events into LangChain Web event payloads."""
+
+    agent_payloads: list[dict[str, object]] = []
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001
+        agent_payloads.append(payload)
+        assert agent_url == "http://agent.test/"
+        yield "delta", {
+            "session_id": payload["session_id"],
+            "trace_id": payload["trace_id"],
+            "content": "Echo: hello",
+        }
+        yield "done", {
+            "session_id": payload["session_id"],
+            "trace_id": payload["trace_id"],
+        }
+
+    client = TestClient(
+        create_app(
+            GatewayConfig(
+                agent_url="http://agent.test",
+                langchain_web={"enabled": True},
+            ),
+            agent_streamer=fake_agent_streamer,
+        )
+    )
+
+    response = client.post(
+        "/v1/channels/langchain-web/messages",
+        json={
+            "message_id": "ui-message-1",
+            "trace_id": "trace-1",
+            "user_id": "user-1",
+            "session_id": "session-1",
+            "content": "hello",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "completed"
+    assert [event["event"] for event in body["events"]] == ["started", "delta", "done"]
+    assert body["events"][1]["payload"] == {"content": "Echo: hello"}
+    assert agent_payloads == [
+        {
+            "session_id": "session-1",
+            "user_id": "user-1",
+            "trace_id": "trace-1",
+            "message": "hello",
+            "source": "langchain-web",
+        }
+    ]
+
+
+def test_langchain_web_cancel_reuses_chat_cancel_semantics() -> None:
+    """Verify local LangChain Web cancel proxies active-run Agent cancellation."""
+
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    async def fake_agent_canceler(agent_url, payload):  # noqa: ANN001
+        calls.append((agent_url, payload))
+        return {
+            "status": "canceled",
+            "session_id": "session-1",
+            "canceled_count": 1,
+            "trace_id": "trace-1",
+        }
+
+    client = TestClient(
+        create_app(
+            GatewayConfig(
+                agent_url="http://agent.test",
+                langchain_web={"enabled": True},
+            ),
+            agent_canceler=fake_agent_canceler,
+        )
+    )
+
+    response = client.post(
+        "/v1/channels/langchain-web/cancel",
+        json={
+            "message_id": "cancel-1",
+            "trace_id": "trace-1",
+            "user_id": "user-1",
+            "session_id": "session-1",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "canceled",
+        "session_id": "session-1",
+        "canceled_count": 1,
+        "trace_id": "trace-1",
+    }
+    assert calls == [
+        (
+            "http://agent.test/",
+            {"session_id": "session-1", "user_id": "user-1", "trace_id": "trace-1"},
+        )
+    ]
+
+
+def test_langchain_web_cancel_kafka_mode_uses_channel_conversation_key() -> None:
+    """Verify LangChain Web Kafka cancel preserves tenant and conversation identity."""
+
+    producer = RecordingKafkaProducer()
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            langchain_web={"enabled": True},
+            conversation={"kafka": {"enabled": True}},
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/channels/langchain-web/cancel",
+        json={
+            "message_id": "cancel-1",
+            "trace_id": "trace-1",
+            "tenant_id": "tenant-1",
+            "user_id": "user-1",
+            "conversation_id": "conversation-1",
+            "session_id": "session-1",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "accepted",
+        "session_id": "session-1",
+        "canceled_count": 0,
+        "trace_id": "trace-1",
+    }
+    assert len(producer.messages) == 1
+    published = producer.messages[0]
+    assert published["key"] == "langchain-web:tenant-1:conversation-1"
+    value = published["value"]
+    assert value["conversation_key"] == "langchain-web:tenant-1:conversation-1"
+    assert value["channel"] == "langchain-web"
+    assert value["tenant_id"] == "tenant-1"
+    assert value["conversation_id"] == "conversation-1"
+    assert value["metadata"]["agent_payload"]["source"] == "langchain-web"
 
 
 def test_cancel_endpoint_proxies_to_agent() -> None:
@@ -222,6 +909,47 @@ def test_cancel_endpoint_proxies_to_agent() -> None:
             {"session_id": "abc", "user_id": "user-1", "trace_id": "trace-1"},
         )
     ]
+
+
+def test_cancel_endpoint_kafka_mode_uses_request_source_for_conversation_key() -> None:
+    """Verify Kafka cancel ingress targets the same source-specific conversation key."""
+
+    producer = RecordingKafkaProducer()
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            conversation={"kafka": {"enabled": True}},
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/chat/cancel",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "source": "slack",
+            "trace_id": "trace-1",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "accepted",
+        "session_id": "abc",
+        "canceled_count": 0,
+        "trace_id": "trace-1",
+    }
+    assert len(producer.messages) == 1
+    assert producer.messages[0]["key"] == "slack:user-1:abc"
+    value = producer.messages[0]["value"]
+    assert value["conversation_key"] == "slack:user-1:abc"
+    assert value["channel"] == "slack"
+    assert value["metadata"]["agent_payload"]["source"] == "slack"
 
 
 def test_websocket_chat_message_streams_agent_events() -> None:
@@ -292,6 +1020,1238 @@ def test_websocket_chat_message_streams_agent_events() -> None:
     assert isinstance(session_store.input_records[0]["response_time_ms"], int)
 
 
+def test_websocket_stream_failure_cancels_agent_run() -> None:
+    """A failed agent stream triggers a best-effort cancel so the agent stops working."""
+
+    session_store = RecordingSessionStore()
+    cancel_calls: list[dict[str, object]] = []
+
+    async def failing_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        """Emit one delta then fail the stream as a read timeout would."""
+
+        yield "delta", {"session_id": "abc", "trace_id": "trace-1", "content": "partial"}
+        raise AgentStreamError("Agent stream request failed: read timeout")
+
+    async def fake_agent_canceler(agent_url, payload):  # noqa: ANN001
+        """Record cancel calls forwarded to the Agent."""
+
+        cancel_calls.append({"agent_url": agent_url, "payload": payload})
+        return {"status": "canceled", "canceled_count": 1}
+
+    client = TestClient(
+        create_app(
+            GatewayConfig(agent_url="http://agent.test"),
+            agent_streamer=failing_agent_streamer,
+            agent_canceler=fake_agent_canceler,
+            session_store=session_store,
+        )
+    )
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+        # Drain events until the error terminal arrives.
+        seen_error = False
+        for _ in range(6):
+            event = websocket.receive_json()
+            if event["type"] == "chat.error":
+                seen_error = True
+                break
+        assert seen_error
+
+    assert len(cancel_calls) == 1
+    assert cancel_calls[0]["agent_url"] == "http://agent.test/"
+    assert cancel_calls[0]["payload"] == {
+        "session_id": "abc",
+        "user_id": "user-1",
+        "trace_id": "trace-1",
+    }
+
+    """Verify chat.message timezone is stored after session resolution."""
+
+    session_store = RecordingSessionStore()
+    session_store.active_sessions["user-1"] = "resolved-session"
+    agent_payloads = []
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        """Record the Agent payload and return a terminal chat event."""
+
+        agent_payloads.append(payload)
+        yield "done", {
+            "session_id": payload["session_id"],
+            "trace_id": payload["trace_id"],
+        }
+
+    app = create_app(
+        GatewayConfig(agent_url="http://agent.test"),
+        agent_streamer=fake_agent_streamer,
+        session_store=session_store,
+    )
+    client = TestClient(app)
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "default",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+                "timezone": "Asia/Shanghai",
+            }
+        )
+        assert websocket.receive_json() == {
+            "type": "chat.started",
+            "trace_id": "trace-1",
+            "session_id": "resolved-session",
+        }
+        assert websocket.receive_json() == {
+            "type": "chat.done",
+            "trace_id": "trace-1",
+            "session_id": "resolved-session",
+        }
+        assert (
+            asyncio.run(
+                app.state.connection_manager.get_session_timezone(
+                    user_id="user-1",
+                    session_id="resolved-session",
+                    default_timezone="UTC",
+                )
+            )
+            == "Asia/Shanghai"
+        )
+
+    assert agent_payloads[0]["timezone"] == "Asia/Shanghai"
+    assert (
+        asyncio.run(
+            app.state.connection_manager.get_session_timezone(
+                user_id="user-1",
+                session_id="resolved-session",
+                default_timezone="UTC",
+            )
+        )
+        == "UTC"
+    )
+
+
+def test_websocket_client_hello_registers_without_calling_agent() -> None:
+    """Register client.hello separately, then keep the socket usable for chat."""
+
+    agent_payloads = []
+    session_store = RecordingSessionStore()
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        """Record chat payloads to prove client.hello did not enter the agent path."""
+
+        agent_payloads.append(payload)
+        yield "done", {"session_id": payload["session_id"], "trace_id": payload["trace_id"]}
+
+    app = create_app(
+        GatewayConfig(agent_url="http://agent.test"),
+        agent_streamer=fake_agent_streamer,
+        session_store=session_store,
+    )
+    client = TestClient(app)
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        assert asyncio.run(
+            app.state.connection_manager.count(user_id="user-1", session_id="session-1")
+        ) == 1
+
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+        assert websocket.receive_json() == {
+            "type": "chat.started",
+            "trace_id": "trace-1",
+            "session_id": "session-1",
+        }
+        assert websocket.receive_json() == {
+            "type": "chat.done",
+            "trace_id": "trace-1",
+            "session_id": "session-1",
+        }
+
+    assert agent_payloads == [
+        {
+            "session_id": "session-1",
+            "user_id": "user-1",
+            "trace_id": "trace-1",
+            "message": "hello",
+            "source": "tui",
+        }
+    ]
+
+
+def test_websocket_client_hello_starts_onboarding_for_new_user() -> None:
+    """Verify client hello sends the blocking onboarding start and first question."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    client = TestClient(create_app(session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+
+        started = websocket.receive_json()
+        assert started["type"] == "onboarding.started"
+        assert started["session_id"] == "session-1"
+        assert started["user_id"] == "user-1"
+        assert started["onboarding_id"] == "onboarding:user-1"
+        ask = websocket.receive_json()
+        assert ask == {
+            "type": "onboarding.ask",
+            "session_id": "session-1",
+            "user_id": "user-1",
+            "onboarding_id": "onboarding:user-1",
+            "step": "greeting",
+            "message": "先和我打个招呼，确认终端和网关连通。",
+            "kind": "question",
+        }
+
+
+def test_websocket_client_hello_initializes_identity_for_created_user() -> None:
+    """Verify a created Gateway user initializes identity memory before asking."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    init_calls: list[tuple[str, dict[str, object]]] = []
+    original_ensure = session_store.ensure_user_for_hello
+
+    def ensure_user_for_hello(**kwargs):  # noqa: ANN003, ANN202
+        context = original_ensure(**kwargs)
+        context["created"] = True
+        return context
+
+    session_store.ensure_user_for_hello = ensure_user_for_hello  # type: ignore[method-assign]
+
+    async def fake_identity_initializer(agent_url, payload):  # noqa: ANN001
+        init_calls.append((agent_url, payload))
+
+    client = TestClient(
+        create_app(
+            GatewayConfig(agent_url="http://agent.test"),
+            session_store=session_store,
+            identity_initializer=fake_identity_initializer,
+        )
+    )
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+
+        assert websocket.receive_json()["type"] == "onboarding.started"
+
+    assert init_calls == [
+        (
+            "http://agent.test/",
+            {
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "source": "gateway_user_created",
+            },
+        )
+    ]
+
+
+def test_websocket_client_hello_returns_onboarding_error_when_identity_init_fails() -> None:
+    """Verify identity initialization failure blocks the first onboarding question."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    original_ensure = session_store.ensure_user_for_hello
+
+    def ensure_user_for_hello(**kwargs):  # noqa: ANN003, ANN202
+        context = original_ensure(**kwargs)
+        context["created"] = True
+        return context
+
+    session_store.ensure_user_for_hello = ensure_user_for_hello  # type: ignore[method-assign]
+
+    async def failing_identity_initializer(agent_url, payload):  # noqa: ANN001
+        raise AgentMemoryError("init failed")
+
+    client = TestClient(
+        create_app(
+            session_store=session_store,
+            identity_initializer=failing_identity_initializer,
+        )
+    )
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+
+        event = websocket.receive_json()
+        assert event["type"] == "onboarding.error"
+        assert event["message"] == "init failed"
+
+
+def test_websocket_blocks_chat_during_onboarding() -> None:
+    """Verify normal chat is not forwarded until onboarding is complete or skipped."""
+
+    session_store = RecordingSessionStore()
+    session_store.users["user-1"] = {
+        "user_id": "user-1",
+        "onboarding_status": "in_progress",
+        "onboarding_step": "assistant_name",
+        "onboarding_data": {},
+    }
+    agent_called = False
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        nonlocal agent_called
+        agent_called = True
+        yield "done", {}  # pragma: no cover
+
+    client = TestClient(create_app(agent_streamer=fake_agent_streamer, session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+
+        ask = websocket.receive_json()
+        assert ask["type"] == "onboarding.ask"
+        assert ask["step"] == "assistant_name"
+        assert ask["message"].startswith("[现在,让我们互相认识下:]\n")
+        assert ask["message"].endswith("（输入skip可跳过）")
+
+    assert not agent_called
+
+
+def test_websocket_onboarding_replies_complete_and_write_memory() -> None:
+    """Verify final confirmation writes collected onboarding answers to agent memory."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    memory_calls: list[tuple[str, dict[str, object]]] = []
+
+    async def fake_memory_writer(agent_url, payload):  # noqa: ANN001
+        memory_calls.append((agent_url, payload))
+
+    async def fake_normalizer(agent_url, payload):  # noqa: ANN001
+        data = dict(payload["onboarding_data"])
+        data["assistant_name"] = "橘橘橘"
+        return data
+
+    client = TestClient(
+        create_app(
+            GatewayConfig(agent_url="http://agent.test"),
+            session_store=session_store,
+            onboarding_memory_writer=fake_memory_writer,
+            onboarding_normalizer=fake_normalizer,
+        )
+    )
+    replies = [
+        ("greeting", "你好"),
+        ("start_confirmation", "yes"),
+        ("assistant_name", "你叫橘橘橘"),
+        ("thinking_style", "默认"),
+        ("speaking_style", "简洁"),
+        ("assistant_identity", "默认"),
+        ("user_name", "李雷"),
+        ("user_occupation", "工程师"),
+        ("gender_preference", "男"),
+    ]
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        websocket.receive_json()
+        for step, content in replies:
+            websocket.send_json(
+                {
+                    "type": "onboarding.reply",
+                    "session_id": "session-1",
+                    "user_id": "user-1",
+                    "onboarding_id": "onboarding:user-1",
+                    "step": step,
+                    "content": content,
+                }
+            )
+            event = websocket.receive_json()
+        assert event["type"] == "onboarding.ask"
+        assert event["step"] == "final_confirmation"
+        assert "assistant_name: 橘橘橘" in event["message"]
+        assert "你叫橘橘橘" not in event["message"]
+        assert "user_address: 主人" in event["message"]
+        assert memory_calls == []
+        assert session_store.users["user-1"]["onboarding_status"] == "in_progress"
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "final_confirmation",
+                "content": "确认",
+            }
+        )
+        event = websocket.receive_json()
+        assert event == {
+            "type": "onboarding.completed",
+            "session_id": "session-1",
+            "user_id": "user-1",
+            "onboarding_id": "onboarding:user-1",
+            "message": "初始化完成，接下来可以正常对话。",
+        }
+
+    assert session_store.users["user-1"]["onboarding_status"] == "completed"
+    assert memory_calls[0][0] == "http://agent.test/"
+    assert memory_calls[0][1]["onboarding_data"] == {
+        "assistant_name": "橘橘橘",
+        "thinking_style": "严谨、先分析再结论",
+        "speaking_style": "简洁",
+        "assistant_identity": "智能助手",
+        "user_name": "李雷",
+        "user_occupation": "工程师",
+        "gender_preference": "男",
+        "user_address": "主人",
+    }
+
+
+def test_websocket_onboarding_normalizer_retries_before_final_confirmation() -> None:
+    """Verify one normalization failure is retried before showing final confirmation."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    attempts = 0
+
+    async def flaky_normalizer(agent_url, payload):  # noqa: ANN001, ARG001
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise AgentMemoryError("normalizer unavailable")
+        data = dict(payload["onboarding_data"])
+        data["assistant_name"] = "橘橘橘"
+        return data
+
+    client = TestClient(
+        create_app(
+            session_store=session_store,
+            onboarding_normalizer=flaky_normalizer,
+        )
+    )
+    replies = [
+        ("greeting", "你好"),
+        ("start_confirmation", "yes"),
+        ("assistant_name", "你叫橘橘橘"),
+        ("thinking_style", "默认"),
+        ("speaking_style", "简洁"),
+        ("assistant_identity", "默认"),
+        ("user_name", "李雷"),
+        ("user_occupation", "工程师"),
+        ("gender_preference", "男"),
+    ]
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        websocket.receive_json()
+        for step, content in replies:
+            websocket.send_json(
+                {
+                    "type": "onboarding.reply",
+                    "session_id": "session-1",
+                    "user_id": "user-1",
+                    "onboarding_id": "onboarding:user-1",
+                    "step": step,
+                    "content": content,
+                }
+            )
+            event = websocket.receive_json()
+
+    assert attempts == 2
+    assert event["type"] == "onboarding.ask"
+    assert event["step"] == "final_confirmation"
+    assert "assistant_name: 橘橘橘" in event["message"]
+    assert session_store.users["user-1"]["onboarding_status"] == "in_progress"
+    assert session_store.users["user-1"]["onboarding_step"] == "final_confirmation"
+
+
+def test_websocket_onboarding_normalizer_failure_marks_pending_and_allows_chat() -> None:
+    """Verify repeated normalization failure skips onboarding without writing memory."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    memory_calls: list[dict[str, object]] = []
+    agent_payloads: list[dict[str, object]] = []
+
+    async def failing_normalizer(agent_url, payload):  # noqa: ANN001, ARG001
+        raise AgentMemoryError("normalizer unavailable")
+
+    async def fake_memory_writer(agent_url, payload):  # noqa: ANN001, ARG001
+        memory_calls.append(payload)
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        agent_payloads.append(payload)
+        yield "done", {"session_id": payload["session_id"], "trace_id": payload["trace_id"]}
+
+    client = TestClient(
+        create_app(
+            agent_streamer=fake_agent_streamer,
+            session_store=session_store,
+            onboarding_memory_writer=fake_memory_writer,
+            onboarding_normalizer=failing_normalizer,
+        )
+    )
+    replies = [
+        ("greeting", "你好"),
+        ("start_confirmation", "yes"),
+        ("assistant_name", "你叫橘橘橘"),
+        ("thinking_style", "默认"),
+        ("speaking_style", "简洁"),
+        ("assistant_identity", "默认"),
+        ("user_name", "李雷"),
+        ("user_occupation", "工程师"),
+        ("gender_preference", "男"),
+    ]
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        websocket.receive_json()
+        for step, content in replies:
+            websocket.send_json(
+                {
+                    "type": "onboarding.reply",
+                    "session_id": "session-1",
+                    "user_id": "user-1",
+                    "onboarding_id": "onboarding:user-1",
+                    "step": step,
+                    "content": content,
+                }
+            )
+            event = websocket.receive_json()
+        assert event["type"] == "onboarding.completed"
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+        assert websocket.receive_json()["type"] == "chat.started"
+        assert websocket.receive_json()["type"] == "chat.done"
+
+    assert memory_calls == []
+    assert len(agent_payloads) == 1
+    assert session_store.users["user-1"]["onboarding_status"] == "pending_normalization"
+    assert session_store.users["user-1"]["onboarding_step"] == "pending_normalization"
+    assert session_store.users["user-1"]["onboarding_data"]["assistant_name"] == "你叫橘橘橘"
+
+
+def test_websocket_onboarding_skip_defers_and_allows_chat() -> None:
+    """Verify skip defers onboarding for the next hello while unblocking this socket."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    agent_payloads = []
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        agent_payloads.append(payload)
+        yield "done", {"session_id": payload["session_id"], "trace_id": payload["trace_id"]}
+
+    client = TestClient(create_app(agent_streamer=fake_agent_streamer, session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        websocket.receive_json()
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "greeting",
+                "content": "/skip",
+            }
+        )
+        ask = websocket.receive_json()
+        assert ask["step"] == "start_confirmation"
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "start_confirmation",
+                "content": "/skip",
+            }
+        )
+        assert websocket.receive_json()["type"] == "onboarding.completed"
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+        assert websocket.receive_json()["type"] == "chat.started"
+        assert websocket.receive_json()["type"] == "chat.done"
+
+    assert session_store.users["user-1"]["onboarding_status"] == "deferred"
+    assert len(agent_payloads) == 1
+
+
+def test_websocket_start_confirmation_yes_enters_first_formal_question() -> None:
+    """Verify start confirmation gates formal onboarding questions."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    client = TestClient(create_app(session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        websocket.receive_json()
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "greeting",
+                "content": "你好",
+            }
+        )
+        assert websocket.receive_json()["step"] == "start_confirmation"
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "start_confirmation",
+                "content": "yes",
+            }
+        )
+        ask = websocket.receive_json()
+
+    assert ask["type"] == "onboarding.ask"
+    assert ask["step"] == "assistant_name"
+    assert session_store.users["user-1"]["onboarding_step"] == "assistant_name"
+
+
+def test_websocket_final_confirmation_abandon_defers_without_memory_write() -> None:
+    """Verify abandoning final confirmation defers onboarding and discards answers."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    memory_calls: list[tuple[str, dict[str, object]]] = []
+    agent_payloads = []
+
+    async def fake_memory_writer(agent_url, payload):  # noqa: ANN001
+        memory_calls.append((agent_url, payload))
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        agent_payloads.append(payload)
+        yield "done", {"session_id": payload["session_id"], "trace_id": payload["trace_id"]}
+
+    client = TestClient(
+        create_app(
+            agent_streamer=fake_agent_streamer,
+            onboarding_memory_writer=fake_memory_writer,
+            onboarding_normalizer=_identity_onboarding_normalizer,
+            session_store=session_store,
+        )
+    )
+    replies = [
+        ("greeting", "你好"),
+        ("start_confirmation", "yes"),
+        ("assistant_name", "默认"),
+        ("thinking_style", "默认"),
+        ("speaking_style", "简洁"),
+        ("assistant_identity", "默认"),
+        ("user_name", "李雷"),
+        ("user_occupation", "工程师"),
+        ("gender_preference", "男"),
+    ]
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        websocket.receive_json()
+        for step, content in replies:
+            websocket.send_json(
+                {
+                    "type": "onboarding.reply",
+                    "session_id": "session-1",
+                    "user_id": "user-1",
+                    "onboarding_id": "onboarding:user-1",
+                    "step": step,
+                    "content": content,
+                }
+            )
+            websocket.receive_json()
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "final_confirmation",
+                "content": "放弃",
+            }
+        )
+        assert websocket.receive_json()["type"] == "onboarding.completed"
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+        assert websocket.receive_json()["type"] == "chat.started"
+        assert websocket.receive_json()["type"] == "chat.done"
+
+    assert memory_calls == []
+    assert agent_payloads[0]["message"] == "hello"
+    assert session_store.users["user-1"]["onboarding_status"] == "deferred"
+    assert session_store.users["user-1"]["onboarding_data"] == {}
+
+
+def test_websocket_confirmation_invalid_reply_keeps_current_step() -> None:
+    """Verify invalid confirmation replies emit errors without advancing progress."""
+
+    session_store = RecordingSessionStore()
+    session_store.users["user-1"] = {
+        "user_id": "user-1",
+        "onboarding_status": "in_progress",
+        "onboarding_step": "start_confirmation",
+        "onboarding_data": {},
+    }
+    client = TestClient(create_app(session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "start_confirmation",
+                "content": "maybe",
+            }
+        )
+
+        assert websocket.receive_json() == {
+            "type": "onboarding.error",
+            "session_id": "session-1",
+            "user_id": "user-1",
+            "onboarding_id": "onboarding:user-1",
+            "message": "回复 yes 开始，或回复 skip 跳过本次初始化。",
+        }
+
+    assert session_store.users["user-1"]["onboarding_step"] == "start_confirmation"
+
+
+def test_websocket_final_confirmation_invalid_reply_keeps_current_step() -> None:
+    """Verify invalid final confirmation replies do not complete or defer onboarding."""
+
+    session_store = RecordingSessionStore()
+    session_store.users["user-1"] = {
+        "user_id": "user-1",
+        "onboarding_status": "in_progress",
+        "onboarding_step": "final_confirmation",
+        "onboarding_data": {"assistant_name": "小橘子"},
+    }
+    client = TestClient(create_app(session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "final_confirmation",
+                "content": "maybe",
+            }
+        )
+
+        assert websocket.receive_json() == {
+            "type": "onboarding.error",
+            "session_id": "session-1",
+            "user_id": "user-1",
+            "onboarding_id": "onboarding:user-1",
+            "message": "回复确认词完成初始化，或回复 放弃/abandon/cancel 放弃。",
+        }
+
+    assert session_store.users["user-1"]["onboarding_status"] == "in_progress"
+    assert session_store.users["user-1"]["onboarding_step"] == "final_confirmation"
+
+
+def test_deferred_onboarding_restarts_from_greeting_on_next_hello() -> None:
+    """Verify deferred users are asked onboarding again on the following hello."""
+
+    session_store = RecordingSessionStore()
+    session_store.users["user-1"] = {
+        "user_id": "user-1",
+        "onboarding_status": "deferred",
+        "onboarding_step": "final_confirmation",
+        "onboarding_data": {"assistant_name": "小橘子"},
+    }
+    client = TestClient(create_app(session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        ask = websocket.receive_json()
+
+    assert ask["type"] == "onboarding.ask"
+    assert ask["step"] == "greeting"
+    assert session_store.users["user-1"]["onboarding_status"] == "in_progress"
+    assert session_store.users["user-1"]["onboarding_data"] == {}
+
+
+def test_pending_normalization_onboarding_does_not_restart_on_next_hello() -> None:
+    """Verify pending-normalization users can reconnect without onboarding prompts."""
+
+    session_store = RecordingSessionStore()
+    session_store.users["user-1"] = {
+        "user_id": "user-1",
+        "onboarding_status": "pending_normalization",
+        "onboarding_step": "pending_normalization",
+        "onboarding_data": {"assistant_name": "你叫橘橘橘"},
+    }
+    client = TestClient(create_app(session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+
+    assert session_store.users["user-1"]["onboarding_status"] == "pending_normalization"
+
+
+def test_websocket_onboarding_rejects_step_mismatch() -> None:
+    """Verify stale onboarding replies do not advance the flow."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+    client = TestClient(create_app(session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        websocket.receive_json()
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "assistant_name",
+                "content": "小橘子",
+            }
+        )
+
+        assert websocket.receive_json() == {
+            "type": "onboarding.error",
+            "session_id": "session-1",
+            "user_id": "user-1",
+            "onboarding_id": "onboarding:user-1",
+            "message": "Onboarding step does not match current progress.",
+        }
+
+
+def test_websocket_onboarding_memory_failure_keeps_status_in_progress() -> None:
+    """Verify final confirmation memory failures do not complete onboarding."""
+
+    session_store = RecordingSessionStore()
+    session_store.enable_onboarding_for_new_users = True
+
+    async def failing_memory_writer(agent_url, payload):  # noqa: ANN001, ARG001
+        raise AgentMemoryError("memory unavailable")
+
+    client = TestClient(
+        create_app(
+            session_store=session_store,
+            onboarding_memory_writer=failing_memory_writer,
+            onboarding_normalizer=_identity_onboarding_normalizer,
+        )
+    )
+    replies = [
+        ("greeting", "你好"),
+        ("start_confirmation", "yes"),
+        ("assistant_name", "默认"),
+        ("thinking_style", "默认"),
+        ("speaking_style", "简洁"),
+        ("assistant_identity", "默认"),
+        ("user_name", "李雷"),
+        ("user_occupation", "工程师"),
+        ("gender_preference", "男"),
+    ]
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "client.hello",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "source": "tui",
+            }
+        )
+        websocket.receive_json()
+        websocket.receive_json()
+        for step, content in replies:
+            websocket.send_json(
+                {
+                    "type": "onboarding.reply",
+                    "session_id": "session-1",
+                    "user_id": "user-1",
+                    "onboarding_id": "onboarding:user-1",
+                    "step": step,
+                    "content": content,
+                }
+            )
+            event = websocket.receive_json()
+
+        assert event["step"] == "final_confirmation"
+        websocket.send_json(
+            {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "final_confirmation",
+                "content": "确认",
+            }
+        )
+        event = websocket.receive_json()
+        assert event == {
+            "type": "onboarding.error",
+            "session_id": "session-1",
+            "user_id": "user-1",
+            "onboarding_id": "onboarding:user-1",
+            "message": "memory unavailable",
+        }
+
+    assert session_store.users["user-1"]["onboarding_status"] == "in_progress"
+    assert session_store.users["user-1"]["onboarding_step"] == "final_confirmation"
+
+
+def test_connection_manager_sends_to_all_matching_session_clients() -> None:
+    manager = ConnectionManager()
+    first = FakePushWebSocket()
+    second = FakePushWebSocket()
+    other = FakePushWebSocket()
+    payload = {"type": "scheduled_task.completed", "content": "drink water"}
+
+    async def run_test() -> int:
+        """Register three sockets and dispatch to one user/session route."""
+
+        await manager.register("user-1", "session-1", first)  # type: ignore[arg-type]
+        await manager.register("user-1", "session-1", second)  # type: ignore[arg-type]
+        await manager.register("user-1", "session-2", other)  # type: ignore[arg-type]
+        return await manager.send_to_session(
+            user_id="user-1",
+            session_id="session-1",
+            payload=payload,
+        )
+
+    assert asyncio.run(run_test()) == 2
+    assert first.sent == [payload]
+    assert second.sent == [payload]
+    assert other.sent == []
+
+
+def test_connection_manager_removes_failed_socket() -> None:
+    manager = ConnectionManager()
+    stale = FailingPushWebSocket()
+    payload = {"type": "scheduled_task.completed", "content": "drink water"}
+
+    async def run_test() -> tuple[int, int]:
+        """Trigger a send failure and return sent and remaining connection counts."""
+
+        await manager.register("user-1", "session-1", stale)  # type: ignore[arg-type]
+        sent = await manager.send_to_session(
+            user_id="user-1",
+            session_id="session-1",
+            payload=payload,
+        )
+        remaining = await manager.count(user_id="user-1", session_id="session-1")
+        return sent, remaining
+
+    assert asyncio.run(run_test()) == (0, 0)
+
+
+def test_scheduler_notification_dispatch_routes_by_user_and_session() -> None:
+    manager = ConnectionManager()
+    matching = FakePushWebSocket()
+    non_matching = FakePushWebSocket()
+    payload = {
+        "type": "scheduled_task.completed",
+        "user_id": "user-1",
+        "session_id": "session-1",
+        "content": "drink water",
+    }
+
+    async def run_test() -> None:
+        """Dispatch one decoded scheduler event to only its registered route."""
+
+        await manager.register("user-1", "session-1", matching)  # type: ignore[arg-type]
+        await manager.register("user-1", "session-2", non_matching)  # type: ignore[arg-type]
+        await dispatch_scheduler_notification(payload, connection_manager=manager)
+
+    asyncio.run(run_test())
+    assert matching.sent == [payload]
+    assert non_matching.sent == []
+
+
+def test_scheduler_notification_dispatch_also_publishes_to_channel_broker() -> None:
+    from orange_gateway.channel.events import ChannelEventBroker, ChannelEventSubscription
+
+    manager = ConnectionManager()
+    websocket = FakePushWebSocket()
+    broker = ChannelEventBroker()
+    payload = {
+        "type": "scheduled_task.completed",
+        "user_id": "user-1",
+        "session_id": "session-1",
+        "task_id": "task-1",
+        "run_id": "run-1",
+        "content": "drink water",
+        "status": "succeeded",
+    }
+
+    async def run_test() -> dict[str, object]:
+        """Dispatch one event and capture both WebSocket and SSE-broker delivery."""
+
+        await manager.register("user-1", "session-1", websocket)  # type: ignore[arg-type]
+        subscription = ChannelEventSubscription(
+            channel="langchain-web",
+            tenant_id="user-1",
+            user_id="user-1",
+            session_id="session-1",
+        )
+        stream = broker.subscribe(subscription)
+        pending = asyncio.create_task(stream.__anext__())
+        await asyncio.sleep(0)
+        await dispatch_scheduler_notification(
+            payload,
+            connection_manager=manager,
+            channel_event_broker=broker,
+        )
+        event = await pending
+        await stream.aclose()
+        return {"event": event}
+
+    result = asyncio.run(run_test())
+    event = result["event"]
+
+    # WebSocket (TUI) receives the raw notification; SSE (Web UI) receives a rendered channel event
+    # carrying the same identity so the broker subscription matches it.
+    assert websocket.sent == [payload]
+    assert event["event"] == "scheduled_task.completed"
+    assert event["channel"] == "langchain-web"
+    assert event["tenant_id"] == "user-1"
+    assert event["session_id"] == "session-1"
+    assert event["payload"]["content"] == "drink water"
+    assert event["payload"]["task_id"] == "task-1"
+
+
+def test_gateway_starts_scheduler_notification_listener_and_logs(caplog) -> None:  # noqa: ANN001
+    listener = RecordingSchedulerNotificationListener()
+    config = GatewayConfig(agent_url="http://agent.test")
+    config.scheduler.notification.enabled = True
+    config.scheduler.notification.redis.channel = "events"
+    app = create_app(
+        config,
+        scheduler_notification_listener_factory=lambda: listener,
+    )
+
+    with caplog.at_level("INFO", logger="orange_gateway"):
+        with TestClient(app) as _client:
+            assert listener.started.wait(timeout=1)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert _logged(messages, "gateway.scheduler_notifications.started channel=events")
+
+
+def test_scheduler_notification_listener_dispatches_completed_messages(caplog) -> None:  # noqa: ANN001
+    manager = ConnectionManager()
+    matching = FakePushWebSocket()
+    pubsub = FakeSchedulerPubSub(
+        [
+            {"type": "subscribe"},
+            {
+                "type": "message",
+                "data": (
+                    '{"type":"scheduled_task.completed","user_id":"user-1",'
+                    '"session_id":"session-1","content":"drink water"}'
+                ),
+            },
+        ]
+    )
+    listener = RedisSchedulerNotificationListener(
+        FakeSchedulerRedisClient(pubsub),
+        channel="events",
+    )
+
+    async def run_test() -> None:
+        """Drive the listener loop until the scripted message is consumed."""
+
+        await manager.register("user-1", "session-1", matching)  # type: ignore[arg-type]
+        await listener.listen(
+            lambda payload: dispatch_scheduler_notification(payload, connection_manager=manager)
+        )
+
+    with caplog.at_level("INFO", logger="orange_gateway"):
+        asyncio.run(run_test())
+
+    assert matching.sent[0]["content"] == "drink water"
+    messages = [record.getMessage() for record in caplog.records]
+    assert _logged(messages, "gateway.scheduler_notifications.subscribed channel=events")
+    assert _logged(messages, "gateway.scheduler_notifications.received channel=events")
+    assert _logged(messages, "gateway.scheduler_notifications.dispatched user_id=user-1")
+
+
+def test_scheduler_notification_task_done_callback_logs_failures(
+    caplog,
+) -> None:  # noqa: ANN001
+    async def fail_listener() -> None:
+        """Raise a deterministic listener task failure."""
+
+        raise RuntimeError("listener crashed")
+
+    async def run_test() -> None:
+        """Create a failed task and let the done callback inspect it."""
+
+        task = asyncio.create_task(fail_listener())
+        task.add_done_callback(_log_scheduler_notification_task_done)
+        await asyncio.sleep(0)
+
+    with caplog.at_level("ERROR", logger="orange_gateway"):
+        asyncio.run(run_test())
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert _logged(messages, "gateway.scheduler_notifications.task_failed")
+
+
 def test_websocket_maps_agent_canceled_event_and_cancels_audit() -> None:
     session_store = RecordingSessionStore()
 
@@ -337,6 +2297,22 @@ def test_websocket_maps_agent_canceled_event_and_cancels_audit() -> None:
 
 def test_websocket_chat_message_forwards_interrupt_reply_id() -> None:
     session_store = RecordingSessionStore()
+    session_store.input_records.append(
+        {
+            "input_id": "input-1",
+            "user_id": "user-1",
+            "session_id": "abc",
+            "terminal_info": {"source": "tui"},
+            "input": "Pick one",
+            "status": "waiting_for_user",
+            "result": "before",
+            "interrupt_id": "interrupt-1",
+            "interrupt_kind": "choice",
+            "interrupt_message": "Pick one",
+            "interrupt_options": ["A", "B"],
+            "response_time_ms": 10,
+        }
+    )
 
     async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
         assert payload == {
@@ -367,6 +2343,131 @@ def test_websocket_chat_message_forwards_interrupt_reply_id() -> None:
         assert _receive_without_trace(websocket) == {"type": "chat.started", "session_id": "abc"}
         assert _receive_without_trace(websocket) == {"type": "chat.done", "session_id": "abc"}
 
+    assert session_store.input_records[1]["reply_to_interrupt_id"] == "interrupt-1"
+    assert session_store.input_records[1]["parent_input_id"] == "input-1"
+    assert session_store.input_records[1]["status"] == "succeeded"
+
+
+def test_websocket_chat_message_validates_and_forwards_attachment() -> None:
+    session_store = RecordingSessionStore()
+    attachment = {
+        "filename": "note.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 5,
+        "content_base64": "aGVsbG8=",
+    }
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        assert payload["attachments"] == [attachment]
+        yield "done", {"session_id": "abc", "trace_id": "trace-1"}
+
+    client = TestClient(create_app(agent_streamer=fake_agent_streamer, session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "parse this",
+                "source": "tui",
+                "attachments": [attachment],
+            }
+        )
+
+        assert websocket.receive_json() == {
+            "type": "chat.started",
+            "trace_id": "trace-1",
+            "session_id": "abc",
+        }
+        assert websocket.receive_json() == {
+            "type": "chat.done",
+            "trace_id": "trace-1",
+            "session_id": "abc",
+        }
+
+
+@pytest.mark.parametrize(
+    ("attachments", "message"),
+    [
+        ([{"filename": "a.txt"}], "Attachment MIME type must not be empty."),
+        (
+            [
+                {
+                    "filename": "a.txt",
+                    "mime_type": "text/plain",
+                    "size_bytes": 1,
+                    "content_base64": "YQ==",
+                },
+                {
+                    "filename": "b.txt",
+                    "mime_type": "text/plain",
+                    "size_bytes": 1,
+                    "content_base64": "Yg==",
+                },
+            ],
+            "Only one attachment is supported.",
+        ),
+        (
+            [
+                {
+                    "filename": "a.txt",
+                    "mime_type": "text/plain",
+                    "size_bytes": 1,
+                    "content_base64": "not-base64",
+                }
+            ],
+            "Attachment content must be valid base64.",
+        ),
+        (
+            [
+                {
+                    "filename": "a.exe",
+                    "mime_type": "application/octet-stream",
+                    "size_bytes": 1,
+                    "content_base64": "YQ==",
+                }
+            ],
+            "Attachment MIME type is not supported.",
+        ),
+    ],
+)
+def test_websocket_rejects_invalid_attachments(
+    attachments: list[dict[str, object]],
+    message: str,
+) -> None:
+    session_store = RecordingSessionStore()
+    agent_called = False
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        nonlocal agent_called
+        agent_called = True
+        yield "done", {}  # pragma: no cover
+
+    client = TestClient(create_app(agent_streamer=fake_agent_streamer, session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "content": "parse this",
+                "source": "tui",
+                "attachments": attachments,
+            }
+        )
+
+        assert _receive_without_trace(websocket) == {
+            "type": "chat.error",
+            "session_id": "default",
+            "message": "服务暂时遇到问题，请稍后重试。",
+        }
+
+    assert not agent_called
+    assert session_store.input_records == []
+
 
 def test_websocket_forwards_agent_ask_event() -> None:
     session_store = RecordingSessionStore()
@@ -380,8 +2481,6 @@ def test_websocket_forwards_agent_ask_event() -> None:
             "message": "Pick one",
             "options": ["A", "B"],
         }
-        yield "delta", {"session_id": "abc", "content": " after"}
-        yield "done", {"session_id": "abc"}
 
     client = TestClient(create_app(agent_streamer=fake_agent_streamer, session_store=session_store))
 
@@ -410,15 +2509,13 @@ def test_websocket_forwards_agent_ask_event() -> None:
             "message": "Pick one",
             "options": ["A", "B"],
         }
-        assert _receive_without_trace(websocket) == {
-            "type": "chat.delta",
-            "session_id": "abc",
-            "content": " after",
-        }
-        assert _receive_without_trace(websocket) == {"type": "chat.done", "session_id": "abc"}
 
-    assert session_store.input_records[0]["status"] == "succeeded"
-    assert session_store.input_records[0]["result"] == "before after"
+    assert session_store.input_records[0]["status"] == "waiting_for_user"
+    assert session_store.input_records[0]["result"] == "before"
+    assert session_store.input_records[0]["interrupt_id"] == "interrupt-1"
+    assert session_store.input_records[0]["interrupt_kind"] == "choice"
+    assert session_store.input_records[0]["interrupt_message"] == "Pick one"
+    assert session_store.input_records[0]["interrupt_options"] == ["A", "B"]
 
 
 def test_websocket_forwards_agent_trace_without_auditing_result() -> None:
@@ -549,6 +2646,70 @@ def test_websocket_ignores_trace_after_terminal_agent_event() -> None:
     assert session_store.input_records[0]["result"] == "answer"
     assert session_store.input_records[1]["status"] == "succeeded"
     assert session_store.input_records[1]["result"] == "answer"
+
+
+def test_websocket_stops_consuming_agent_stream_after_done() -> None:
+    session_store = RecordingSessionStore()
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        yield "done", {"session_id": payload["session_id"], "trace_id": payload["trace_id"]}
+        await asyncio.sleep(1)
+        yield "trace", {
+            "session_id": payload["session_id"],
+            "trace_id": payload["trace_id"],
+            "kind": "planning",
+            "message": "late progress",
+        }
+
+    client = TestClient(create_app(agent_streamer=fake_agent_streamer, session_store=session_store))
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "first",
+                "source": "tui",
+            }
+        )
+
+        assert websocket.receive_json() == {
+            "type": "chat.started",
+            "trace_id": "trace-1",
+            "session_id": "abc",
+        }
+        assert websocket.receive_json() == {
+            "type": "chat.done",
+            "trace_id": "trace-1",
+            "session_id": "abc",
+        }
+        started_at = time.perf_counter()
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-2",
+                "content": "second",
+                "source": "tui",
+            }
+        )
+        assert websocket.receive_json() == {
+            "type": "chat.started",
+            "trace_id": "trace-2",
+            "session_id": "abc",
+        }
+        assert time.perf_counter() - started_at < 0.5
+        assert websocket.receive_json() == {
+            "type": "chat.done",
+            "trace_id": "trace-2",
+            "session_id": "abc",
+        }
+
+    assert session_store.input_records[0]["status"] == "succeeded"
+    assert session_store.input_records[1]["status"] == "succeeded"
 
 
 def test_websocket_sends_wait_trace_while_agent_stream_is_quiet() -> None:
@@ -715,6 +2876,68 @@ def test_websocket_switches_to_explicit_fresh_session_id() -> None:
     assert session_store.invalid_sessions == ["abc"]
 
 
+def test_websocket_kafka_enabled_enqueues_message_without_agent_call() -> None:
+    """Verify Kafka mode turns WebSocket chat into canonical ingress and returns queued."""
+
+    session_store = RecordingSessionStore()
+    producer = RecordingKafkaProducer()
+    agent_called = False
+
+    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        nonlocal agent_called
+        agent_called = True
+        yield "done", {}  # pragma: no cover
+
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            conversation={"kafka": {"enabled": True}},
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        agent_streamer=fake_agent_streamer,
+        session_store=session_store,
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+
+        queued = websocket.receive_json()
+
+    assert queued["type"] == "chat.queued"
+    assert queued["trace_id"] == "trace-1"
+    assert queued["session_id"] == "abc"
+    assert queued["queue_position"] == 0
+    assert queued["message_id"]
+    assert not agent_called
+    assert len(producer.messages) == 1
+    published = producer.messages[0]
+    assert published["topic"] == "channel.ingress"
+    assert published["key"] == "tui:user-1:abc"
+    value = published["value"]
+    assert value["message_id"] == queued["message_id"]
+    assert value["idempotency_key"] == "trace-1"
+    assert value["conversation_key"] == "tui:user-1:abc"
+    assert value["channel"] == "tui"
+    assert value["tenant_id"] == "user-1"
+    assert value["conversation_id"] == "abc"
+    assert value["session_id"] == "abc"
+    assert value["body"] == "hello"
+    assert session_store.input_records[0]["status"] == "queued"
+
+
 def test_websocket_new_session_command_creates_session_without_agent_call() -> None:
     session_store = RecordingSessionStore()
     session_store.active_sessions["user-1"] = "abc"
@@ -767,7 +2990,7 @@ def test_websocket_stores_terminal_info() -> None:
                 "user_id": "user-1",
                 "content": "hello",
                 "source": "tui",
-                "terminal": {"client": "orange-tui", "platform": "test"},
+                "terminal": {"client": "orange-channel-tui", "platform": "test"},
             }
         )
         websocket.receive_json()
@@ -776,7 +2999,7 @@ def test_websocket_stores_terminal_info() -> None:
     assert session_store.terminal_infos == [
         {
             "source": "tui",
-            "terminal": {"client": "orange-tui", "platform": "test"},
+            "terminal": {"client": "orange-channel-tui", "platform": "test"},
         }
     ]
 
@@ -847,7 +3070,7 @@ def test_websocket_returns_error_when_agent_stream_fails() -> None:
         assert _receive_without_trace(websocket) == {
             "type": "chat.error",
             "session_id": "abc",
-            "message": "agent unavailable",
+            "message": "服务暂时遇到问题，请稍后重试。",
         }
 
     assert session_store.input_records[0]["status"] == "failed"
@@ -879,11 +3102,11 @@ def test_websocket_replaces_empty_agent_error_message() -> None:
         assert _receive_without_trace(websocket) == {
             "type": "chat.error",
             "session_id": "abc",
-            "message": "Agent error.",
+            "message": "服务暂时遇到问题，请稍后重试。",
         }
 
     assert session_store.input_records[0]["status"] == "failed"
-    assert session_store.input_records[0]["error_message"] == "Agent error."
+    assert session_store.input_records[0]["error_message"] == "服务暂时遇到问题，请稍后重试。"
 
 
 def test_websocket_preserves_agent_error_trace_id() -> None:
@@ -921,7 +3144,44 @@ def test_websocket_preserves_agent_error_trace_id() -> None:
             "type": "chat.error",
             "trace_id": "agent-trace-1",
             "session_id": "abc",
-            "message": "agent unavailable",
+            "message": "服务暂时遇到问题，请稍后重试。",
+        }
+
+
+def test_websocket_uses_custom_public_error_message() -> None:
+    session_store = RecordingSessionStore()
+
+    async def failing_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
+        raise AgentStreamError("agent unavailable")
+        yield "done", {}  # pragma: no cover
+
+    client = TestClient(
+        create_app(
+            GatewayConfig(
+                agent_url="http://agent.test",
+                public_error_message="Custom public error.",
+            ),
+            agent_streamer=failing_agent_streamer,
+            session_store=session_store,
+        )
+    )
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+
+        assert _receive_without_trace(websocket) == {"type": "chat.started", "session_id": "abc"}
+        assert _receive_without_trace(websocket) == {
+            "type": "chat.error",
+            "session_id": "abc",
+            "message": "Custom public error.",
         }
 
 
@@ -1032,7 +3292,7 @@ def test_websocket_returns_error_and_skips_side_effects_when_user_id_invalid(
         assert _receive_without_trace(websocket) == {
             "type": "chat.error",
             "session_id": "default",
-            "message": "User ID must not be empty.",
+            "message": "服务暂时遇到问题，请稍后重试。",
         }
 
     assert not agent_called
@@ -1071,7 +3331,7 @@ def test_websocket_new_session_rejects_invalid_user_id_without_creating_session(
         assert _receive_without_trace(websocket) == {
             "type": "chat.error",
             "session_id": "default",
-            "message": "User ID must not be empty.",
+            "message": "服务暂时遇到问题，请稍后重试。",
         }
 
     assert not agent_called

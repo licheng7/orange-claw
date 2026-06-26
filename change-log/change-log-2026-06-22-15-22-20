@@ -1,0 +1,6 @@
+DeepAgents SubAgent registry
+
+- Added agent.subagents configuration models for disabled-by-default custom SubAgent definitions and the DeepAgents general-purpose toggle.
+- Added a configuration-driven SubAgent builder that maps YAML tool allowlists to actual registered DeepAgents tools.
+- Wired build_agent to pass configured SubAgents into create_deep_agent and keep general-purpose disabled by default.
+- Documented a disabled document-reviewer example in orange-claw YAML configs and added focused config/build tests.

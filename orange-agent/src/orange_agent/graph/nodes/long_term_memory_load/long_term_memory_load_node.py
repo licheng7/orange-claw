@@ -11,15 +11,17 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from orange_agent.config import AgentConfig, LongTermMemoryLoadNodeConfig
-from orange_agent.experience_memory import MilvusExperienceLessonStore
+from orange_agent.experience.store import MilvusExperienceLessonStore
 from orange_agent.long_term_memory import (
     EXPLICIT_MEMORIES_KEY,
     LONG_TERM_MEMORY_KEYS,
     RECENT_INTERESTS_KEY,
+    USER_IDENTITY_KEY,
     USER_PREFERENCES_KEY,
     _document_from_store_item,
 )
 from orange_agent.memory_store import user_memory_namespace
+from orange_agent.prompts.graph_nodes import render_long_term_memory_load_system_prompt
 
 logger = logging.getLogger("orange_agent")
 
@@ -29,6 +31,7 @@ LONG_TERM_MEMORY_SYSTEM_PREFIX = (
     "仅作背景，当前用户消息优先。"
 )
 EMPTY_USER_LONG_TERM_MEMORY: dict[str, list[dict[str, Any]]] = {
+    "user_identity": [],
     "user_preferences": [],
     "long_term_rules": [],
     "recent_interested_topics": [],
@@ -37,6 +40,7 @@ EMPTY_USER_LONG_TERM_MEMORY: dict[str, list[dict[str, Any]]] = {
     "experience_lessons": [],
 }
 _SECTION_BY_KEY = {
+    USER_IDENTITY_KEY: "user_identity",
     USER_PREFERENCES_KEY: "user_preferences",
     RECENT_INTERESTS_KEY: "recent_interests",
     EXPLICIT_MEMORIES_KEY: "explicit_memories",
@@ -124,21 +128,25 @@ class LongTermMemoryLoadNode:
     ) -> dict[str, Any]:
         """Load Mongo sources used by long-term context injection."""
 
-        long_term_documents = await self._load_long_term_documents(user_id)
-        recent_profile_items = await self._load_recent_profile_items(user_id, session_id)
-        compressed_memories = await self._load_recent_compressed_memories(
-            user_id,
-            session_id,
-        )
-        experience_lessons = await self._load_recent_experience_lessons(
-            user_id,
-            session_id,
+        (
+            long_term_documents,
+            recent_profile_items,
+            reflection_candidates,
+            compressed_memories,
+            experience_lessons,
+        ) = await asyncio.gather(
+            self._load_long_term_documents(user_id),
+            self._load_recent_profile_items(user_id, session_id),
+            self._load_recent_reflection_candidates(user_id),
+            self._load_recent_compressed_memories(user_id, session_id),
+            self._load_recent_experience_lessons(user_id, session_id),
         )
         return {
             "user_id": user_id,
             "session_id": session_id,
             "long_term_documents": long_term_documents,
             "recent_profile_items": recent_profile_items,
+            "reflection_candidates": reflection_candidates,
             "compressed_memories": compressed_memories,
             "experience_lessons": experience_lessons,
         }
@@ -147,13 +155,16 @@ class LongTermMemoryLoadNode:
         """Read all managed long-term memory keys for the current user."""
 
         namespace = user_memory_namespace(self._namespace_prefix, user_id)
-        documents: dict[str, dict[str, Any]] = {}
-        for key in LONG_TERM_MEMORY_KEYS:
-            item = await asyncio.to_thread(self._memory_store.get, namespace, key)
-            documents[_SECTION_BY_KEY[key]] = _document_from_store_item(
-                item,
-                _SECTION_BY_KEY[key],
-            )
+        items = await asyncio.gather(
+            *[
+                asyncio.to_thread(self._memory_store.get, namespace, key)
+                for key in LONG_TERM_MEMORY_KEYS
+            ]
+        )
+        documents = {
+            _SECTION_BY_KEY[key]: _document_from_store_item(item, _SECTION_BY_KEY[key])
+            for key, item in zip(LONG_TERM_MEMORY_KEYS, items, strict=True)
+        }
         return documents
 
     async def _load_recent_profile_items(
@@ -283,6 +294,9 @@ class LongTermMemoryLoadNode:
         documents = source.get("long_term_documents")
         if not isinstance(documents, dict):
             return False
+        identity_document = documents.get("user_identity")
+        if isinstance(identity_document, dict) and identity_document.get("fields"):
+            return True
         return any(document.get("entries") for document in documents.values())
 
     def _assemble_deterministic_memory(
@@ -297,16 +311,48 @@ class LongTermMemoryLoadNode:
             memory["user_preferences"] = self._document_entries(
                 documents.get("user_preferences")
             )
+            memory["user_identity"] = self._identity_document_entries(
+                documents.get("user_identity")
+            )
+            memory["long_term_rules"] = self._document_entries(
+                documents.get("long_term_rules")
+            )
             memory["recent_interested_topics"] = self._document_entries(
                 documents.get("recent_interests")
             )
             memory["explicit_memories"] = self._document_entries(
                 documents.get("explicit_memories")
             )
+        memory["long_term_rules"].extend(
+            self._reflection_rules(source.get("reflection_candidates"))
+        )
         memory["recent_interested_topics"].extend(
             self._recent_profile_topics(source.get("recent_profile_items"))
         )
         return memory
+
+    async def _load_recent_reflection_candidates(self, user_id: str) -> list[dict[str, Any]]:
+        """Load recent reflection candidate rows for stable rule consolidation."""
+
+        loader = getattr(self._memory_store, "recent_reflection_candidates", None)
+        if loader is None:
+            return []
+        try:
+            candidates = await asyncio.to_thread(
+                loader,
+                user_id=user_id,
+                issue_type="tool_failure",
+                limit=self._config.experience_lesson_limit,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "agent.graph.long_term_memory_load.reflection_candidates_load_failed user_id=%s",
+                user_id,
+            )
+            return []
+        if not isinstance(candidates, list):
+            return []
+        return [item for item in candidates if isinstance(item, dict)]
 
     def _document_entries(self, document: Any) -> list[dict[str, Any]]:
         """Return normalized entries from one managed long-term memory document."""
@@ -314,6 +360,27 @@ class LongTermMemoryLoadNode:
         if not isinstance(document, dict):
             return []
         return self._normalize_items(document.get("entries"))
+
+    def _identity_document_entries(self, document: Any) -> list[dict[str, Any]]:
+        """Return user identity fields as stable long-term memory items."""
+
+        if not isinstance(document, dict):
+            return []
+        fields = document.get("fields")
+        if not isinstance(fields, dict):
+            return []
+        identity: dict[str, Any] = {
+            str(key): self._json_safe_value(value)
+            for key, value in fields.items()
+            if str(key).strip() and self._json_safe_value(value) not in ("", None, [], {})
+        }
+        if not identity:
+            return []
+        for metadata_key in ("updated_at", "onboarding_id", "session_id"):
+            value = self._json_safe_value(document.get(metadata_key))
+            if value not in ("", None, [], {}):
+                identity[metadata_key] = value
+        return [identity]
 
     def _recent_profile_topics(self, raw_items: Any) -> list[dict[str, Any]]:
         """Map recent profile rows into recent topic entries for context injection."""
@@ -353,6 +420,30 @@ class LongTermMemoryLoadNode:
             if self._json_safe_value(value) not in ("", None, [], {})
         }
 
+    def _reflection_rules(self, raw_items: Any) -> list[dict[str, Any]]:
+        """Convert stable reflection candidates into long-term rule entries."""
+
+        if not isinstance(raw_items, list):
+            return []
+        rules: list[dict[str, Any]] = []
+        for raw_item in raw_items:
+            if not isinstance(raw_item, dict):
+                continue
+            text = str(raw_item.get("evidence", "")).strip() or str(raw_item.get("text", "")).strip()
+            if not text:
+                continue
+            rules.append(
+                {
+                    "text": text,
+                    "source": "reflection",
+                    "issue_type": raw_item.get("issue_type"),
+                    "support_count": raw_item.get("support_count"),
+                    "updated_at": raw_item.get("updated_at"),
+                    "semantic_key": raw_item.get("issue_type"),
+                }
+            )
+        return rules
+
     def _needs_llm_fallback(
         self,
         source: dict[str, Any],
@@ -369,6 +460,7 @@ class LongTermMemoryLoadNode:
         return not any(
             memory.get(section)
             for section in (
+                "user_identity",
                 "user_preferences",
                 "recent_interested_topics",
                 "explicit_memories",
@@ -381,7 +473,12 @@ class LongTermMemoryLoadNode:
         documents = source.get("long_term_documents")
         if not isinstance(documents, dict):
             return False
-        known_sections = {"user_preferences", "recent_interests", "explicit_memories"}
+        known_sections = {
+            "user_identity",
+            "user_preferences",
+            "recent_interests",
+            "explicit_memories",
+        }
         for section, document in documents.items():
             if section in known_sections or not isinstance(document, dict):
                 continue
@@ -437,6 +534,8 @@ class LongTermMemoryLoadNode:
             base_url=self._config.url,
             streaming=False,
             use_responses_api=False,
+            timeout=self._config.timeout_seconds,
+            max_retries=0,
         )
         return self._model
 
@@ -550,20 +649,9 @@ class LongTermMemoryLoadNode:
         return memory
 
     def _system_prompt(self) -> str:
-        """Return strict JSON instructions for organizing user long-term memory."""
+        """Return centralized long-term memory load system prompt text for legacy callers."""
 
-        return (
-            "你是 Orange 的长期记忆加载节点。根据输入中的 agent_recent_profile_memory "
-            "和 agent_long_term_memory 内容，整理出只对当前 user_id/session_id 有用的长期记忆。"
-            "只返回 JSON，不要返回 Markdown 或解释。JSON 顶层必须包含 user_long_term_memory，"
-            "其中必须有四个数组字段：user_preferences、long_term_rules、"
-            "recent_interested_topics、explicit_memories。"
-            "user_preferences 放用户偏好；long_term_rules 放长期规则、稳定约束和持续有效的决定；"
-            "recent_interested_topics 放近期感兴趣话题；"
-            "explicit_memories 放用户明确要求记住的内容。"
-            "数组元素必须是对象，优先使用 text、source、evidence、mentioned_at 字段。"
-            "没有内容时使用空数组。"
-        )
+        return render_long_term_memory_load_system_prompt().text
 
 
 def render_user_long_term_memory_context(memory: dict[str, Any]) -> str:

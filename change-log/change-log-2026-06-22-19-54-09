@@ -1,0 +1,6 @@
+Fix Kafka egress scaling and command dispatch concurrency.
+
+- Use per-Gateway-instance Kafka egress consumer groups so outbound events are broadcast to every replica and only the WebSocket owner sends locally.
+- Keep committing non-owner egress offsets after zero local socket sends while preserving retry behavior for real push failures.
+- Start conversation command execution tasks in the background so unrelated sessions are not blocked by one long Agent stream.
+- Add regression tests for egress broadcast group IDs, zero-local-send commits, and concurrent command dispatch.

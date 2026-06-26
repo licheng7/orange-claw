@@ -6,7 +6,7 @@
 
 - `orange-agent/src/orange_agent/` 用于面向 DeepAgents 的 agent 包。
 - `orange-gateway/src/orange_gateway/` 用于 FastAPI gateway 包。
-- `orange-tui/src/orange_tui/` 用于 Textual TUI 包。
+- `orange-channel/src/orange_channel/` 用于统一 Channel 包，其中 `orange_channel.tui` 是唯一 TUI 实现。
 
 目录名使用连字符，Python import 包名使用下划线。新增模块应聚焦于单一职责。自动化测试放在 `tests/` 下；当按被覆盖的包或行为镜像目录结构能提升可读性时，应这样组织测试。避免过早引入宽泛的工具模块，直到重复使用让抽象变得值得。
 
@@ -30,7 +30,7 @@ python -m ruff check .
 ```sh
 orange-agent --help
 orange-gateway --host 127.0.0.1 --port 8080
-orange-tui --gateway-url http://127.0.0.1:8080
+orange-channel tui start --gateway-url http://127.0.0.1:8080
 ```
 
 ## 编码风格与命名约定
@@ -41,7 +41,7 @@ Ruff 是默认 linter。当 lint 或格式化规则发生变化时，同步更�
 
 ## 配置与方法文档
 
-`config/orange-claw.yaml` 中每个配置项附近都必须有注释，说明其用途、受限时可接受的取值，以及空值或 `null` 在有意义时会产生的效果。新增配置字段时，必须在同一次变更中更新 YAML 注释。
+`config/orange-agent.yaml` 和 `config/orange-gateway.yaml` 中每个配置项附近都必须有注释，说明其用途、受限时可接受的取值，以及空值或 `null` 在有意义时会产生的效果。新增配置字段时，必须在同一次变更中更新 YAML 注释。
 
 新增或修改 Python 函数、类方法时，必须新增或更新方法级文档。优先使用简洁的 docstring，说明方法职责、重要副作用，以及任何不明显的校验或回退行为。
 
@@ -61,3 +61,6 @@ Pull request 应说明目的、列出重要变更、包含测试结果或手动�
 1、新增/修改代码时要增加/变更方法注释，添加注释很重要
 2、强调类和方法的封装，每个方法只做一件事
 3、自定义的工具放到独立文件夹下，且每个工具独立类文件
+
+## change log
+1、从下一次更新代码开始，当前工程目录下创建change-log文件夹，每次更新要新建一个log日志记录本次变更了什么，log格式为change-log-YYYY-MM-DD-HH-MM-SS，log记录使用中文

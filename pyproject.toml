@@ -20,16 +20,19 @@ dependencies = [
     "langchain-openai",
     "langchain-quickjs>=0.1.0",
     "langchain-tavily",
+    "openai",
     "openpyxl",
     "pydantic",
     "pymilvus",
     "pymongo",
     "pypdf",
     "python-docx",
+    "python-multipart",
     "PyYAML",
     "reportlab",
     "RestrictedPython",
     "redis",
+    "aiokafka",
     "textual",
     "typer",
     "unstructured==0.16.25",
@@ -45,35 +48,46 @@ dev = [
 
 [project.scripts]
 orange-agent = "orange_agent.cli:main"
+orange-agent-post-turn-worker = "orange_agent.post_turn_worker_cli:main"
 orange-gateway = "orange_gateway.cli:main"
+orange-gateway-sw = "orange_gateway.scheduler_cli:main"
 gateway-scheduler-worker = "orange_gateway.scheduler_cli:main"
-orange-tui = "orange_tui.cli:main"
-
-[tool.setuptools]
-packages = [
-    "orange_agent",
-    "orange_agent.graph",
-    "orange_agent.graph.nodes",
-    "orange_agent.graph.nodes.compliance_review",
-    "orange_agent.graph.nodes.message_context_compose",
-    "orange_common",
-    "orange_gateway",
-    "orange_tui",
-]
+gateway-conversation-worker = "orange_gateway.conversation_cli:main"
+orange-channel = "orange_channel.cli:main"
+orange-channel-web-ui = "orange_channel.web_ui.cli:main"
+orange-web-ui-start = "orange_channel.scripts:web_ui_start"
+orange-web-ui-stop = "orange_channel.scripts:web_ui_stop"
 
 [tool.setuptools.package-dir]
 orange_agent = "orange-agent/src/orange_agent"
+orange_channel = "orange-channel/src/orange_channel"
 orange_common = "orange-common/src/orange_common"
 orange_gateway = "orange-gateway/src/orange_gateway"
-orange_tui = "orange-tui/src/orange_tui"
+
+[tool.setuptools.packages.find]
+where = [
+    "orange-agent/src",
+    "orange-channel/src",
+    "orange-common/src",
+    "orange-gateway/src",
+]
+include = [
+    "orange_agent*",
+    "orange_channel*",
+    "orange_common*",
+    "orange_gateway*",
+]
+
+[tool.setuptools.package-data]
+orange_channel = ["web_ui/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [
     "orange-agent/src",
+    "orange-channel/src",
     "orange-common/src",
     "orange-gateway/src",
-    "orange-tui/src",
 ]
 
 [tool.ruff]

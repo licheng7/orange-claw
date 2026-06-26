@@ -1,0 +1,60 @@
+本次变更：修复 LangGraph 外层流程中“组装上下文信息”节点的若干问题。
+
+背景：
+应用户要求审查 message_context_compose（节点9）的上下文组装流程，发现 3 个会实质影响多轮表现的问题 + 1 个不变量一致性次要项，并按确认范围全部修复。
+
+问题与修复：
+
+1. 多轮历史默认完全不进入上下文（已确认为 Bug）
+   - 现象：service 层入口 `_runtime_messages` 每轮只传单条用户消息，外层 graph 的
+     messages 无 add_messages reducer，内层 DeepAgents 每轮用独立 thread_id，因此短期
+     多轮历史的唯一通道是 `short_term_memory_summary` JSON 块，而该块由
+     `include_short_term_history` 控制、默认 False，导致追问/指代等多轮场景缺失上下文。
+   - 修复：`MessageContextComposeNodeConfig.include_short_term_history` 默认值
+     False → True（orange-agent/src/orange_agent/config.py）；同步更新
+     config/templates/orange-agent.yaml 注释。寒暄/纠正类输入仍由
+     `_is_social_or_correction_input` 自动抑制历史，逻辑不变。
+
+2. 相关性过滤口径与 query 改写不一致，易误删上下文
+   - 现象：`_filtered_long_term_memory` / `_filtered_intent_memory_recall` 用原始用户
+     输入做字面 token 重叠过滤，未使用 query_rewrite 改写后的 query；且“无字面交集即
+     整项丢弃”，同义/改述/跨语言相关项被静默删除。
+   - 修复（message_context_compose_node.py）：
+     - 新增 `_relevance_query`，过滤口径优先采用 `query_rewrite_result`，无改写时回退
+       原始输入；长期记忆与召回过滤共用该口径。
+     - 新增 `_recent_fallback_items`：长期记忆非稳定段在无字面交集时保留最近 N 条，
+       N 由新增配置 `long_term_relevance_fallback_count`（默认 2，ge=0）控制。社交/纠正
+       输入仍按原始输入门控，仅 token 重叠改用改写口径。
+
+3. 尺寸裁剪用字符数而非 token，且静默丢弃昂贵节点产物
+   - 修复（message_context_compose_node.py）：
+     - 新增配置 `context_token_limit`（默认 null，优先于 context_char_limit）；
+       `_bounded_context` 改为通过 `_context_budget` 选择 token 估算（estimate_tokens）
+       或字符计数裁剪。
+     - 新增 `_log_context_trim`：裁剪命中时 logger.info 记录被移除 section 与估算大小，
+       避免静默截断被误读为“已覆盖”。
+
+4. （次要项 N1）attachment_parse 禁用返回不一致
+   - 现象：禁用分支返回 `{}`，破坏“禁用节点返回空但拓扑稳定”的不变量。
+   - 修复（attachment_parse_node.py）：禁用分支返回
+     `{ATTACHMENT_PARSE_RESULT_STATE_KEY: [], ATTACHMENT_PARSE_COMPLETE_STATE_KEY: True}`，
+     与其他禁用节点一致。
+
+未处理（仅记录为后续项）：
+- N2 跨片段去重：同一事实可能同时出现在短期摘要、长期记忆、意图召回三块，组装层未做
+  跨块去重。
+- N3 query_rewrite 节点内重复渲染记忆做预算估算，属效率问题。
+
+测试覆盖：
+- tests/test_message_context_compose_node.py：
+  - 调整原“默认不注入短期历史”用例为显式 disabled 用例，新增“默认注入短期历史”用例；
+  - 新增改写 query 对齐过滤、无交集保底最近 N 条、token 裁剪+裁剪日志三个用例。
+- tests/test_attachment_parse_node.py：新增禁用节点返回规范化空结果用例。
+- tests/test_graph_config.py：模板默认值断言更新为 include_short_term_history=True。
+- tests/test_agent_service_streaming.py：更新 deepagents 上下文日志用例断言（短期摘要现按
+  默认进入上下文）。
+
+验证：
+- python -m pytest 针对上述受影响文件全部通过；ruff check 通过。
+- 说明：仓库快照中存在与本次变更无关的预存在失败（依赖长驻后台 worker 的轮询用例、
+  deno 沙箱、中英文 prompt 断言不匹配等），已确认在还原默认值后仍失败，非本次引入。

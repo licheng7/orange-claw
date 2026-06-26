@@ -1,0 +1,9 @@
+变更摘要：
+- 修复 Agent 默认 create_app() 启动路径，startup 会解析 config/orange-claw.yaml 后按 cancel_bus.enabled 创建并启动 Redis cancel listener。
+- 保留 cancel bus 可选语义：禁用时不连接 Redis，启动或发布失败不影响本机取消流程。
+- 为 onboarding 写入、normalize-and-write 写入、user identity init 增加 execution_id 幂等重试保护。
+- 将 execution_id 与请求指纹写入用户身份长期记忆文档，重复相同请求直接返回已有结果，不重复落库。
+- 相同 execution_id 携带不同 payload 时返回 409，避免脏重放覆盖已有记忆。
+
+验证：
+- 新增 Agent service 单元测试覆盖 cancel bus startup/shutdown、禁用不连接、幂等重试与冲突路径。

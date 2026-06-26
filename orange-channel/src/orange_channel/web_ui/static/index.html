@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Orange Claw Web UI</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+    <script src="/config.js"></script>
+    <script defer src="/assets/app.js"></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <h1>Orange Claw</h1>
+          <p id="connection-status">Disconnected</p>
+        </div>
+        <div class="topbar-actions">
+          <button id="new-session-button" type="button" class="secondary">New session</button>
+          <button id="connect-button" type="button">Connect</button>
+        </div>
+      </header>
+
+      <details class="identity" aria-label="Channel identity">
+        <summary>Identity &amp; session</summary>
+        <div class="identity-grid">
+          <label>
+            User
+            <input id="user-id" autocomplete="off" />
+          </label>
+          <label>
+            Session
+            <input id="session-id" autocomplete="off" />
+          </label>
+          <label>
+            Tenant
+            <input id="tenant-id" autocomplete="off" />
+          </label>
+        </div>
+        <p class="identity-hint">
+          A device user ID is generated automatically and stored in this browser.
+        </p>
+      </details>
+
+      <section id="messages" class="messages" aria-live="polite"></section>
+
+      <p id="progress-status" class="progress-status" aria-live="polite" hidden></p>
+
+      <form id="composer" class="composer">
+        <div class="composer-main">
+          <textarea
+            id="message-input"
+            rows="3"
+            placeholder="Message Orange Claw (Enter to send, Shift+Enter for newline)"
+          ></textarea>
+          <div id="attachment-bar" class="attachment-bar" hidden>
+            <span id="attachment-name" class="attachment-chip"></span>
+            <button id="attachment-clear" type="button" class="link">Clear</button>
+          </div>
+        </div>
+        <div class="composer-actions">
+          <input
+            id="attachment-input"
+            type="file"
+            hidden
+            accept=".png,.jpg,.jpeg,.gif,.webp,.bmp,.pdf,.doc,.docx,.xls,.xlsx,.md,.markdown,.txt"
+          />
+          <button id="attach-button" type="button" class="secondary" title="Attach a file">
+            Attach
+          </button>
+          <button id="stop-button" type="button" class="secondary" disabled>Stop</button>
+          <button id="send-button" type="submit">Send</button>
+        </div>
+      </form>
+    </main>
+  </body>
+</html>

@@ -4,7 +4,7 @@ import re
 from io import StringIO
 
 import pytest
-from orange_tui.app import (
+from orange_channel.tui.app import (
     CLEAR_SCREEN,
     HELP_TEXT,
     REMOTE_GATEWAY_COMMANDS,
@@ -13,12 +13,17 @@ from orange_tui.app import (
     TEXTUAL_HELP_TEXT,
     TURN_MARKER_STYLE,
     ChatInput,
+    ChoicePrompt,
     CommandListItem,
     OrangeTuiApp,
+    TerminalReplApp,
     build_chat_message,
+    build_client_hello_message,
+    build_onboarding_reply_message,
     coerce_gateway_error_message,
     format_gateway_error_message,
     format_gateway_event,
+    format_queue_event,
     format_trace_progress,
     gateway_url_to_cancel_url,
     gateway_url_to_ws_url,
@@ -30,8 +35,18 @@ from orange_tui.app import (
     stream_chat_response,
     websocket_connect_kwargs,
 )
-from orange_tui.config import TuiConfig
-from orange_tui.welcome import WELCOME_MESSAGES
+from orange_channel.tui.attachments import (
+    AttachmentError,
+    ChatAttachmentManager,
+    is_single_local_file_paste,
+)
+from orange_channel.tui.config import (
+    TuiConfig,
+    TuiConfigError,
+    default_config_path,
+    load_tui_config,
+)
+from orange_channel.tui.welcome import WELCOME_MESSAGES
 from textual import events
 from textual.widgets import Footer, ListView, Static
 
@@ -42,8 +57,12 @@ class FakeWebSocket:
     def __init__(self, messages: list[dict[str, object]]) -> None:
         self.messages = [json.dumps(message) for message in messages]
         self.sent: list[str] = []
+        self.hello_sent: list[str] = []
 
     async def send(self, message: str) -> None:
+        if json.loads(message).get("type") == "client.hello":
+            self.hello_sent.append(message)
+            return
         self.sent.append(message)
 
     async def recv(self) -> str:
@@ -55,8 +74,12 @@ class FakeWebSocket:
 class HoldingWebSocket:
     def __init__(self) -> None:
         self.sent: list[str] = []
+        self.hello_sent: list[str] = []
 
     async def send(self, message: str) -> None:
+        if json.loads(message).get("type") == "client.hello":
+            self.hello_sent.append(message)
+            return
         self.sent.append(message)
 
     async def recv(self) -> str:
@@ -69,7 +92,7 @@ def _use_test_device_user_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep default TUI identity generation inside tests deterministic."""
 
     monkeypatch.setattr(
-        "orange_tui.user_identity.load_or_create_device_user_id",
+        "orange_channel.tui.user_identity.load_or_create_device_user_id",
         lambda: TEST_DEVICE_USER_ID,
     )
 
@@ -85,10 +108,14 @@ class ScriptedWebSocket:
             for result in recv_results
         ]
         self.sent: list[str] = []
+        self.hello_sent: list[str] = []
 
     async def send(self, message: str) -> None:
         """Record a message sent by the app."""
 
+        if json.loads(message).get("type") == "client.hello":
+            self.hello_sent.append(message)
+            return
         self.sent.append(message)
 
     async def recv(self) -> str:
@@ -110,11 +137,15 @@ class ControlledWebSocket:
         """Initialize empty inbound and outbound queues."""
 
         self.sent: list[str] = []
+        self.hello_sent: list[str] = []
         self.recv_queue: asyncio.Queue[str | BaseException] = asyncio.Queue()
 
     async def send(self, message: str) -> None:
         """Record a message sent by the app."""
 
+        if json.loads(message).get("type") == "client.hello":
+            self.hello_sent.append(message)
+            return
         self.sent.append(message)
 
     async def recv(self) -> str:
@@ -246,6 +277,181 @@ def test_gateway_url_to_ws_url_rejects_unsupported_scheme() -> None:
         gateway_url_to_ws_url("ftp://example.com")
 
 
+def test_build_chat_message_includes_attachment_payload() -> None:
+    attachment = {
+        "filename": "note.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 5,
+        "content_base64": "aGVsbG8=",
+    }
+
+    payload = json.loads(
+        build_chat_message(
+            "parse this",
+            session_id="abc",
+            user_id="user-1",
+            trace_id="trace-1",
+            attachments=[attachment],
+        )
+    )
+
+    assert payload["attachments"] == [attachment]
+
+
+def test_chat_attachment_manager_prepares_single_file_payload(tmp_path) -> None:  # noqa: ANN001
+    path = tmp_path / "note.txt"
+    path.write_text("hello", encoding="utf-8")
+    manager = ChatAttachmentManager()
+
+    attachment = manager.attach_pasted_path(str(path))
+
+    assert attachment.filename == "note.txt"
+    assert attachment.mime_type == "text/plain"
+    assert attachment.size_bytes == 5
+    assert attachment.content_base64 == "aGVsbG8="
+    assert manager.payloads() == [attachment.to_payload()]
+
+
+def test_chat_attachment_manager_prepares_file_uri_payload(tmp_path) -> None:  # noqa: ANN001
+    """Verify terminal file URI paste text resolves to a local attachment."""
+
+    path = tmp_path / "note.txt"
+    path.write_text("hello", encoding="utf-8")
+    manager = ChatAttachmentManager()
+
+    attachment = manager.attach_pasted_path(path.as_uri())
+
+    assert attachment.filename == "note.txt"
+    assert attachment.content_base64 == "aGVsbG8="
+    assert is_single_local_file_paste(path.as_uri())
+
+
+def test_chat_attachment_manager_extracts_mixed_input_path_and_question(tmp_path) -> None:  # noqa: ANN001
+    """Verify a path-only line becomes an attachment and is removed from content."""
+
+    path = tmp_path / "picture.jpg"
+    path.write_bytes(b"image")
+    manager = ChatAttachmentManager()
+
+    submission = manager.prepare_submission(f"{path}\n这个图片讲了啥?")
+
+    assert submission.content == "这个图片讲了啥?"
+    assert submission.attachments == [
+        {
+            "filename": "picture.jpg",
+            "mime_type": "image/jpeg",
+            "size_bytes": 5,
+            "content_base64": "aW1hZ2U=",
+        }
+    ]
+
+
+def test_chat_attachment_manager_extracts_quoted_wechat_path(tmp_path) -> None:  # noqa: ANN001
+    """Verify quoted path-only lines support spaces like WeChat local file paths."""
+
+    path = tmp_path / "Application Support" / "3911781258055_.pic.jpg"
+    path.parent.mkdir()
+    path.write_bytes(b"image")
+    manager = ChatAttachmentManager()
+
+    submission = manager.prepare_submission(f"'{path}'\n这个图片讲了啥?")
+
+    assert submission.content == "这个图片讲了啥?"
+    assert submission.attachments[0]["filename"] == "3911781258055_.pic.jpg"
+
+
+def test_chat_attachment_manager_extracts_percent_encoded_file_uri(tmp_path) -> None:  # noqa: ANN001
+    """Verify file URIs decode percent-encoded spaces before attachment lookup."""
+
+    path = tmp_path / "Application Support" / "3911781258055_.pic.jpg"
+    path.parent.mkdir()
+    path.write_bytes(b"image")
+    manager = ChatAttachmentManager()
+
+    submission = manager.prepare_submission(f"{path.as_uri()}\n这个图片讲了啥?")
+
+    assert submission.content == "这个图片讲了啥?"
+    assert submission.attachments[0]["filename"] == "3911781258055_.pic.jpg"
+    assert is_single_local_file_paste(path.as_uri())
+
+
+def test_chat_attachment_manager_extracts_backslash_escaped_path(tmp_path) -> None:  # noqa: ANN001
+    """Verify shell-escaped path spaces are treated as one local file path."""
+
+    path = tmp_path / "Application Support" / "note.txt"
+    path.parent.mkdir()
+    path.write_text("hello", encoding="utf-8")
+    manager = ChatAttachmentManager()
+
+    escaped_path = str(path).replace(" ", "\\ ")
+    submission = manager.prepare_submission(f"{escaped_path}\nparse")
+
+    assert submission.content == "parse"
+    assert submission.attachments[0]["filename"] == "note.txt"
+
+
+def test_chat_attachment_manager_rejects_multiple_mixed_input_paths(tmp_path) -> None:  # noqa: ANN001
+    """Reject mixed input when it contains more than one path-only file line."""
+
+    first = tmp_path / "a.txt"
+    second = tmp_path / "b.txt"
+    first.write_text("a", encoding="utf-8")
+    second.write_text("b", encoding="utf-8")
+    manager = ChatAttachmentManager()
+
+    with pytest.raises(AttachmentError, match="一次只能附加 1 个文件"):
+        manager.prepare_submission(f"{first}\n{second}\nparse")
+
+
+def test_chat_attachment_manager_rejects_mixed_input_when_attachment_pending(
+    tmp_path,
+) -> None:  # noqa: ANN001
+    """Reject input-path extraction when a separate pending attachment already exists."""
+
+    first = tmp_path / "a.txt"
+    second = tmp_path / "b.txt"
+    first.write_text("a", encoding="utf-8")
+    second.write_text("b", encoding="utf-8")
+    manager = ChatAttachmentManager()
+    manager.attach_pasted_path(str(first))
+
+    with pytest.raises(AttachmentError, match="已有附件"):
+        manager.prepare_submission(f"{second}\nparse")
+
+
+def test_chat_attachment_manager_rejects_multiple_paths(tmp_path) -> None:  # noqa: ANN001
+    first = tmp_path / "a.txt"
+    second = tmp_path / "b.txt"
+    first.write_text("a", encoding="utf-8")
+    second.write_text("b", encoding="utf-8")
+    manager = ChatAttachmentManager()
+
+    with pytest.raises(AttachmentError, match="一次只能"):
+        manager.attach_pasted_path(f"{first} {second}")
+
+
+def test_chat_attachment_manager_rejects_multiple_file_uris(tmp_path) -> None:  # noqa: ANN001
+    """Reject terminal paste text that contains more than one file URI."""
+
+    first = tmp_path / "a.txt"
+    second = tmp_path / "b.txt"
+    first.write_text("a", encoding="utf-8")
+    second.write_text("b", encoding="utf-8")
+    manager = ChatAttachmentManager()
+
+    with pytest.raises(AttachmentError, match="一次只能"):
+        manager.attach_pasted_path(f"{first.as_uri()} {second.as_uri()}")
+
+
+def test_chat_attachment_manager_rejects_unsupported_extension(tmp_path) -> None:  # noqa: ANN001
+    path = tmp_path / "tool.exe"
+    path.write_text("x", encoding="utf-8")
+    manager = ChatAttachmentManager()
+
+    with pytest.raises(AttachmentError, match="暂不支持"):
+        manager.attach_pasted_path(str(path))
+
+
 @pytest.mark.parametrize(
     ("gateway_url", "expected"),
     [
@@ -290,10 +496,11 @@ def test_redact_display_secrets_redacts_known_key_shapes() -> None:
 def test_build_chat_message_uses_gateway_wire_format(monkeypatch) -> None:  # noqa: ANN001
     """Verify default chat payloads use the persisted device user ID."""
 
-    monkeypatch.setattr("orange_tui.app.platform.platform", lambda: "test-platform")
+    monkeypatch.setattr("orange_channel.tui.app.platform.platform", lambda: "test-platform")
 
     payload = json.loads(build_chat_message("hello"))
     assert payload.pop("trace_id").startswith("oc-")
+    assert payload.pop("timezone")
     assert payload == {
         "type": "chat.message",
         "session_id": "default",
@@ -301,9 +508,46 @@ def test_build_chat_message_uses_gateway_wire_format(monkeypatch) -> None:  # no
         "content": "hello",
         "source": "tui",
         "terminal": {
-            "client": "orange-tui",
+            "client": "orange-channel-tui",
             "platform": "test-platform",
         },
+    }
+
+
+def test_build_client_hello_message_uses_gateway_wire_format(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr("platform.platform", lambda: "TestOS")
+
+    payload = json.loads(
+        build_client_hello_message(session_id="session-1", user_id="user-1")
+    )
+
+    assert payload == {
+        "type": "client.hello",
+        "session_id": "session-1",
+        "user_id": "user-1",
+        "source": "tui",
+        "terminal": {"client": "orange-channel-tui", "platform": "TestOS"},
+    }
+
+
+def test_build_onboarding_reply_message_uses_gateway_wire_format() -> None:
+    payload = json.loads(
+        build_onboarding_reply_message(
+            content="hello",
+            session_id="session-1",
+            user_id="user-1",
+            onboarding_id="onboarding:user-1",
+            step="greeting",
+        )
+    )
+
+    assert payload == {
+        "type": "onboarding.reply",
+        "session_id": "session-1",
+        "user_id": "user-1",
+        "onboarding_id": "onboarding:user-1",
+        "step": "greeting",
+        "content": "hello",
     }
 
 
@@ -311,6 +555,93 @@ def test_tui_config_defaults_to_persistent_device_user_id() -> None:
     """Verify TUI config uses the local persisted identity by default."""
 
     assert TuiConfig().default_user_id == TEST_DEVICE_USER_ID
+
+
+def test_tui_config_defaults_gateway_retry_settings() -> None:
+    """Verify default gateway retry settings match the high-availability policy."""
+
+    config = TuiConfig()
+
+    assert config.gateway_retry_attempts == 20
+    assert config.gateway_retry_interval_seconds == 3.0
+
+
+def test_default_tui_config_path_falls_back_to_template(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:  # noqa: ANN001
+    """Verify TUI config discovery works when only templates are published."""
+
+    module_file = tmp_path / "orange-channel" / "src" / "orange_channel" / "tui" / "config.py"
+    module_file.parent.mkdir(parents=True)
+    module_file.write_text("# test module marker\n", encoding="utf-8")
+    template_path = tmp_path / "config" / "templates" / "orange-channel-tui.yaml"
+    template_path.parent.mkdir(parents=True)
+    template_path.write_text("gateway_url: http://127.0.0.1:8080\n", encoding="utf-8")
+    monkeypatch.setattr("orange_channel.tui.config.__file__", str(module_file))
+
+    assert default_config_path() == template_path
+
+
+def test_default_tui_config_path_does_not_fall_back_to_legacy_template(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:  # noqa: ANN001
+    """Verify TUI defaults ignore the legacy monolithic config template."""
+
+    module_file = tmp_path / "orange-channel" / "src" / "orange_channel" / "tui" / "config.py"
+    module_file.parent.mkdir(parents=True)
+    module_file.write_text("# test module marker\n", encoding="utf-8")
+    legacy_template_path = tmp_path / "config" / "templates" / "orange-claw.yaml"
+    legacy_template_path.parent.mkdir(parents=True)
+    legacy_template_path.write_text("tui: {}\n", encoding="utf-8")
+    monkeypatch.setattr("orange_channel.tui.config.__file__", str(module_file))
+
+    assert default_config_path() == tmp_path / "config" / "orange-channel-tui.yaml"
+
+
+def test_load_tui_config_reads_yaml(tmp_path) -> None:  # noqa: ANN001
+    """Verify TUI YAML config is loaded from the channel config file."""
+
+    config_path = tmp_path / "orange-channel-tui.yaml"
+    config_path.write_text(
+        """
+gateway_url: "http://gateway.test"
+gateway_retry_attempts: 7
+gateway_retry_interval_seconds: 1.5
+""",
+        encoding="utf-8",
+    )
+
+    config = load_tui_config(config_path)
+
+    assert str(config.gateway_url) == "http://gateway.test/"
+    assert config.gateway_retry_attempts == 7
+    assert config.gateway_retry_interval_seconds == 1.5
+    assert config.default_user_id == TEST_DEVICE_USER_ID
+
+
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [
+        ("gateway_retry_attempts: 0", "gateway_retry_attempts"),
+        ("gateway_retry_interval_seconds: 0", "gateway_retry_interval_seconds"),
+        ("gateway_url: ''", "gateway_url"),
+    ],
+)
+def test_load_tui_config_rejects_invalid_fields(tmp_path, body: str, field: str) -> None:  # noqa: ANN001
+    """Verify invalid TUI YAML fields are reported as configuration errors."""
+
+    config_path = tmp_path / "orange-channel-tui.yaml"
+    config_path.write_text(
+        f"""
+{body}
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(TuiConfigError, match=field):
+        load_tui_config(config_path)
 
 
 def test_build_chat_message_accepts_trace_id() -> None:
@@ -535,7 +866,7 @@ def test_stream_chat_response_prints_gateway_error() -> None:
                 "type": "chat.error",
                 "session_id": "default",
                 "trace_id": "oc-trace-1",
-                "message": "",
+                "message": "服务暂时遇到问题，请稍后重试。",
             },
         ]
     )
@@ -544,7 +875,7 @@ def test_stream_chat_response_prints_gateway_error() -> None:
     asyncio.run(stream_chat_response(websocket, output))
 
     assert output.getvalue() == (
-        "error> Gateway returned an error without details. (trace_id=oc-trace-1)\n"
+        "error> 服务暂时遇到问题，请稍后重试。 (trace_id=oc-trace-1)\n"
     )
 
 
@@ -721,6 +1052,31 @@ def test_format_gateway_event_appends_streaming_agent_content() -> None:
     assert interrupt_id is None
 
 
+def test_format_gateway_event_displays_queue_events() -> None:
+    """Verify server-side queue events render as visible status lines."""
+    text, agent_content, agent_active, interrupt_id = format_gateway_event(
+        {
+            "type": "chat.queued",
+            "session_id": "default",
+            "trace_id": "trace-1",
+            "queue_position": 2,
+        },
+        agent_content="",
+        agent_active=False,
+    )
+
+    assert text == "queue> 已排队，当前位置 2"
+    assert agent_content == ""
+    assert agent_active is False
+    assert interrupt_id is None
+    assert format_queue_event(
+        {
+            "type": "queue.position_changed",
+            "items": [{"trace_id": "trace-1", "queue_position": 1}],
+        }
+    ) == "queue> trace-1:1"
+
+
 def test_format_gateway_event_shows_progress_text_after_started() -> None:
     text, agent_content, agent_active, interrupt_id = format_gateway_event(
         {"type": "chat.started"},
@@ -836,12 +1192,29 @@ def test_format_gateway_event_preserves_gateway_event_display_semantics() -> Non
 
 def test_format_gateway_event_displays_error_trace_id() -> None:
     text, agent_content, agent_active, interrupt_id = format_gateway_event(
-        {"type": "chat.error", "message": "agent unavailable", "trace_id": "oc-trace-1"},
+        {
+            "type": "chat.error",
+            "message": "服务暂时遇到问题，请稍后重试。",
+            "trace_id": "oc-trace-1",
+        },
         agent_content="hello",
         agent_active=True,
     )
 
-    assert text == "error> agent unavailable (trace_id=oc-trace-1)"
+    assert text == "error> 服务暂时遇到问题，请稍后重试。 (trace_id=oc-trace-1)"
+    assert agent_content == ""
+    assert not agent_active
+    assert interrupt_id is None
+
+
+def test_format_gateway_event_displays_scheduled_task_completion() -> None:
+    text, agent_content, agent_active, interrupt_id = format_gateway_event(
+        {"type": "scheduled_task.completed", "content": "该喝水啦"},
+        agent_content="partial",
+        agent_active=True,
+    )
+
+    assert text == "orange> 该喝水啦"
     assert agent_content == ""
     assert not agent_active
     assert interrupt_id is None
@@ -1013,8 +1386,250 @@ def test_textual_enter_sends_chat_message() -> None:
     asyncio.run(run_test())
 
 
-def test_textual_second_submit_while_pending_is_not_sent() -> None:
-    """Keep pending follow-up input locally and show a warning instead of an error."""
+def test_textual_onboarding_ask_routes_next_input_to_onboarding_reply() -> None:
+    """Verify active onboarding sends onboarding.reply instead of chat.message."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(
+            config=TuiConfig(default_user_id="user-1"),
+            connector_factory=connector,
+        )
+
+        async with app.run_test():
+            app._handle_onboarding_event(
+                {
+                    "type": "onboarding.ask",
+                    "session_id": "session-1",
+                    "user_id": "user-1",
+                    "onboarding_id": "onboarding:user-1",
+                    "step": "greeting",
+                    "message": "先打个招呼",
+                }
+            )
+            app.query_one("#input", ChatInput).load_text("你好")
+            await app.submit_current_input()
+
+            assert [json.loads(message)["type"] for message in websocket.sent] == [
+                "onboarding.reply"
+            ]
+            assert json.loads(websocket.sent[0]) == {
+                "type": "onboarding.reply",
+                "session_id": "session-1",
+                "user_id": "user-1",
+                "onboarding_id": "onboarding:user-1",
+                "step": "greeting",
+                "content": "你好",
+            }
+
+    asyncio.run(run_test())
+
+
+def test_textual_onboarding_completed_restores_chat_submit() -> None:
+    """Verify normal chat resumes after onboarding completion."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            app._handle_onboarding_event(
+                {
+                    "type": "onboarding.ask",
+                    "session_id": "session-1",
+                    "user_id": TEST_DEVICE_USER_ID,
+                    "onboarding_id": "onboarding:user-1",
+                    "step": "greeting",
+                    "message": "先打个招呼",
+                }
+            )
+            app._handle_onboarding_event(
+                {
+                    "type": "onboarding.completed",
+                    "session_id": "session-1",
+                    "user_id": TEST_DEVICE_USER_ID,
+                    "onboarding_id": "onboarding:user-1",
+                    "message": "初始化完成",
+                }
+            )
+            await pilot.press("h", "e", "l", "l", "o")
+            await pilot.press("enter")
+
+            assert [json.loads(message)["type"] for message in websocket.sent] == [
+                "chat.message"
+            ]
+
+    asyncio.run(run_test())
+
+
+def test_textual_onboarding_error_keeps_onboarding_input_mode() -> None:
+    """Verify onboarding errors are displayed without dropping the active step."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            app._handle_onboarding_event(
+                {
+                    "type": "onboarding.ask",
+                    "session_id": "session-1",
+                    "user_id": TEST_DEVICE_USER_ID,
+                    "onboarding_id": "onboarding:user-1",
+                    "step": "assistant_name",
+                    "message": "你希望我叫什么",
+                }
+            )
+            app._handle_onboarding_event(
+                {
+                    "type": "onboarding.error",
+                    "session_id": "session-1",
+                    "user_id": TEST_DEVICE_USER_ID,
+                    "onboarding_id": "onboarding:user-1",
+                    "message": "memory unavailable",
+                }
+            )
+            app.query_one("#input", ChatInput).load_text("默认")
+            await app.submit_current_input()
+
+            assert json.loads(websocket.sent[0])["type"] == "onboarding.reply"
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert "error> memory unavailable" in transcript_text
+
+    asyncio.run(run_test())
+
+
+def test_textual_submit_extracts_mixed_input_attachment(tmp_path) -> None:  # noqa: ANN001
+    """Verify multiline path-plus-question input sends attachment wire payload."""
+
+    path = tmp_path / "3911781258055_.pic.jpg"
+    path.write_bytes(b"image")
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            app.query_one("#input", ChatInput).load_text(f"'{path}'\n这个图片讲了啥?")
+            await app.submit_current_input()
+
+            payload = json.loads(websocket.sent[0])
+            assert payload["content"] == "这个图片讲了啥?"
+            assert payload["attachments"] == [
+                {
+                    "filename": "3911781258055_.pic.jpg",
+                    "mime_type": "image/jpeg",
+                    "size_bytes": 5,
+                    "content_base64": "aW1hZ2U=",
+                }
+            ]
+            assert app.query_one("#input", ChatInput).text == ""
+
+    asyncio.run(run_test())
+
+
+def test_chat_input_bindings_omit_text_area_paste_action() -> None:
+    """Verify ChatInput relies on terminal paste events instead of Ctrl+V paste."""
+
+    assert all(binding.action != "paste" for binding in ChatInput.BINDINGS)
+
+
+def test_chat_input_runtime_bindings_omit_text_area_paste_action() -> None:
+    """Verify mounted ChatInput bindings do not restore TextArea paste handling."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            chat_input = app.query_one("#input", ChatInput)
+            assert all(
+                binding.action != "paste"
+                for binding in chat_input._bindings.key_to_bindings.get("ctrl+v", [])
+            )
+
+    asyncio.run(run_test())
+
+
+def test_textual_paste_event_inserts_text_once() -> None:
+    """Verify terminal paste events insert normal text without duplication."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            chat_input = app.query_one("#input", ChatInput)
+            await chat_input._on_message(events.Paste("hello"))
+
+            assert chat_input.text == "hello"
+
+    asyncio.run(run_test())
+
+
+def test_textual_paste_event_attaches_single_local_file_path(tmp_path) -> None:  # noqa: ANN001
+    """Verify single local file path paste is attached and not inserted as text."""
+
+    path = tmp_path / "note.txt"
+    path.write_text("hello", encoding="utf-8")
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            chat_input = app.query_one("#input", ChatInput)
+            await chat_input._on_message(events.Paste(str(path)))
+            await pilot.pause()
+
+            assert chat_input.text == ""
+            assert app._attachments.payloads() == [
+                {
+                    "filename": "note.txt",
+                    "mime_type": "text/plain",
+                    "size_bytes": 5,
+                    "content_base64": "aGVsbG8=",
+                }
+            ]
+
+    asyncio.run(run_test())
+
+
+def test_textual_submit_rejects_multiple_mixed_input_paths(tmp_path) -> None:  # noqa: ANN001
+    """Verify multiple path-only lines are rejected without sending a message."""
+
+    first = tmp_path / "a.txt"
+    second = tmp_path / "b.txt"
+    first.write_text("a", encoding="utf-8")
+    second.write_text("b", encoding="utf-8")
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            chat_input = app.query_one("#input", ChatInput)
+            chat_input.load_text(f"{first}\n{second}\nparse")
+            await app.submit_current_input()
+
+            assert websocket.sent == []
+            assert chat_input.text == f"{first}\n{second}\nparse"
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert "error> 一次只能附加 1 个文件。" in transcript_text
+
+    asyncio.run(run_test())
+
+
+def test_textual_second_submit_while_pending_is_sent_to_gateway() -> None:
+    """Allow Gateway to queue follow-up input while a prior message is pending."""
 
     async def run_test() -> None:
         websocket = HoldingWebSocket()
@@ -1027,18 +1642,13 @@ def test_textual_second_submit_while_pending_is_not_sent() -> None:
             await pilot.press("s", "e", "c", "o", "n", "d")
             await pilot.press("enter")
 
-            assert [json.loads(message)["content"] for message in websocket.sent] == ["first"]
-            assert app.query_one("#input", ChatInput).text == "second"
-            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
-            assert "提示> 上一条消息还在处理中" in transcript_text
-            warning_widgets = [
-                widget
-                for widget in app.query(Static)
-                if str(widget.content) == "提示> 上一条消息还在处理中"
+            assert [json.loads(message)["content"] for message in websocket.sent] == [
+                "first",
+                "second",
             ]
-            assert len(warning_widgets) == 1
-            assert warning_widgets[0].has_class("warning-message")
-            assert not warning_widgets[0].has_class("error-message")
+            assert app.query_one("#input", ChatInput).text == ""
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert "提示> 上一条消息还在处理中" not in transcript_text
 
     asyncio.run(run_test())
 
@@ -1450,6 +2060,55 @@ def test_textual_input_height_caps_at_six_text_lines() -> None:
     asyncio.run(run_test())
 
 
+def test_textual_input_shrinks_when_lines_are_deleted() -> None:
+    """Deleting newlines shrinks the input back, not only growing on insert."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            chat_input = app.query_one("#input", ChatInput)
+            chat_input.load_text("a\nb\nc\nd")
+            await pilot.pause()
+
+            assert chat_input.styles.height.value == ChatInput.MIN_VISUAL_HEIGHT + 3
+
+            # Remove the trailing three lines, leaving a single line of text.
+            chat_input.delete((0, 1), (3, 1))
+            await pilot.pause()
+
+            assert chat_input.text == "a"
+            assert chat_input.styles.height.value == ChatInput.MIN_VISUAL_HEIGHT
+
+    asyncio.run(run_test())
+
+
+def test_textual_input_grows_for_soft_wrapped_long_line() -> None:
+    """A long single line with no manual newline still grows the input height."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test(size=(40, 24)) as pilot:
+            chat_input = app.query_one("#input", ChatInput)
+            # No "\n", but long enough to wrap several visual lines at width 40.
+            chat_input.load_text("x" * 200)
+            await pilot.pause()
+
+            # Soft-wrapped content must push height above the single-line minimum.
+            assert chat_input.styles.height.value > ChatInput.MIN_VISUAL_HEIGHT
+            # And still respect the cap.
+            assert chat_input.styles.height.value <= (
+                ChatInput.MIN_VISUAL_HEIGHT + ChatInput.MAX_TEXT_LINES - 1
+            )
+
+    asyncio.run(run_test())
+
+
 def test_textual_ctrl_enter_remains_send_alias() -> None:
     async def run_test() -> None:
         websocket = HoldingWebSocket()
@@ -1570,7 +2229,10 @@ def test_textual_welcome_message_renders_without_sending_to_gateway(monkeypatch)
         websocket = HoldingWebSocket()
         connector = FakeConnector(websocket)
         welcome_message = WELCOME_MESSAGES[0]
-        monkeypatch.setattr("orange_tui.app.random.choice", lambda messages: welcome_message)
+        monkeypatch.setattr(
+            "orange_channel.tui.app.random.choice",
+            lambda messages: welcome_message,
+        )
         app = OrangeTuiApp(connector_factory=connector)
 
         async with app.run_test() as pilot:
@@ -1597,7 +2259,10 @@ def test_textual_startup_logo_is_first_transcript_message(monkeypatch) -> None: 
         websocket = HoldingWebSocket()
         connector = FakeConnector(websocket)
         welcome_message = WELCOME_MESSAGES[0]
-        monkeypatch.setattr("orange_tui.app.random.choice", lambda messages: welcome_message)
+        monkeypatch.setattr(
+            "orange_channel.tui.app.random.choice",
+            lambda messages: welcome_message,
+        )
         app = OrangeTuiApp(connector_factory=connector)
 
         async with app.run_test() as pilot:
@@ -1617,7 +2282,7 @@ def test_textual_startup_logo_is_first_transcript_message(monkeypatch) -> None: 
                 "connected ws://127.0.0.1:8080/v1/ws",
                 f"orange> {welcome_message}",
             ]
-            assert "[ORANGE-TUI]" in message_text[0]
+            assert "[ORANGE-CHANNEL-TUI]" in message_text[0]
             assert messages[0].has_class("system-message")
             assert messages[0].has_class("logo-message")
             assert websocket.sent == []
@@ -1642,13 +2307,15 @@ def test_textual_startup_logo_reveal_frame_preserves_layout() -> None:
     assert partial_frame.spans
 
 
-def test_textual_reconnects_after_connected_websocket_disconnects(monkeypatch) -> None:  # noqa: ANN001
+def test_textual_reconnects_after_connected_websocket_disconnects() -> None:
     async def run_test() -> None:
         first = ScriptedWebSocket([ConnectionError("gateway restarted")])
         second = HoldingWebSocket()
         connector = SequenceConnectorFactory([first, second])
-        monkeypatch.setattr("orange_tui.app.RECONNECT_INTERVAL_SECONDS", 0.01)
-        app = OrangeTuiApp(connector_factory=connector)
+        app = OrangeTuiApp(
+            config=TuiConfig(gateway_retry_interval_seconds=0.01),
+            connector_factory=connector,
+        )
 
         async with app.run_test():
             await wait_until(lambda: len(connector.urls) >= 2)
@@ -1666,12 +2333,14 @@ def test_textual_reconnects_after_connected_websocket_disconnects(monkeypatch) -
     asyncio.run(run_test())
 
 
-def test_textual_reconnects_after_initial_connection_failure(monkeypatch) -> None:  # noqa: ANN001
+def test_textual_reconnects_after_initial_connection_failure() -> None:
     async def run_test() -> None:
         websocket = HoldingWebSocket()
         connector = SequenceConnectorFactory([ConnectionError("gateway unavailable"), websocket])
-        monkeypatch.setattr("orange_tui.app.RECONNECT_INTERVAL_SECONDS", 0.01)
-        app = OrangeTuiApp(connector_factory=connector)
+        app = OrangeTuiApp(
+            config=TuiConfig(gateway_retry_interval_seconds=0.01),
+            connector_factory=connector,
+        )
 
         async with app.run_test():
             await wait_until(lambda: len(connector.urls) >= 2)
@@ -1686,13 +2355,49 @@ def test_textual_reconnects_after_initial_connection_failure(monkeypatch) -> Non
     asyncio.run(run_test())
 
 
-def test_textual_disconnect_while_pending_clears_state_without_resending(monkeypatch) -> None:  # noqa: ANN001
+def test_textual_exits_after_gateway_retry_attempts_exhausted() -> None:
+    async def run_test() -> None:
+        connector = SequenceConnectorFactory(
+            [
+                ConnectionError("gateway unavailable 1"),
+                ConnectionError("gateway unavailable 2"),
+                ConnectionError("gateway unavailable 3"),
+            ]
+        )
+        app = OrangeTuiApp(
+            config=TuiConfig(
+                gateway_retry_attempts=2,
+                gateway_retry_interval_seconds=0.01,
+            ),
+            connector_factory=connector,
+        )
+
+        async with app.run_test():
+            await wait_until(lambda: app._connection_task is not None)
+            await wait_until(lambda: app._connection_task.done())
+
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert len(connector.urls) == 3
+            assert "error> connection error: gateway unavailable 1" in transcript_text
+            assert "error> connection error: gateway unavailable 2" in transcript_text
+            assert "error> connection error: gateway unavailable 3" in transcript_text
+            assert "reconnecting in 0.01s..." in transcript_text
+            assert "error> gateway connection failed after 2 retry attempts; exiting" in (
+                transcript_text
+            )
+
+    asyncio.run(run_test())
+
+
+def test_textual_disconnect_while_pending_clears_state_without_resending() -> None:
     async def run_test() -> None:
         first = ControlledWebSocket()
         second = HoldingWebSocket()
         connector = SequenceConnectorFactory([first, second])
-        monkeypatch.setattr("orange_tui.app.RECONNECT_INTERVAL_SECONDS", 0.01)
-        app = OrangeTuiApp(connector_factory=connector)
+        app = OrangeTuiApp(
+            config=TuiConfig(gateway_retry_interval_seconds=0.01),
+            connector_factory=connector,
+        )
 
         async with app.run_test() as pilot:
             await wait_until(lambda: app.websocket is first and app.connected)
@@ -1726,11 +2431,13 @@ def test_textual_disconnect_while_pending_clears_state_without_resending(monkeyp
     asyncio.run(run_test())
 
 
-def test_textual_unmount_cancels_reconnect_sleep_without_cancelled_error(monkeypatch) -> None:  # noqa: ANN001
+def test_textual_unmount_cancels_reconnect_sleep_without_cancelled_error() -> None:
     async def run_test() -> None:
         connector = SequenceConnectorFactory([ConnectionError("gateway unavailable")])
-        monkeypatch.setattr("orange_tui.app.RECONNECT_INTERVAL_SECONDS", 60.0)
-        app = OrangeTuiApp(connector_factory=connector)
+        app = OrangeTuiApp(
+            config=TuiConfig(gateway_retry_interval_seconds=60.0),
+            connector_factory=connector,
+        )
 
         async with app.run_test():
             await wait_until(lambda: len(connector.urls) == 1)
@@ -1744,6 +2451,59 @@ def test_textual_unmount_cancels_reconnect_sleep_without_cancelled_error(monkeyp
         assert app._connection_task.cancelled()
 
     asyncio.run(run_test())
+
+
+def test_terminal_repl_retries_gateway_connection_until_attempts_exhausted(
+    monkeypatch,
+    capsys,
+) -> None:  # noqa: ANN001
+    """Verify the legacy terminal path uses the same bounded retry policy."""
+
+    async def no_sleep(delay: float) -> None:
+        """Avoid delaying terminal retry tests."""
+
+        sleep_calls.append(delay)
+
+    class FailingConnector:
+        async def __aenter__(self) -> object:
+            """Raise a deterministic connection failure for every attempt."""
+
+            raise ConnectionError("gateway unavailable")
+
+        async def __aexit__(self, *args) -> None:  # noqa: ANN002
+            """Exit the fake connector without suppressing exceptions."""
+
+            return None
+
+    def connector_factory(*args, **kwargs) -> FailingConnector:  # noqa: ANN002, ANN003
+        """Record each terminal connector attempt."""
+
+        connector_calls.append((args, kwargs))
+        return FailingConnector()
+
+    connector_calls = []
+    sleep_calls = []
+    monkeypatch.setattr("orange_channel.tui.app.asyncio.sleep", no_sleep)
+    app = TerminalReplApp(
+        config=TuiConfig(
+            gateway_retry_attempts=2,
+            gateway_retry_interval_seconds=0.01,
+        )
+    )
+
+    asyncio.run(
+        app._run_async(
+            "http://127.0.0.1:8080",
+            "ws://127.0.0.1:8080/v1/ws",
+            connector_factory,
+        )
+    )
+
+    output = capsys.readouterr().out
+    assert len(connector_calls) == 3
+    assert sleep_calls == [0.01, 0.01]
+    assert output.count("error> connection error: gateway unavailable") == 3
+    assert "error> gateway connection failed after 2 retry attempts; exiting" in output
 
 
 def test_textual_disconnected_submit_is_not_sent_and_keeps_input() -> None:
@@ -1826,6 +2586,144 @@ def test_textual_completed_turn_divider_stays_after_completed_orange_message() -
     asyncio.run(run_test())
 
 
+def test_textual_keeps_only_last_five_completed_chat_turns() -> None:
+    """Six completed ordinary chat turns leave only turns two through six visible."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            await wait_until(lambda: app.connected)
+            for index in range(1, 7):
+                app.query_one("#input", ChatInput).load_text(f"turn {index}")
+                await app.submit_current_input()
+                app._render_gateway_text("chat.started", "orange> ")
+                app._render_gateway_text("chat.delta", f"orange> answer {index}")
+                app._render_gateway_text("chat.done", f"orange> answer {index}")
+            await pilot.pause()
+
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            dividers = [
+                widget for widget in app.query(Static) if widget.has_class("turn-divider")
+            ]
+
+            assert "user> turn 1" not in transcript_text
+            assert "orange> answer 1" not in transcript_text
+            for index in range(2, 7):
+                assert f"user> turn {index}" in transcript_text
+                assert f"orange> answer {index}" in transcript_text
+            assert len(dividers) == 5
+
+    asyncio.run(run_test())
+
+
+def test_textual_does_not_prune_sixth_turn_until_terminal_event() -> None:
+    """An in-flight sixth chat turn is kept visible until it reaches a terminal event."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            await wait_until(lambda: app.connected)
+            for index in range(1, 6):
+                app.query_one("#input", ChatInput).load_text(f"turn {index}")
+                await app.submit_current_input()
+                app._render_gateway_text("chat.delta", f"orange> answer {index}")
+                app._render_gateway_text("chat.done", f"orange> answer {index}")
+
+            app.query_one("#input", ChatInput).load_text("turn 6")
+            await app.submit_current_input()
+            app._render_gateway_text("chat.started", "orange> ")
+            await pilot.pause()
+
+            in_flight_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert "user> turn 1" in in_flight_text
+            assert "user> turn 6" in in_flight_text
+
+            app._render_gateway_text("chat.delta", "orange> answer 6")
+            app._render_gateway_text("chat.done", "orange> answer 6")
+            await pilot.pause()
+
+            completed_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert "user> turn 1" not in completed_text
+            assert "orange> answer 1" not in completed_text
+            assert "user> turn 6" in completed_text
+            assert "orange> answer 6" in completed_text
+
+    asyncio.run(run_test())
+
+
+def test_textual_chat_turn_pruning_preserves_local_system_messages() -> None:
+    """Connection, welcome, and local command output stay outside chat turn pruning."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            await wait_until(lambda: app.connected)
+            app.query_one("#input", ChatInput).load_text("/status")
+            await app.submit_current_input()
+
+            for index in range(1, 7):
+                app.query_one("#input", ChatInput).load_text(f"turn {index}")
+                await app.submit_current_input()
+                app._render_gateway_text("chat.delta", f"orange> answer {index}")
+                app._render_gateway_text("chat.done", f"orange> answer {index}")
+            await pilot.pause()
+
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+
+            assert "connected ws://127.0.0.1:8080/v1/ws" in transcript_text
+            assert "gateway: http://127.0.0.1:8080" in transcript_text
+            assert any(message in transcript_text for message in WELCOME_MESSAGES)
+            assert "user> turn 1" not in transcript_text
+            assert "user> turn 2" in transcript_text
+
+    asyncio.run(run_test())
+
+
+def test_textual_clear_resets_visible_chat_turn_tracking() -> None:
+    """After /clear, later completed turns are counted from the empty transcript."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            await wait_until(lambda: app.connected)
+            for index in range(1, 6):
+                app.query_one("#input", ChatInput).load_text(f"before {index}")
+                await app.submit_current_input()
+                app._render_gateway_text("chat.delta", f"orange> before answer {index}")
+                app._render_gateway_text("chat.done", f"orange> before answer {index}")
+
+            app.query_one("#input", ChatInput).load_text("/clear")
+            await app.submit_current_input()
+
+            for index in range(1, 6):
+                app.query_one("#input", ChatInput).load_text(f"after {index}")
+                await app.submit_current_input()
+                app._render_gateway_text("chat.delta", f"orange> after answer {index}")
+                app._render_gateway_text("chat.done", f"orange> after answer {index}")
+            await pilot.pause()
+
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+
+            assert "before 1" not in transcript_text
+            for index in range(1, 6):
+                assert f"user> after {index}" in transcript_text
+                assert f"orange> after answer {index}" in transcript_text
+
+    asyncio.run(run_test())
+
+
 def test_textual_trace_updates_status_and_thinking_message() -> None:
     async def run_test() -> None:
         websocket = HoldingWebSocket()
@@ -1866,9 +2764,15 @@ def test_textual_memory_search_trace_updates_single_thinking_message() -> None:
             status = str(app.query_one("#status", Static).content)
             transcript_items = [str(widget.content) for widget in app.query(Static)]
 
+            # Status bar still shows only the latest trace line.
             assert "历史记忆检索完成，找到 2 条相关记忆" in status
-            assert "progress> 正在检索历史记忆..." not in transcript_items
-            assert "progress> 历史记忆检索完成，找到 2 条相关记忆" in transcript_items
+            # The fused thinking row accumulates both progress entries in one widget.
+            fused = next(
+                (item for item in transcript_items if "正在检索历史记忆..." in item),
+                "",
+            )
+            assert "正在检索历史记忆..." in fused
+            assert "历史记忆检索完成，找到 2 条相关记忆" in fused
             assert all(
                 not item.startswith("orange> 历史记忆") for item in transcript_items
             )
@@ -1876,8 +2780,8 @@ def test_textual_memory_search_trace_updates_single_thinking_message() -> None:
     asyncio.run(run_test())
 
 
-def test_textual_multiple_traces_replace_status_and_thinking_message() -> None:
-    """Repeated public trace updates stay latest in status and one thinking row."""
+def test_textual_multiple_traces_fuse_into_single_thinking_message() -> None:
+    """Repeated public traces stay latest in status and accumulate in one thinking row."""
 
     async def run_test() -> None:
         websocket = HoldingWebSocket()
@@ -1895,9 +2799,41 @@ def test_textual_multiple_traces_replace_status_and_thinking_message() -> None:
 
             assert "second" in status
             assert "first" not in status
-            assert "progress> first" not in transcript_items
-            assert "progress> second" in transcript_items
+            # Both progress entries are fused into a single thinking row.
+            fused = next((item for item in transcript_items if "progress> first" in item), "")
+            assert "progress> first" in fused
+            assert "progress> second" in fused
             assert all(not item.startswith("orange> second") for item in transcript_items)
+
+    asyncio.run(run_test())
+
+
+def test_textual_reasoning_and_trace_fuse_in_arrival_order() -> None:
+    """Model reasoning and execution progress merge into one thinking row, in order."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            app._render_gateway_text("chat.started", "orange> ")
+            app._render_gateway_text("chat.reasoning", "let me think")
+            app._render_gateway_text("chat.trace", "progress> calling tool")
+            app._render_gateway_text("chat.reasoning", "almost there")
+
+            transcript_items = [str(widget.content) for widget in app.query(Static)]
+            fused = next((item for item in transcript_items if "let me think" in item), "")
+
+            assert "思考> let me think" in fused
+            assert "progress> calling tool" in fused
+            assert "思考> almost there" in fused
+            # Arrival order preserved within the fused thinking row.
+            assert (
+                fused.index("let me think")
+                < fused.index("calling tool")
+                < fused.index("almost there")
+            )
 
     asyncio.run(run_test())
 
@@ -2366,7 +3302,11 @@ def test_terminal_repl_sends_new_session_to_gateway() -> None:
 def test_terminal_repl_continues_after_chat_error() -> None:
     websocket = FakeWebSocket(
         [
-            {"type": "chat.error", "session_id": "default", "message": "agent unavailable"},
+            {
+                "type": "chat.error",
+                "session_id": "default",
+                "message": "服务暂时遇到问题，请稍后重试。",
+            },
             {"type": "chat.started", "session_id": "default"},
             {"type": "chat.delta", "session_id": "default", "content": "ok"},
             {"type": "chat.done", "session_id": "default"},
@@ -2396,7 +3336,7 @@ def test_terminal_repl_continues_after_chat_error() -> None:
     assert {json.loads(message)["user_id"] for message in websocket.sent} == {"user-1"}
     assert output.getvalue() == (
         "connected ws://127.0.0.1:8080/v1/ws\n"
-        "error> agent unavailable\n"
+        "error> 服务暂时遇到问题，请稍后重试。\n"
         "orange> ok\n"
     )
 
@@ -2442,3 +3382,103 @@ def test_terminal_repl_replies_to_pending_interrupt_once() -> None:
     assert "reply_to_interrupt_id" not in sent_payloads[0]
     assert sent_payloads[1]["reply_to_interrupt_id"] == "interrupt-1"
     assert "reply_to_interrupt_id" not in sent_payloads[2]
+
+
+def test_textual_choice_ask_renders_interactive_prompt_and_sends_selection() -> None:
+    """A kind=choice ask shows an interactive chooser; Enter sends the highlighted option."""
+
+    async def run_test() -> None:
+        ws = ControlledWebSocket()
+        connector = FakeConnector(ws)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            await wait_until(lambda: app.websocket is ws and app.connected)
+            await ws.push(
+                {
+                    "type": "chat.ask",
+                    "session_id": "default",
+                    "message": "Pick one",
+                    "kind": "choice",
+                    "options": ["Alpha", "Bravo", "Charlie"],
+                    "interrupt_id": "interrupt-1",
+                }
+            )
+            await wait_until(lambda: app._active_choice_prompt is not None)
+
+            # The interactive chooser widget is mounted in the transcript.
+            assert isinstance(app.query_one(ChoicePrompt), ChoicePrompt)
+            # Free-form input is disabled while the chooser is active.
+            assert app.query_one("#input", ChatInput).disabled is True
+
+            # Move highlight down to the second option, then confirm.
+            await pilot.press("down")
+            await pilot.press("enter")
+            await wait_until(lambda: len(ws.sent) >= 1)
+
+            sent = json.loads(ws.sent[0])
+            assert sent["content"] == "Bravo"
+            assert sent["reply_to_interrupt_id"] == "interrupt-1"
+            # Chooser is dismissed and input re-enabled afterwards.
+            assert app._active_choice_prompt is None
+            assert app.query_one("#input", ChatInput).disabled is False
+
+    asyncio.run(run_test())
+
+
+def test_textual_choice_ask_number_key_selects_option() -> None:
+    """Pressing a digit key directly selects and confirms that option."""
+
+    async def run_test() -> None:
+        ws = ControlledWebSocket()
+        connector = FakeConnector(ws)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            await wait_until(lambda: app.websocket is ws and app.connected)
+            await ws.push(
+                {
+                    "type": "chat.ask",
+                    "session_id": "default",
+                    "message": "Pick one",
+                    "kind": "choice",
+                    "options": ["Alpha", "Bravo", "Charlie"],
+                    "interrupt_id": "interrupt-9",
+                }
+            )
+            await wait_until(lambda: app._active_choice_prompt is not None)
+
+            await pilot.press("3")
+            await wait_until(lambda: len(ws.sent) >= 1)
+
+            sent = json.loads(ws.sent[0])
+            assert sent["content"] == "Charlie"
+            assert sent["reply_to_interrupt_id"] == "interrupt-9"
+
+    asyncio.run(run_test())
+
+
+def test_textual_freeform_ask_still_uses_text_input() -> None:
+    """A non-choice ask does not mount the chooser and keeps the text input active."""
+
+    async def run_test() -> None:
+        ws = ControlledWebSocket()
+        connector = FakeConnector(ws)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            await wait_until(lambda: app.websocket is ws and app.connected)
+            await ws.push(
+                {
+                    "type": "chat.ask",
+                    "session_id": "default",
+                    "message": "Please clarify",
+                    "interrupt_id": "interrupt-2",
+                }
+            )
+            await wait_until(lambda: app.pending_interrupt_id == "interrupt-2")
+
+            assert app._active_choice_prompt is None
+            assert app.query_one("#input", ChatInput).disabled is False
+
+    asyncio.run(run_test())

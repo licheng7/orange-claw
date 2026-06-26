@@ -1,0 +1,78 @@
+# 日志配置。
+logging:
+  # 日志文件输出目录，相对项目根目录解析。
+  log_dir: "log"
+
+agent_url: "http://agent.example.invalid:8081"
+# Gateway 基础地址；scheduler 通过它把定时任务重新写回 Gateway 通道入站，而不是直接调用 Agent；不能为空。
+gateway_url: "http://gateway.example.invalid:8080"
+mongodb:
+  host: "db.example.invalid"
+  port: 27017
+  username: "<REDACTED_USERNAME>"
+  password: "<REDACTED_PASSWORD>"
+  auth_source: "admin"
+  database: "orange_claw"
+  users_collection: "gateway_users"
+  sessions_collection: "gateway_sessions"
+  inputs_collection: "gateway_inputs"
+  scheduled_tasks_collection: "scheduled_tasks"
+  scheduled_task_runs_collection: "scheduled_task_runs"
+  heartbeat_runs_collection: "heartbeat_runs"
+  system_tasks_collection: "system_tasks"
+  system_task_runs_collection: "system_task_runs"
+  channel_messages_collection: "channel_messages"
+  conversation_state_collection: "conversation_state"
+  channel_deliveries_collection: "channel_deliveries"
+  interrupt_sessions_collection: "interrupt_sessions"
+  eval_datasets_collection: "eval_datasets"
+  eval_cases_collection: "eval_cases"
+  eval_runs_collection: "eval_runs"
+  eval_case_results_collection: "eval_case_results"
+shard_count: 1024
+poll_interval_seconds: 5
+# Max scheduled tasks this worker executes concurrently within one poll batch. Higher values
+# raise throughput per worker but increase concurrent load on the Gateway; must be >= 1.
+max_concurrency: 4
+# Per-request timeout (seconds) for the worker's HTTP call into Gateway ingress; must be > 0.
+gateway_request_timeout_seconds: 10
+lease_seconds: 30
+lease_renewal_enabled: true
+lease_renewal_interval_seconds: null
+batch_size: 10
+default_max_lifetime_days: 90
+# Retention for run-history records: terminal runs are auto-purged by a Mongo TTL index this many
+# days after finishing (in-flight runs are never purged); must be >= 1. NOTE: changing this value
+# requires dropping and recreating the "runs_ttl" index, since a TTL expiry is fixed at creation.
+runs_retention_days: 30
+zookeeper:
+  hosts: "zookeeper.example.invalid:2181"
+  namespace: "/orange-claw/gateway-scheduler"
+notification:
+  enabled: true
+  redis:
+    host: "queue.example.invalid"
+    port: 6379
+    username: null
+    password: null
+    db: 0
+    channel: "orange-claw:gateway:scheduler-events"
+heartbeat:
+  enabled: true
+  interval_seconds: 900
+system_tasks:
+  enabled: true
+  interval_seconds: 900
+  lease_seconds: 300
+  batch_size: 10
+# Periodic sweep that fails run records left in claimed/running after a worker crashed
+# mid-execution (the task itself is re-claimed via lease expiry, but the abandoned run would
+# otherwise stay "running" forever). Runs only on a worker that currently owns a shard.
+reaper:
+  enabled: true            # false disables the sweep entirely (orphaned runs are never reconciled)
+  interval_seconds: 300    # how often to scan; must be > 0
+  # A run still in claimed/running older than this is treated as orphaned and marked failed.
+  # Must exceed the longest expected execution (incl. lease renewals) so live runs are never
+  # reaped prematurely; a later real completion still overwrites a reaped run with its true status.
+  orphan_after_seconds: 900
+

@@ -11,6 +11,7 @@ from orange_agent.graph.nodes.long_term_memory_load import (
 from orange_agent.long_term_memory import (
     EXPLICIT_MEMORIES_KEY,
     RECENT_INTERESTS_KEY,
+    USER_IDENTITY_KEY,
     USER_PREFERENCES_KEY,
 )
 
@@ -33,6 +34,7 @@ class FakeMemoryOrganizerModel:
         self.content = content or json.dumps(
             {
                 USER_LONG_TERM_MEMORY_STATE_KEY: {
+                    "user_identity": [{"assistant_name": "小橘子"}],
                     "user_preferences": [{"text": "User prefers concise answers."}],
                     "long_term_rules": [{"text": "Always use pytest for this repo."}],
                     "recent_interested_topics": [{"text": "LangGraph memory nodes"}],
@@ -159,6 +161,7 @@ async def test_long_term_memory_load_passes_empty_when_disabled() -> None:
     assert result == {
         USER_LONG_TERM_MEMORY_STATE_KEY: {
             "user_preferences": [],
+            "user_identity": [],
             "long_term_rules": [],
             "recent_interested_topics": [],
             "explicit_memories": [],
@@ -224,6 +227,24 @@ async def test_long_term_memory_load_assembles_mongo_memories_without_llm() -> N
                                 "updated_at": "2026-06-03T12:00:00+00:00",
                             }
                         ],
+                    }
+                ),
+                "encoding": "utf-8",
+                "kind": "long_term_memory",
+            },
+            (namespace, USER_IDENTITY_KEY): {
+                "content": json.dumps(
+                    {
+                        "version": 1,
+                        "type": "user_identity",
+                        "updated_at": "2026-06-03T12:00:00+00:00",
+                        "fields": {
+                            "assistant_name": "小橘子",
+                            "user_name": "李雷",
+                            "user_address": "主人",
+                        },
+                        "onboarding_id": "onboarding:user-1",
+                        "session_id": "abc",
                     }
                 ),
                 "encoding": "utf-8",
@@ -300,6 +321,16 @@ async def test_long_term_memory_load_assembles_mongo_memories_without_llm() -> N
     result = await node({"user_id": "user-1", "session_id": "abc", "messages": []})
 
     memory = result[USER_LONG_TERM_MEMORY_STATE_KEY]
+    assert memory["user_identity"] == [
+        {
+            "assistant_name": "小橘子",
+            "user_name": "李雷",
+            "user_address": "主人",
+            "updated_at": "2026-06-03T12:00:00+00:00",
+            "onboarding_id": "onboarding:user-1",
+            "session_id": "abc",
+        }
+    ]
     assert memory["user_preferences"] == [
         {
             "id": "pref-1",
@@ -373,6 +404,7 @@ async def test_long_term_memory_load_fallback_organizes_unmapped_profile_items()
     result = await node({"user_id": "user-1", "session_id": "abc", "messages": []})
 
     memory = result[USER_LONG_TERM_MEMORY_STATE_KEY]
+    assert memory["user_identity"] == [{"assistant_name": "小橘子"}]
     assert memory["user_preferences"] == [{"text": "User prefers concise answers."}]
     assert memory["long_term_rules"] == [{"text": "Always use pytest for this repo."}]
     assert memory["recent_interested_topics"] == [{"text": "LangGraph memory nodes"}]
@@ -487,6 +519,7 @@ async def test_long_term_memory_load_returns_other_memory_when_experience_load_f
 def test_render_user_long_term_memory_context_includes_compressed_memories() -> None:
     context = render_user_long_term_memory_context(
         {
+            "user_identity": [],
             "user_preferences": [],
             "long_term_rules": [],
             "recent_interested_topics": [],
@@ -505,6 +538,7 @@ def test_render_user_long_term_memory_context_includes_compressed_memories() -> 
 def test_render_user_long_term_memory_context_includes_experience_lessons() -> None:
     context = render_user_long_term_memory_context(
         {
+            "user_identity": [],
             "user_preferences": [],
             "long_term_rules": [],
             "recent_interested_topics": [],

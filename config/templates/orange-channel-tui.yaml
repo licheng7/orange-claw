@@ -1,0 +1,10 @@
+# 日志配置。
+logging:
+  # 日志文件输出目录，相对项目根目录解析。
+  log_dir: "log"
+
+enabled: true
+gateway_url: "http://gateway.example.invalid:8080"
+gateway_retry_attempts: 20
+gateway_retry_interval_seconds: 3.0
+default_user_id: null

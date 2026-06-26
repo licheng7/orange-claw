@@ -1,0 +1,72 @@
+本次变更：重构思考过程——真实模型 reasoning_content + 执行进度，由 channel 融合展示。
+
+背景：
+继续使用百炼模型（已 use_responses_api + enable_thinking）。此前 agent 流式只提取正文文本，
+模型原生 reasoning_content 被静默丢弃；给用户看的“思考”只有 report_progress 净化进度。
+目标：完整思考过程 = 两部分语义清晰的信息（执行进度 + 模型原生 reasoning），在 channel 端融合成
+一条思考流，与最终答案分离。
+
+已确认决策：保留 report_progress；执行进度只留用户级（停发 graph_node_start 内部节点 trace）；
+两路信息在 channel 融合；本次同时改 TUI 与 Web UI。
+
+A 配置（config.py + 模板 YAML）
+- AgentConfig 新增 expose_reasoning（默认 False），与 expose_thinking 相互独立：前者控制是否把
+  模型原生 reasoning_content 作为 chat.reasoning 事件流式下发，后者控制净化后的计划/进度 trace。
+- 模板 orange-agent.yaml 补 expose_reasoning 注释。
+
+B Agent 端（service/app.py）
+- 新增 _extract_reasoning_delta：多路兼容提取（additional_kwargs["reasoning_content"] →
+  additional_kwargs["reasoning"]（str 或 dict 的 summary/text/content）→ content 中
+  type∈{reasoning,reasoning_content,thinking} 的 block），取不到返回 ""。
+- 新增 _emit_agent_reasoning：把 reasoning 增量格式化为 reasoning SSE 事件；reasoning 只展示，
+  不计入 capture.agent_output（不污染最终答案与记忆写入）。
+- on_chat_model_stream 分支：expose_reasoning 开启时，正文 delta 之前先发 reasoning 事件；
+  首个带 reasoning 的 chunk 打一行结构日志（additional_kwargs keys + content type）便于核对落点。
+- _format_graph_node_trace_sse 改为始终返回 None：停发 graph 内部节点 trace（只保留用户级
+  report_progress + tool_start/tool_end）；移除随之 unused 的 GRAPH_NODE_START_* 导入。
+
+C Gateway 端（显式登记新 reasoning 事件，避免被当未知事件终止流）
+- conversation/worker.py：事件循环新增 elif event_name == "reasoning" →
+  _publish_chat_event(inbound, "chat.reasoning", ...)；_publish_chat_event 的 payload 分支补
+  chat.reasoning（携带 content）；_delivery_id 去重豁免集合加 chat.reasoning（与 delta/trace 一样
+  允许重复）。（顺带补回 import functools，修复并发编辑遗漏的 F821。）
+- api/websocket/handler.py：直连转发路径新增 reasoning 分支 → {"type":"chat.reasoning","content":...}。
+- channel/models.py：新增 CHANNEL_SIGNAL_REASONING 并加入支持集合。
+- channel/adapters.py：_signal_type_for_agent_event / _signal_type_for_outbound_event 映射加
+  reasoning；_signal_payload 加 CHANNEL_SIGNAL_REASONING（content）。
+
+D Channel 端（融合队列渲染思考流，与答案分离）
+- TUI（tui/app.py）：新增 _thinking_stream（有序 (source,text) 队列）+ _append_thinking_stream /
+  _render_thinking_stream；chat.trace 与 chat.reasoning 都追加进同一队列，按到达顺序渲染到 thinking
+  行（reasoning 走 “思考>” dim 斜体、progress 走 “progress>” 前缀）；format_gateway_event 加
+  chat.reasoning 分支；新回合（chat.started）与 _remove_thinking_message 清空队列。
+- Web UI（web_ui/static/app.js + styles.css）：SSE_EVENTS 加 reasoning；handleGatewayEvent 加
+  reasoning 分支；handleTrace 在更新状态栏的同时把进度推入融合思考面板；新增 appendThinking /
+  resetThinkingStream 与 .message.thinking / .thinking-reasoning / .thinking-progress 样式；
+  isDuplicateEvent 不去重 reasoning；提交新消息与 started 时重置思考面板。
+
+测试：
+- tests/test_agent_reasoning_stream.py：_extract_reasoning_delta 覆盖四种落点 + 无 reasoning 返回空
+  + reasoning_content 优先；_emit_agent_reasoning 产出 reasoning SSE 且不触答案。
+- tests/test_channel_reasoning_signal.py：LangChainWebChannelAdapter 的 agent/outbound 映射与
+  payload 携带 content。
+- tests/test_tui_app.py：新增 chat.reasoning 显示文本不触答案、空 reasoning 不显示、reasoning 与
+  trace 按到达顺序融合进单一 thinking 行；将原“多 trace 替换”用例改为“多 trace 融合累积”，
+  并对应调整 memory_search trace 用例（thinking 行现累积而非替换，status 仍只显示最新）。
+- tests/test_agent_config.py：expose_reasoning 默认 False 与模板注释断言。
+- tests/test_agent_service_streaming.py：因停发 graph_node_start trace，更新两个用例——
+  原 emits_graph_node_start_traces_in_execution_order 改为 suppresses_graph_node_start_traces
+  （断言不再出现 graph_node_start kind）；blocks_disallowed_input_before_deepagents 的 trace 断言
+  改为 []（拦截路径不再吐内部节点 trace，其余“未触达 deepagents/记忆节点”断言不变）。
+
+验证：
+- python -m pytest（受影响：reasoning/config/TUI/gateway worker·adapter·channel 等）全部通过；
+  ruff check 改动文件通过；node -c 校验 app.js 语法通过。
+- 端到端（需百炼环境）：expose_reasoning: true 时 TUI/Web 思考区同时出现【模型思考】与【执行进度】
+  并按时序融合，最终答案独立；false 时回到现状（仅净化进度）。
+
+风险与不在范围：
+- 百炼 reasoning_content 实际 chunk 落点未在本环境实跑确认，故用多路兼容提取 + 首块结构日志兜底；
+  若百炼流式不吐增量 reasoning（仅终态给），需后续按日志收敛落点。
+- 不在范围：非百炼 provider 的 reasoning（enable_thinking 仍绑定 bailian）；reasoning 写入记忆 /
+  审计持久化。

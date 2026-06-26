@@ -1,0 +1,4 @@
+本次变更：
+1. 修正 ChatInput 的粘贴处理方式，避免 _on_paste 在 Textual 的 MRO 分发下重复调用 TextArea._on_paste，导致普通文本被插入两次。
+2. 将回归测试切换到真实的消息分发路径，覆盖 events.Paste 通过 _on_message 进入组件的行为。
+3. 保持单文件路径粘贴仍然走附件逻辑，普通文本仍然只插入一次。

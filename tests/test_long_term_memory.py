@@ -8,12 +8,14 @@ from orange_agent.config import AgentConfig
 from orange_agent.long_term_memory import (
     EXPLICIT_MEMORIES_KEY,
     RECENT_INTERESTS_KEY,
+    USER_IDENTITY_KEY,
     USER_PREFERENCES_KEY,
     LongTermMemoryTurn,
     LongTermMemoryUpdater,
     load_long_term_memory_documents,
     render_long_term_memory_context,
 )
+from orange_common.onboarding import IDENTITY_FIELD_KEYS
 
 
 class FakeMessage:
@@ -82,7 +84,8 @@ def _seed_memory(
     key: str,
     *,
     memory_type: str,
-    entries: list[dict[str, Any]],
+    entries: list[dict[str, Any]] | None = None,
+    fields: dict[str, str] | None = None,
 ) -> None:
     namespace = ("orange-agent", "user-1", "filesystem")
     store.values[(namespace, key)] = {
@@ -91,7 +94,10 @@ def _seed_memory(
                 "version": 1,
                 "type": memory_type,
                 "updated_at": "2026-06-01T00:00:00+00:00",
-                "entries": entries,
+                "entries": entries or [],
+                "fields": fields or {},
+                "onboarding_id": "onboarding:user-1",
+                "session_id": "session-1",
             }
         ),
         "encoding": "utf-8",
@@ -133,6 +139,62 @@ def test_long_term_memory_updater_appends_user_preference() -> None:
     assert content["entries"][0]["mentioned_at"] == "2026-06-03T12:00:00+00:00"
     assert content["entries"][0]["text_dates"] == ["2026-06-03"]
     assert USER_PREFERENCES_KEY in chat.prompts[0] or "user_preferences" in chat.prompts[0]
+
+
+def test_long_term_memory_updater_updates_identity_and_preferences_once() -> None:
+    """Verify one LLM response can update identity fields and list memories together."""
+
+    store = FakeFilesystemStore()
+    _seed_memory(
+        store,
+        USER_IDENTITY_KEY,
+        memory_type="user_identity",
+        fields={"assistant_name": "旧名", "unknown": "ignored"},
+    )
+    chat = FakeChatModel(
+        [
+            {
+                "memories": {
+                    "user_identity": {
+                        "action": "update",
+                        "fields": {
+                            "assistant_name": "小橘子",
+                            "user_name": "Alex",
+                            "user_occupation": "工程师",
+                            "unknown": "ignored",
+                        },
+                    },
+                    "user_preferences": {
+                        "action": "append",
+                        "entries": [
+                            {
+                                "text": "User prefers concise answers.",
+                                "category": "style",
+                                "mentioned_at": "2026-06-03T12:00:00+00:00",
+                                "text_dates": [],
+                                "evidence": "以后回答简洁。",
+                            }
+                        ],
+                    },
+                    "recent_interests": {"action": "no_op", "entries": []},
+                    "explicit_memories": {"action": "no_op", "entries": []},
+                }
+            }
+        ]
+    )
+    updater = LongTermMemoryUpdater(config=_config(), memory_store=store, chat_model=chat)
+
+    asyncio.run(updater.update_from_turn(_turn("我叫 Alex，我是工程师，以后回答简洁。")))
+
+    identity = _stored_content(store, USER_IDENTITY_KEY)
+    preferences = _stored_content(store, USER_PREFERENCES_KEY)
+    assert len(chat.prompts) == 1
+    assert identity["fields"]["assistant_name"] == "小橘子"
+    assert identity["fields"]["user_name"] == "Alex"
+    assert identity["fields"]["user_occupation"] == "工程师"
+    assert tuple(identity["fields"]) == IDENTITY_FIELD_KEYS
+    assert "unknown" not in identity["fields"]
+    assert preferences["entries"][0]["text"] == "User prefers concise answers."
 
 
 def test_long_term_memory_updater_repairs_non_json_before_writing_memory() -> None:
@@ -313,6 +375,51 @@ def test_long_term_memory_updater_updates_existing_memory() -> None:
     assert content["entries"][0]["text"] == "Remember the project codename is Orange Claw 2."
 
 
+def test_long_term_memory_updater_suppresses_explicit_memories_after_parse() -> None:
+    """Verify suppressed turns cannot write explicit memories even if the model asks."""
+
+    chat = FakeChatModel(
+        [
+            {
+                "memories": {
+                    "user_preferences": {"action": "no_op", "entries": []},
+                    "recent_interests": {"action": "no_op", "entries": []},
+                    "explicit_memories": {
+                        "action": "append",
+                        "entries": [
+                            {
+                                "text": "Remember to remind the user to stretch tomorrow.",
+                                "category": "reminder",
+                                "mentioned_at": "2026-06-03T12:00:00+00:00",
+                                "text_dates": ["2026-06-04"],
+                                "evidence": "remind me tomorrow",
+                            }
+                        ],
+                    },
+                }
+            }
+        ]
+    )
+    store = FakeFilesystemStore()
+    updater = LongTermMemoryUpdater(config=_config(), memory_store=store, chat_model=chat)
+
+    asyncio.run(
+        updater.update_from_turn(
+            LongTermMemoryTurn(
+                user_id="user-1",
+                session_id="session-1",
+                user_message="Remind me to stretch tomorrow.",
+                mentioned_at="2026-06-03T12:00:00+00:00",
+                suppress_explicit_memories=True,
+            )
+        )
+    )
+
+    namespace = ("orange-agent", "user-1", "filesystem")
+    assert (namespace, EXPLICIT_MEMORIES_KEY) not in store.values
+    assert store.puts == []
+
+
 def test_long_term_memory_updater_correction_overwrites_existing_preference() -> None:
     store = FakeFilesystemStore()
     _seed_memory(
@@ -363,6 +470,33 @@ def test_long_term_memory_updater_correction_overwrites_existing_preference() ->
     assert content["entries"][0]["id"] == "pref-1"
     assert content["entries"][0]["text"] == "User prefers unittest for Python tests."
     assert "pytest" not in content["entries"][0]["text"]
+
+
+def test_long_term_memory_prompt_describes_strict_extraction_rules() -> None:
+    """Verify the extraction prompt carries strict no-op and suppression guidance."""
+
+    chat = FakeChatModel(
+        [
+            {
+                "memories": {
+                    "user_preferences": {"action": "no_op", "entries": []},
+                    "recent_interests": {"action": "no_op", "entries": []},
+                    "explicit_memories": {"action": "no_op", "entries": []},
+                }
+            }
+        ]
+    )
+    store = FakeFilesystemStore()
+    updater = LongTermMemoryUpdater(config=_config(), memory_store=store, chat_model=chat)
+
+    asyncio.run(updater.update_from_turn(_turn("What is pytest?")))
+
+    prompt = chat.prompts[0]
+    assert "all four memory types to return no_op" in prompt
+    assert "strict long-term value threshold" in prompt
+    assert "do not store full sentences, task descriptions" in prompt
+    assert "suppress_explicit_memories" in prompt
+    assert "explicit_memories must return action no_op with entries []" in prompt
 
 
 def test_long_term_memory_updater_merge_removes_conflicting_old_entries() -> None:
@@ -462,6 +596,16 @@ def test_load_and_render_long_term_memory_context() -> None:
     store = FakeFilesystemStore()
     _seed_memory(
         store,
+        USER_IDENTITY_KEY,
+        memory_type="user_identity",
+        fields={
+            "assistant_name": "小橘子",
+            "user_name": "李雷",
+            "speaking_style": "",
+        },
+    )
+    _seed_memory(
+        store,
         USER_PREFERENCES_KEY,
         memory_type="user_preferences",
         entries=[
@@ -487,6 +631,8 @@ def test_load_and_render_long_term_memory_context() -> None:
     lines = render_long_term_memory_context(documents)
 
     assert "Long-term user memories:" in lines
+    assert any("assistant_name: 小橘子" in line for line in lines)
+    assert not any("speaking_style:" in line for line in lines)
     assert any("User prefers concise answers." in line for line in lines)
 
 

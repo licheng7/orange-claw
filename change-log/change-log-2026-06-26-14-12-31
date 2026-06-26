@@ -1,0 +1,37 @@
+本次变更：继续落地 gateway-sw 改进计划的 Phase 2（剩余）/3/4。完成孤儿 run reaper、tick 并发执行、HTTP 客户端复用、claim 索引对齐、runs TTL 与 run metadata 截断、完成通知与轮询循环解耦。仅 P2-6（端到端幂等，跨子系统）与 P4-2（worker 健康/指标 HTTP 端点，独立较大特性）未做。
+
+背景与动机：
+承接上一阶段（Phase 1 止血 + DST）的 gateway-sw 评审改进。本轮处理可控、性价比高的中后段项：交付正确性（孤儿 run 回收）、性能（单 worker 串行→并发、httpx 连接复用、claim 排序索引）、存储生命周期（runs 无界增长 → TTL；run 文档无界字段 → 截断）与稳定性（完成通知不再卡轮询循环）。
+
+主要变更：
+
+1. 【P2-7 孤儿 run reaper】
+   - constants.py 新增 ORPHANED_RUN_ERROR_MESSAGE。
+   - store.py 新增 reap_orphaned_runs(orphan_after_seconds, now=None)：把 status∈{claimed,running} 且 started_at 早于 cutoff 的 run 批量置 failed（worker 崩溃后任务靠租约过期被重认领，但旧 run 永远停在 running，本扫描据实回收）。幂等安全：阈值须大于最长执行时间；即便误判，后续真实完成会按 run_id 覆盖回正确状态。新增 (status, started_at) 索引支撑该查询。
+   - worker.py 新增 reaper 后台循环（_run_reaper_loop / reap_once）：与心跳/系统任务循环同构，感知 shutdown，仅在本 worker 当前持有分片时执行（避免所有 worker 同时全表扫描；扫描本身是全局的，因为孤儿 run 的属主已不存在）。run_forever 创建/在 finally 取消该 task。
+   - scheduler_config.py 新增 SchedulerReaperConfig（enabled / interval_seconds / orphan_after_seconds），cli 接线，模板 YAML 补注释。
+
+2. 【P3-1 tick 并发执行】worker.py
+   原 tick 串行 await 每个任务（一个慢任务拖垮整批，单 worker 吞吐=一次一个）。改为“先抢占信号量槽再 claim、最多 max_concurrency 个并发执行”的流式模型（_execute_then_release）：只有拿到并发槽才认领任务，绝不为“排队中”的任务持有会持续计时的租约。新增 max_concurrency 配置（默认 4）与 worker 参数；cli/模板接线与注释。
+
+3. 【P3-2 HTTP 客户端复用】executor.py
+   AgentTaskExecutor 原先每次执行新建 httpx.AsyncClient（无连接复用）。改为持有惰性创建、跨执行复用的单一 AsyncClient（连接池/keep-alive），超时可配（timeout_seconds，默认 10s 常量 DEFAULT_GATEWAY_TIMEOUT_SECONDS），新增 aclose()；worker.run_forever finally 调 _aclose_executor 释放。注入式 ingress_poster 仍优先（测试不受影响）。cli 传入 gateway_request_timeout_seconds 配置（默认 10，模板补注释）。
+
+4. 【P3-3 claim 索引对齐】store.py
+   claim_due_task 排序 [(next_fire_at,1),(created_at,1)] 的 created_at 不在原 (shard_id,status,next_fire_at) 索引内（触发内存排序）。索引扩展为 (shard_id,status,next_fire_at,created_at)（更名 shard_status_next_fire_created），排序可被索引完整服务。
+
+5. 【P4-1 runs TTL + metadata 截断】
+   - store.py 新增 runs 的 TTL 索引（finished_at，expireAfterSeconds=runs_retention_days*86400）：终态 run（finished_at 为日期）按保留期自动清理，在途 run（finished_at=null）永不被 TTL 删除。新增 runs_retention_days 配置（默认 30，常量 DEFAULT_RUNS_RETENTION_DAYS）贯穿 store.__init__/from_config/cli；模板注释说明“改保留期需重建 runs_ttl 索引（TTL expireAfterSeconds 创建即固定）”。
+   - utils.sanitize_run_metadata：对 agent_output_preview / agent_error_message 应用 AGENT_OUTPUT_PREVIEW_CHARS=500 截断（此前定义了常量却未使用），防止大输出/错误串撑大 run 文档、索引与 list_runs 负载。
+
+6. 【P4-3 完成通知解耦】worker.py
+   完成通知原在 _execute_claimed_task 内 inline await（慢 Redis 会卡住该 tick）。改为 best-effort 后台任务（_schedule_completion_notification + _publish_completion_safe），在并发执行期间调度、与其它任务执行重叠，于 tick 末尾统一 drain（_drain_pending_notifications），从而不再串行化在每个任务的关键路径上；run_forever 关闭时也 drain，避免丢通知。
+
+测试：
+- 新增：reap_orphaned_runs 只回收陈旧非终态 run、worker.reap_once 仅持分片时执行、tick 并发执行（ConcurrencyTrackingExecutor 观测峰值并发≥2）、AgentTaskExecutor 客户端复用与 aclose、sanitize_run_metadata 截断、scheduler_config reaper 默认值。
+- 更新：索引断言新增 shard_status_next_fire_created / status_started_at / runs_ttl；FakeCollection 新增 update_many；CLI 三处 SimpleNamespace 假配置补 reaper/max_concurrency/gateway_request_timeout_seconds/runs_retention_days；mongo-claim-flaky 用例显式 reaper_enabled=False（最小假 store 不实现 reap）。
+- 结果：tests/test_gateway_scheduler / test_scheduler_config / test_cli 96 passed；scheduler/gateway/conversation 域广回归 374 passed；ruff 对 orange-gateway/src 与改动测试全部通过。
+
+未处理（建议各自单独立项）：
+- P2-6 端到端幂等：稳定 execution_id/trace_id（按 task_id+scheduled_fire_at 派生）+ 会话编排消费端按该键去重，属跨 channel/Kafka/编排子系统改动，需一并设计后实施。
+- P4-2 worker 健康/指标 HTTP 端点：需为 worker 进程引入轻量 HTTP server 与指标口径（loop 活性、owned_shards、claim/执行延迟、续约失败、reaper 计数等），作为独立可观测性特性推进。

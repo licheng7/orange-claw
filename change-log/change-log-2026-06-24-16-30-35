@@ -1,0 +1,5 @@
+本次修改修复了主系统提示中的工具名和记忆路由表述冲突。
+1. 将文档编辑相关说明从 edit_file/write_file 统一改为 edit_document/write_document。
+2. 将主动未来行为保存说明统一改为通过 heartbeat_manager 处理。
+3. 重新表述记忆路由，保留 memory_search 的普通历史上下文检索，明确 long_term_memory_manager 只负责长期记忆检查。
+4. 同步更新了提示词测试和构建测试中的断言文本。

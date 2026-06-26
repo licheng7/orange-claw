@@ -13,9 +13,17 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from orange_agent.config import AgentConfig
-from orange_agent.experience_memory import _escape_filter_value, _normalize_search_results
+from orange_agent.experience.normalization import (
+    _escape_filter_value,
+    _normalize_search_results,
+)
 from orange_agent.memory_compression import _build_chat_model, _build_embeddings, _invoke_json
 from orange_agent.memory_prediction import PREDICTION_NOTICE, MilvusMemoryPredictionStore
+from orange_agent.prompts.graph_nodes import render_memory_search_candidate_payload
+from orange_agent.prompts.memory import (
+    render_memory_search_rewrite_prompt,
+    render_memory_search_selection_prompt,
+)
 
 logger = logging.getLogger("orange_agent")
 
@@ -44,6 +52,15 @@ class SearchContext:
     user_id: str
     session_id: str
     trace_id: str
+
+
+def _require_runtime_user_id(runtime: Any | None) -> str:
+    """Return a stripped runtime user ID or fail before any memory lookup starts."""
+
+    user_id = _runtime_value(runtime, "user_id")
+    if not user_id.strip():
+        raise RuntimeError("user_id is required for memory search.")
+    return user_id.strip()
 
 
 class QueryRewriter:
@@ -179,7 +196,7 @@ class MemorySearchTool:
                     "results": [],
                 }
             )
-        context = _search_context(runtime, self._config.default_user_id)
+        context = _search_context(runtime)
         warnings: list[str] = []
         _log_memory_search_debug(
             self._config,
@@ -214,13 +231,22 @@ class MemorySearchTool:
             _elapsed_ms(rewrite_started_at),
             len(subqueries),
         )
-        keyword_results, keyword_failed = await self._keyword_results(context, subqueries)
+        embedding_cache: dict[str, asyncio.Task[list[float]]] = {}
+        (keyword_results, keyword_failed), (
+            vector_results,
+            vector_failed,
+        ), (
+            prediction_results,
+            prediction_failed,
+        ) = await asyncio.gather(
+            self._keyword_results(context, subqueries),
+            self._vector_results(context, subqueries, embedding_cache=embedding_cache),
+            self._prediction_results(context, subqueries, embedding_cache=embedding_cache),
+        )
         if keyword_failed:
             warnings.append("keyword_search_failed")
-        vector_results, vector_failed = await self._vector_results(context, subqueries)
         if vector_failed:
             warnings.append("vector_search_failed")
-        prediction_results, prediction_failed = await self._prediction_results(context, subqueries)
         if prediction_failed:
             warnings.append("prediction_search_failed")
         candidates = _merge_candidates(keyword_results + vector_results + prediction_results)
@@ -354,6 +380,8 @@ class MemorySearchTool:
         self,
         context: SearchContext,
         subqueries: list[str],
+        *,
+        embedding_cache: dict[str, asyncio.Task[list[float]]],
     ) -> tuple[list[dict[str, Any]], bool]:
         """Run Milvus vector retrieval for each rewritten subquery."""
 
@@ -377,13 +405,11 @@ class MemorySearchTool:
             embeddings = self._get_embeddings()
             vector_store = self._get_vector_store()
             for subquery in subqueries:
-                vectors = await asyncio.to_thread(embeddings.embed_documents, [subquery])
-                vector = vectors[0] if vectors else []
-                if len(vector) != self._config.embedding.dimension:
-                    raise ValueError(
-                        "Embedding dimension mismatch: "
-                        f"expected {self._config.embedding.dimension}, got {len(vector)}"
-                    )
+                vector = await self._embedding_for_subquery(
+                    embeddings,
+                    subquery,
+                    embedding_cache=embedding_cache,
+                )
                 hits = await asyncio.to_thread(
                     vector_store.search,
                     vector=vector,
@@ -426,6 +452,8 @@ class MemorySearchTool:
         self,
         context: SearchContext,
         subqueries: list[str],
+        *,
+        embedding_cache: dict[str, asyncio.Task[list[float]]],
     ) -> tuple[list[dict[str, Any]], bool]:
         """Run Milvus prediction retrieval for each rewritten subquery."""
 
@@ -449,13 +477,11 @@ class MemorySearchTool:
             embeddings = self._get_embeddings()
             prediction_store = self._get_prediction_vector_store()
             for subquery in subqueries:
-                vectors = await asyncio.to_thread(embeddings.embed_documents, [subquery])
-                vector = vectors[0] if vectors else []
-                if len(vector) != self._config.embedding.dimension:
-                    raise ValueError(
-                        "Embedding dimension mismatch: "
-                        f"expected {self._config.embedding.dimension}, got {len(vector)}"
-                    )
+                vector = await self._embedding_for_subquery(
+                    embeddings,
+                    subquery,
+                    embedding_cache=embedding_cache,
+                )
                 hits = await asyncio.to_thread(
                     prediction_store.search,
                     vector=vector,
@@ -489,6 +515,33 @@ class MemorySearchTool:
             failed,
         )
         return results, failed
+
+    async def _embedding_for_subquery(
+        self,
+        embeddings: Any,
+        subquery: str,
+        *,
+        embedding_cache: dict[str, asyncio.Task[list[float]]],
+    ) -> list[float]:
+        """Return a cached embedding for one rewritten subquery within this search."""
+
+        task = embedding_cache.get(subquery)
+        if task is None:
+            task = asyncio.create_task(self._embed_subquery(embeddings, subquery))
+            embedding_cache[subquery] = task
+        return await task
+
+    async def _embed_subquery(self, embeddings: Any, subquery: str) -> list[float]:
+        """Embed one rewritten subquery and validate the configured dimension."""
+
+        vectors = await asyncio.to_thread(embeddings.embed_documents, [subquery])
+        vector = vectors[0] if vectors else []
+        if len(vector) != self._config.embedding.dimension:
+            raise ValueError(
+                "Embedding dimension mismatch: "
+                f"expected {self._config.embedding.dimension}, got {len(vector)}"
+            )
+        return vector
 
     async def _select_relevant(
         self,
@@ -671,12 +724,12 @@ class MilvusMemorySearchStore:
         )
 
 
-def _search_context(runtime: Any | None, default_user_id: str) -> SearchContext:
+def _search_context(runtime: Any | None) -> SearchContext:
     """Extract current runtime identity from config/context mappings."""
 
-    user_id = _runtime_value(runtime, "user_id") or default_user_id
+    user_id = _require_runtime_user_id(runtime)
     return SearchContext(
-        user_id=user_id.strip() or default_user_id,
+        user_id=user_id,
         session_id=_runtime_value(runtime, "session_id"),
         trace_id=_runtime_value(runtime, "trace_id"),
     )
@@ -772,7 +825,7 @@ def _rewrite_prompt(
     pending_turns: list[dict[str, Any]],
     max_subqueries: int,
 ) -> str:
-    """Build the strict JSON prompt for search query rewriting."""
+    """Return centralized memory search rewrite prompt text for legacy callers."""
 
     payload = {
         "current_user_input": query,
@@ -780,16 +833,10 @@ def _rewrite_prompt(
         "recent_turns": [_turn_preview(turn) for turn in recent_turns],
         "pending_turns": [_turn_preview(turn) for turn in pending_turns],
     }
-    return (
-        "Return strict JSON only. Rewrite the current user input into explicit historical "
-        "memory search subqueries. Resolve pronouns, ellipses, and follow-up references "
-        "using recent_turns and pending_turns when possible. Split compound requests into "
-        f"at most {max_subqueries} subqueries. Include execution_order, resolved_references, "
-        "and hypothetical_answer. Response shape: "
-        '{"subqueries":["..."],"execution_order":["..."],"resolved_references":{},'
-        '"hypothetical_answer":"..."}. Payload:\n'
-        f"{json.dumps(payload, ensure_ascii=False)}"
-    )
+    return render_memory_search_rewrite_prompt(
+        payload=payload,
+        max_subqueries=max_subqueries,
+    ).text
 
 
 def _turn_preview(turn: dict[str, Any]) -> dict[str, str]:
@@ -808,43 +855,18 @@ def _selection_prompt(
     candidates: list[dict[str, Any]],
     final_selection_limit: int,
 ) -> str:
-    """Build the strict JSON prompt for candidate relevance selection."""
+    """Return centralized memory candidate selection prompt text for legacy callers."""
 
     payload = {
         "original_input": query,
         "rewrite": rewrite,
         "final_selection_limit": final_selection_limit,
-        "candidates": [
-            {
-                "id": candidate["id"],
-                "kind": candidate.get("kind", "fact"),
-                "sources": candidate["sources"],
-                "session_id": candidate.get("session_id", ""),
-                "topic": candidate.get("topic", ""),
-                "title": candidate.get("title", ""),
-                "keywords": candidate.get("keywords", []),
-                "summary": candidate.get("summary", ""),
-                "prediction": candidate.get("prediction", ""),
-                "rationale": candidate.get("rationale", ""),
-                "prediction_notice": candidate.get("prediction_notice", ""),
-                "source_fact_document_id": candidate.get("source_fact_document_id", ""),
-                "source_fact_vector_id": candidate.get("source_fact_vector_id", ""),
-                "source_fact_summary": candidate.get("source_fact_summary", ""),
-                "source_fact_topic": candidate.get("source_fact_topic", ""),
-                "score": candidate.get("score", 0),
-            }
-            for candidate in candidates[:40]
-        ],
+        "candidates": render_memory_search_candidate_payload(candidates),
     }
-    return (
-        "Return strict JSON only. Select the historical memory candidates that are relevant "
-        "to the original input and rewrite. You may select all, some, or none. Prefer "
-        "specific memories that help answer the current request; exclude merely topical "
-        "matches that do not add useful context. For candidates with kind=prediction, "
-        f"{PREDICTION_NOTICE} Response shape: "
-        '{"selected_ids":["candidate-id"],"rationale":"short private rationale"}. Payload:\n'
-        f"{json.dumps(payload, ensure_ascii=False)}"
-    )
+    return render_memory_search_selection_prompt(
+        payload=payload,
+        prediction_notice=PREDICTION_NOTICE,
+    ).text
 
 
 def _candidate_from_hit(

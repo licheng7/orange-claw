@@ -1,0 +1,1 @@
+Updated the agent memory source path from /memories/AGENTS.md to config/ORANGE-AGENT.md in the runtime config, bundled YAMLs, and regression tests.

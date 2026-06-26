@@ -1,14 +1,18 @@
 """LLM-backed user intent splitting graph node."""
 
+import ast
 import json
 import logging
+import re
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from orange_agent.config import IntentSplitNodeConfig
+from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 from orange_agent.graph.nodes.query_rewrite import QUERY_REWRITE_STATE_KEY
+from orange_agent.prompts.graph_nodes import render_intent_split_system_prompt
 
 logger = logging.getLogger("orange_agent")
 
@@ -32,6 +36,8 @@ class IntentSplitNode:
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
         """Split node 5 input, preferring query rewrite and falling back to messages."""
 
+        if self._memory_route_mode(state) != "full_recall":
+            return {INTENT_SPLIT_STATE_KEY: []}
         split_input = self._split_source_input(state)
         if not split_input:
             return {INTENT_SPLIT_STATE_KEY: []}
@@ -67,7 +73,12 @@ class IntentSplitNode:
                 HumanMessage(content=self._truncate_user_input(user_input)),
             ]
         )
-        return self._parse_split_response(self._message_content(response))
+        content = self._message_content(response)
+        try:
+            return self._parse_split_response(content)
+        except (ValueError, SyntaxError, json.JSONDecodeError) as exc:
+            self._log_split_parse_failure(exc, content)
+            return []
 
     def _get_model(self) -> Any:
         """Return the split model, creating the default OpenAI-compatible client once."""
@@ -93,7 +104,7 @@ class IntentSplitNode:
     def _parse_split_response(self, content: str) -> list[dict[str, Any]]:
         """Parse model JSON and normalize the configured intent split shape."""
 
-        parsed = json.loads(content)
+        parsed = self._load_split_payload(content)
         if isinstance(parsed, dict):
             raw_items = parsed.get(INTENT_SPLIT_STATE_KEY, parsed)
         else:
@@ -101,6 +112,128 @@ class IntentSplitNode:
         if not isinstance(raw_items, list):
             raise ValueError("Intent split response must be a JSON array.")
         return self._normalize_items(raw_items)
+
+    def _load_split_payload(self, content: str) -> Any:
+        """Parse a model response using strict JSON and conservative fallbacks."""
+
+        last_error: Exception | None = None
+        for candidate in self._split_response_candidates(content):
+            for parser in (json.loads, ast.literal_eval):
+                try:
+                    return parser(candidate)
+                except (json.JSONDecodeError, SyntaxError, ValueError) as exc:
+                    last_error = exc
+            repaired = self._quote_known_object_keys(candidate)
+            if repaired != candidate:
+                try:
+                    return json.loads(repaired)
+                except json.JSONDecodeError as exc:
+                    last_error = exc
+        raise ValueError("Unable to parse intent split response.") from last_error
+
+    def _split_response_candidates(self, content: str) -> list[str]:
+        """Return distinct text candidates that may contain the split payload."""
+
+        candidates: list[str] = []
+        for candidate in (
+            content,
+            self._strip_code_fences(content),
+            self._extract_json_fragment(content),
+            self._extract_json_fragment(self._strip_code_fences(content)),
+        ):
+            cleaned = candidate.strip()
+            if cleaned and cleaned not in candidates:
+                candidates.append(cleaned)
+        return candidates
+
+    def _strip_code_fences(self, content: str) -> str:
+        """Remove a surrounding Markdown code fence from the model response."""
+
+        stripped = content.strip()
+        if not stripped.startswith("```"):
+            return stripped
+        stripped = stripped[3:].lstrip()
+        if stripped.lower().startswith("json"):
+            stripped = stripped[4:].lstrip()
+        if stripped.endswith("```"):
+            stripped = stripped[:-3].rstrip()
+        return stripped
+
+    def _extract_json_fragment(self, content: str) -> str:
+        """Extract the first balanced JSON object or array from surrounding text."""
+
+        start = self._find_json_start(content)
+        if start < 0:
+            return ""
+        opening = content[start]
+        closing = "]" if opening == "[" else "}"
+        depth = 0
+        quote_char = ""
+        escaped = False
+        for index in range(start, len(content)):
+            char = content[index]
+            if quote_char:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote_char:
+                    quote_char = ""
+                continue
+            if char in {'"', "'"}:
+                quote_char = char
+                continue
+            if char == opening:
+                depth += 1
+                continue
+            if char == closing:
+                depth -= 1
+                if depth == 0:
+                    return content[start : index + 1].strip()
+        return content[start:].strip()
+
+    def _find_json_start(self, content: str) -> int:
+        """Return the index of the first JSON object or array delimiter."""
+
+        object_start = content.find("{")
+        array_start = content.find("[")
+        if object_start < 0:
+            return array_start
+        if array_start < 0:
+            return object_start
+        return min(object_start, array_start)
+
+    def _quote_known_object_keys(self, content: str) -> str:
+        """Quote known bare keys so common non-strict JSON can be parsed safely."""
+
+        pattern = re.compile(
+            r'([{\[,]\s*)'
+            r'(sub_intent|keywords|intent_type|intent|text|sentence|intent_split_result)'
+            r'\s*:',
+        )
+        return pattern.sub(r'\1"\2":', content)
+
+    def _log_split_parse_failure(self, error: Exception, content: str) -> None:
+        """Record a compact parsing warning without a traceback for recoverable failures."""
+
+        logger.warning(
+            (
+                "agent.graph.intent_split.parse_failed address=%s model=%s "
+                "error_type=%s response=%s"
+            ),
+            self._config.address or "",
+            self._config.model or "",
+            type(error).__name__,
+            self._preview_split_response(content),
+        )
+
+    def _preview_split_response(self, content: str) -> str:
+        """Return a short single-line preview for parse failure logs."""
+
+        preview = re.sub(r"\s+", " ", content).strip()
+        if len(preview) <= 200:
+            return preview
+        return f"{preview[:197]}..."
 
     def _normalize_items(self, raw_items: list[Any]) -> list[dict[str, Any]]:
         """Normalize raw model items into structured sub-intent dictionaries."""
@@ -202,6 +335,15 @@ class IntentSplitNode:
             return rewritten_query.strip()
         return self._latest_user_input(state)
 
+    def _memory_route_mode(self, state: dict[str, Any]) -> str:
+        """Return full_recall by default so legacy states keep existing behavior."""
+
+        route = state.get(MEMORY_ROUTE_RESULT_STATE_KEY)
+        if not isinstance(route, dict):
+            return "full_recall"
+        mode = str(route.get("mode", "")).strip()
+        return mode or "full_recall"
+
     def _message_content(self, message: Any) -> str:
         """Extract text content from a chat model response object."""
 
@@ -255,15 +397,6 @@ class IntentSplitNode:
         return str(content)
 
     def _system_prompt(self) -> str:
-        """Return strict JSON instructions for splitting user intent."""
+        """Return centralized intent split system prompt text for legacy callers."""
 
-        return (
-            "你是 Orange 的用户意图拆分节点。判断用户输入是否包含多个可独立处理的意图，"
-            "提取每个子意图的关键词，并判断 intent_type 是 read 还是 write。"
-            "read 表示查询、回忆、读取信息；write 表示创建、修改、保存、删除或执行写入。"
-            "只返回 JSON，不要返回 Markdown 或解释。"
-            "返回格式必须是数组，每项为一个对象："
-            '{"sub_intent":"子语句","keywords":["关键词1","关键词2"],"intent_type":"read"}。'
-            "如果只有单一意图，也必须返回单项数组。"
-            f"最多返回 {self._config.max_sub_intents} 个子意图，关键词应简短且去重。"
-        )
+        return render_intent_split_system_prompt(self._config.max_sub_intents).text

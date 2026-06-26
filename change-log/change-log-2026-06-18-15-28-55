@@ -1,0 +1,6 @@
+Skip system-originated turns in short-term memory.
+
+- Added Agent-side short-term memory filtering for heartbeat and scheduler successful turns.
+- Kept normal user-originated turns unchanged while preventing proactive/system turns from entering Redis/Mongo short-term turn queues.
+- Updated heartbeat experience-memory tests to assert heartbeat turns also stay out of short-term memory.
+- Added regression coverage for scheduler and heartbeat sources.

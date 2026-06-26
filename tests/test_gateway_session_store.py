@@ -8,6 +8,7 @@ from orange_gateway.session_store import (
     INPUT_STATUS_FAILED,
     INPUT_STATUS_QUEUED,
     INPUT_STATUS_SUCCEEDED,
+    INPUT_STATUS_WAITING_FOR_USER,
     INVALID_SESSION_STATUS,
     MongoSessionStore,
     SessionOwnershipError,
@@ -17,6 +18,37 @@ from orange_gateway.session_store import (
 class FakeInsertResult:
     def __init__(self, inserted_id: str) -> None:
         self.inserted_id = inserted_id
+
+
+class FakeUpdateResult:
+    def __init__(self, modified_count: int) -> None:
+        self.modified_count = modified_count
+
+
+class FakeCursor:
+    """Minimal pymongo-cursor stand-in supporting sort/limit chaining and iteration."""
+
+    def __init__(self, documents: list[dict[str, Any]]) -> None:
+        self._documents = documents
+
+    def sort(self, field_name: str, direction: int) -> "FakeCursor":
+        reverse = direction < 0
+        self._documents.sort(
+            key=lambda document: (
+                document.get(field_name) is not None,
+                document.get(field_name),
+            ),
+            reverse=reverse,
+        )
+        return self
+
+    def limit(self, count: int) -> "FakeCursor":
+        if count > 0:
+            self._documents = self._documents[:count]
+        return self
+
+    def __iter__(self):  # noqa: ANN204
+        return iter(self._documents)
 
 
 class FakeCollection:
@@ -34,17 +66,18 @@ class FakeCollection:
         update: dict[str, Any],
         *,
         upsert: bool = False,
-    ) -> None:
+    ) -> FakeUpdateResult:
         document = self.find_one(filter_query)
         if document is not None:
             stored_document = self._stored_document(document)
             _apply_update(stored_document, update, inserting=False)
-            return
+            return FakeUpdateResult(1)
         if not upsert:
-            return
+            return FakeUpdateResult(0)
         new_document = dict(filter_query)
         _apply_update(new_document, update, inserting=True)
         self.documents.append(new_document)
+        return FakeUpdateResult(1)
 
     def update_many(self, filter_query: dict[str, Any], update: dict[str, Any]) -> None:
         for document in self.documents:
@@ -66,6 +99,29 @@ class FakeCollection:
                     }
                 return deepcopy(document)
         return None
+
+    def find(
+        self,
+        filter_query: dict[str, Any],
+        projection: dict[str, int] | None = None,
+    ) -> "FakeCursor":
+        """Return a cursor over copied matching documents with optional inclusion projection."""
+
+        results = []
+        for document in self.documents:
+            if not _matches(document, filter_query):
+                continue
+            if projection:
+                results.append(
+                    {
+                        key: deepcopy(value)
+                        for key, value in document.items()
+                        if projection.get(key)
+                    }
+                )
+            else:
+                results.append(deepcopy(document))
+        return FakeCursor(results)
 
     def insert_one(self, document: dict[str, Any]) -> FakeInsertResult:
         self.documents.append(deepcopy(document))
@@ -107,6 +163,38 @@ def test_mongo_session_store_creates_required_indexes() -> None:
     ]
 
 
+def test_list_active_sessions_returns_projected_active_sessions() -> None:
+    sessions = FakeCollection()
+    store = MongoSessionStore(FakeCollection(), sessions, FakeCollection())
+    sessions.documents.extend(
+        [
+            {
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "updated_at": "time-1",
+                "status": ACTIVE_SESSION_STATUS,
+                "terminal_info": {"source": "tui"},
+            },
+            {
+                "user_id": "user-2",
+                "session_id": "session-2",
+                "updated_at": "time-2",
+                "status": INVALID_SESSION_STATUS,
+            },
+        ]
+    )
+
+    active_sessions = store.list_active_sessions()
+
+    assert active_sessions == [
+        {
+            "user_id": "user-1",
+            "session_id": "session-1",
+            "updated_at": "time-1",
+        }
+    ]
+
+
 def test_upsert_user_keeps_first_login_timestamp() -> None:
     users = FakeCollection()
     store = MongoSessionStore(users, FakeCollection(), FakeCollection())
@@ -117,6 +205,160 @@ def test_upsert_user_keeps_first_login_timestamp() -> None:
 
     assert len(users.documents) == 1
     assert users.documents[0] == {"user_id": "user-1", "first_login_at": first_login_at}
+
+
+def test_ensure_user_for_hello_resets_deferred_onboarding_to_greeting() -> None:
+    """Verify deferred onboarding restarts from the greeting step on a later hello."""
+
+    users = FakeCollection()
+    sessions = FakeCollection()
+    store = MongoSessionStore(users, sessions, FakeCollection())
+    users.documents.append(
+        {
+            "user_id": "user-1",
+            "onboarding_status": "deferred",
+            "onboarding_step": "final_confirmation",
+            "onboarding_data": {"assistant_name": "旧值"},
+        }
+    )
+
+    result = store.ensure_user_for_hello(
+        user_id="user-1",
+        requested_session_id="default",
+        terminal_info={"source": "tui"},
+    )
+
+    assert result["should_onboard"] is True
+    assert result["onboarding_status"] == "in_progress"
+    assert result["onboarding_step"] == "greeting"
+    assert result["onboarding_data"] == {}
+    assert users.documents[0]["onboarding_status"] == "in_progress"
+    assert users.documents[0]["onboarding_step"] == "greeting"
+    assert users.documents[0]["onboarding_data"] == {}
+
+
+def test_ensure_user_for_hello_does_not_restart_pending_normalization() -> None:
+    """Verify pending-normalization onboarding users are allowed through hello."""
+
+    users = FakeCollection()
+    sessions = FakeCollection()
+    store = MongoSessionStore(users, sessions, FakeCollection())
+    users.documents.append(
+        {
+            "user_id": "user-1",
+            "onboarding_status": "pending_normalization",
+            "onboarding_step": "pending_normalization",
+            "onboarding_data": {"assistant_name": "你叫橘橘橘"},
+        }
+    )
+
+    result = store.ensure_user_for_hello(
+        user_id="user-1",
+        requested_session_id="default",
+        terminal_info={"source": "tui"},
+    )
+
+    assert result["should_onboard"] is False
+    assert result["onboarding_status"] == "pending_normalization"
+    assert users.documents[0]["onboarding_status"] == "pending_normalization"
+    assert users.documents[0]["onboarding_data"] == {"assistant_name": "你叫橘橘橘"}
+
+
+def test_mark_onboarding_pending_normalization_preserves_raw_data() -> None:
+    """Verify failed cleanup stores pending status and original collected answers."""
+
+    users = FakeCollection()
+    store = MongoSessionStore(users, FakeCollection(), FakeCollection())
+    users.documents.append({"user_id": "user-1", "onboarding_status": "in_progress"})
+
+    store.mark_onboarding_pending_normalization(
+        user_id="user-1",
+        onboarding_data={"assistant_name": "你叫橘橘橘"},
+    )
+
+    assert users.documents[0]["onboarding_status"] == "pending_normalization"
+    assert users.documents[0]["onboarding_step"] == "pending_normalization"
+    assert users.documents[0]["onboarding_data"] == {"assistant_name": "你叫橘橘橘"}
+    assert users.documents[0]["onboarding_session_id"] == "default"
+    assert "onboarding_updated_at" in users.documents[0]
+
+
+def test_list_pending_onboarding_normalization_users_only_returns_pending() -> None:
+    """Verify background onboarding scans only include pending-normalization users."""
+
+    users = FakeCollection()
+    store = MongoSessionStore(users, FakeCollection(), FakeCollection())
+    users.documents.extend(
+        [
+            {
+                "user_id": "completed",
+                "onboarding_status": "completed",
+                "onboarding_data": {"user_name": "done"},
+            },
+            {
+                "user_id": "pending-2",
+                "onboarding_status": "pending_normalization",
+                "onboarding_data": {"user_name": "two"},
+                "onboarding_updated_at": 2,
+            },
+            {
+                "user_id": "in-progress",
+                "onboarding_status": "in_progress",
+                "onboarding_data": {"user_name": "active"},
+            },
+            {
+                "user_id": "pending-1",
+                "onboarding_status": "pending_normalization",
+                "onboarding_data": {"user_name": "one"},
+                "onboarding_session_id": "session-1",
+                "onboarding_updated_at": 1,
+            },
+            {
+                "user_id": "deferred",
+                "onboarding_status": "deferred",
+                "onboarding_data": {"user_name": "later"},
+            },
+        ]
+    )
+
+    pending = store.list_pending_onboarding_normalization_users(limit=10)
+
+    assert [user["user_id"] for user in pending] == ["pending-1", "pending-2"]
+    assert pending[0]["onboarding_session_id"] == "session-1"
+
+
+def test_complete_pending_onboarding_normalization_only_mutates_pending_user() -> None:
+    """Verify background completion has a pending-status guard."""
+
+    users = FakeCollection()
+    store = MongoSessionStore(users, FakeCollection(), FakeCollection())
+    users.documents.extend(
+        [
+            {"user_id": "user-1", "onboarding_status": "pending_normalization"},
+            {"user_id": "user-2", "onboarding_status": "completed"},
+        ]
+    )
+
+    updated = store.complete_pending_onboarding_normalization(
+        user_id="user-1",
+        onboarding_data={"user_name": "李雷", "user_address": "主人"},
+    )
+    skipped = store.complete_pending_onboarding_normalization(
+        user_id="user-2",
+        onboarding_data={"user_name": "韩梅梅"},
+    )
+
+    assert updated is True
+    assert skipped is False
+    assert users.documents[0]["onboarding_status"] == "completed"
+    assert users.documents[0]["onboarding_step"] == "completed"
+    assert users.documents[0]["onboarding_data"] == {
+        "user_name": "李雷",
+        "user_address": "主人",
+    }
+    assert "onboarding_completed_at" in users.documents[0]
+    assert users.documents[1]["onboarding_status"] == "completed"
+    assert "onboarding_data" not in users.documents[1]
 
 
 def test_ensure_active_session_creates_and_updates_same_active_session() -> None:
@@ -298,6 +540,90 @@ def test_create_input_record_inserts_queued_document_and_truncates_input() -> No
         "result": "",
         "response_time_ms": None,
     }
+
+
+def test_mark_input_waiting_for_user_persists_interrupt_metadata() -> None:
+    inputs = FakeCollection()
+    store = MongoSessionStore(FakeCollection(), FakeCollection(), inputs)
+    input_id = store.create_input_record(
+        user_id="user-1",
+        session_id="session-1",
+        terminal_info={"source": "tui"},
+        input_text="hello",
+    )
+
+    store.mark_input_waiting_for_user(
+        input_id=input_id,
+        result="partial",
+        interrupt_id="interrupt-1",
+        interrupt_kind="choice",
+        interrupt_message="Pick one",
+        interrupt_options=["A", "B"],
+        response_time_ms=45,
+    )
+
+    document = inputs.documents[0]
+    assert document["status"] == INPUT_STATUS_WAITING_FOR_USER
+    assert document["result"] == "partial"
+    assert document["interrupt_id"] == "interrupt-1"
+    assert document["interrupt_kind"] == "choice"
+    assert document["interrupt_message"] == "Pick one"
+    assert document["interrupt_options"] == ["A", "B"]
+    assert document["completed_at"] is not None
+    assert document["updated_at"] == document["completed_at"]
+    assert document["response_time_ms"] == 45
+
+
+def test_create_input_record_links_interrupt_reply_to_waiting_parent() -> None:
+    inputs = FakeCollection()
+    store = MongoSessionStore(FakeCollection(), FakeCollection(), inputs)
+    parent_input_id = store.create_input_record(
+        user_id="user-1",
+        session_id="session-1",
+        terminal_info={"source": "tui"},
+        input_text="hello",
+    )
+    store.mark_input_waiting_for_user(
+        input_id=parent_input_id,
+        result="partial",
+        interrupt_id="interrupt-1",
+        interrupt_kind="choice",
+        interrupt_message="Pick one",
+        interrupt_options=["A", "B"],
+        response_time_ms=45,
+    )
+
+    reply_input_id = store.create_input_record(
+        user_id="user-1",
+        session_id="session-1",
+        terminal_info={"source": "tui"},
+        input_text="A",
+        reply_to_interrupt_id="interrupt-1",
+    )
+
+    reply_document = inputs.documents[1]
+    assert reply_document["input_id"] == reply_input_id
+    assert reply_document["reply_to_interrupt_id"] == "interrupt-1"
+    assert reply_document["parent_input_id"] == parent_input_id
+    assert reply_document["status"] == INPUT_STATUS_QUEUED
+
+
+def test_create_input_record_keeps_unmatched_interrupt_reply_without_parent() -> None:
+    inputs = FakeCollection()
+    store = MongoSessionStore(FakeCollection(), FakeCollection(), inputs)
+
+    input_id = store.create_input_record(
+        user_id="user-1",
+        session_id="session-1",
+        terminal_info={"source": "tui"},
+        input_text="A",
+        reply_to_interrupt_id="interrupt-1",
+    )
+
+    document = inputs.documents[0]
+    assert document["input_id"] == input_id
+    assert document["reply_to_interrupt_id"] == "interrupt-1"
+    assert "parent_input_id" not in document
 
 
 def test_complete_input_record_marks_succeeded_with_result_and_response_time() -> None:

@@ -174,6 +174,24 @@ def _config(**overrides) -> AgentConfig:  # noqa: ANN003
 
 
 @pytest.mark.asyncio
+async def test_memory_search_rejects_blank_runtime_user_id() -> None:
+    """Verify memory search fails when the runtime user identity is missing."""
+
+    search = MemorySearchTool(
+        config=_config(),
+        memory_store=FakeMemoryStore(),
+        short_term_queue=FakeQueue(),
+        chat_model=FakeChatModel([json.dumps({"subqueries": []})]),
+    )
+
+    with pytest.raises(RuntimeError, match="user_id is required"):
+        await search.search(
+            query="pytest?",
+            runtime={"configurable": {"user_id": "   ", "session_id": "session-1"}},
+        )
+
+
+@pytest.mark.asyncio
 async def test_query_rewriter_uses_short_term_context_and_normalizes_fields() -> None:
     chat_model = FakeChatModel(
         [

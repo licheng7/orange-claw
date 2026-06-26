@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from typing import Any
 
 from orange_agent.config import AgentConfig
 from orange_agent.memory_compression import _build_chat_model, _invoke_json
+from orange_agent.prompts.memory import render_recent_profile_prompt
 
 logger = logging.getLogger("orange_agent")
 
@@ -229,8 +229,12 @@ def _normalize_profile_item(
         "category": category,
         "label": label,
         "normalized_label": normalized_label,
+        "semantic_key": normalized_label,
         "details": details,
         "source_turn_id": source_turn_id,
+        "source_turn_ids": [source_turn_id] if source_turn_id else [],
+        "support_count": 1,
+        "status": "candidate",
     }
 
 
@@ -241,17 +245,10 @@ def normalize_profile_label(label: str) -> str:
 
 
 def _profile_prompt(turn: RecentProfileTurn) -> str:
-    """Build the extraction prompt for strict structured recent profile JSON."""
+    """Return centralized recent profile extraction prompt text for legacy callers."""
 
     payload = {
         "user_message": turn.user_message,
         "agent_output": turn.agent_output,
     }
-    return (
-        "Return strict JSON only with exactly these top-level arrays: "
-        "interests, hobbies, recent_activities, goals. Extract only recent, "
-        "session-relevant facts explicitly supported by the user message or assistant "
-        "response. Each array item must be an object with a non-empty label string and "
-        "optional details string. Use [] when there are no supported items. Payload:\n"
-        f"{json.dumps(payload, ensure_ascii=False)}"
-    )
+    return render_recent_profile_prompt(payload).text

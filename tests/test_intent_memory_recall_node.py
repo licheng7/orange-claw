@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 
 import pytest
 from orange_agent.config import IntentMemoryRecallNodeConfig
@@ -6,6 +8,7 @@ from orange_agent.graph.nodes.intent_memory_recall import (
     INTENT_MEMORY_RECALL_STATE_KEY,
     IntentMemoryRecallNode,
 )
+from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 
 
 class FakeRecallMessage:
@@ -184,6 +187,36 @@ async def test_intent_memory_recall_disabled_returns_empty_without_calls() -> No
 
 
 @pytest.mark.asyncio
+async def test_intent_memory_recall_skips_when_memory_route_is_not_full_recall() -> None:
+    store = FakeMemoryStore()
+    vector_store = FakeVectorStore()
+    prediction_store = FakePredictionStore()
+    model = FakeRecallModel()
+    node = IntentMemoryRecallNode(
+        IntentMemoryRecallNodeConfig(enabled=True, top_k=2),
+        memory_store=store,
+        embeddings=FakeEmbeddings(),
+        vector_store=vector_store,
+        prediction_vector_store=prediction_store,
+        model=model,
+    )
+    state = _state()
+    state[MEMORY_ROUTE_RESULT_STATE_KEY] = {
+        "mode": "rewrite_only",
+        "reason": "test",
+        "confidence": 1.0,
+    }
+
+    result = await node(state)
+
+    assert result == {INTENT_MEMORY_RECALL_STATE_KEY: []}
+    assert store.calls == []
+    assert vector_store.calls == []
+    assert prediction_store.calls == []
+    assert model.calls == []
+
+
+@pytest.mark.asyncio
 async def test_intent_memory_recall_calls_three_paths_per_sub_intent_with_identity() -> None:
     store = FakeMemoryStore()
     vector_store = FakeVectorStore()
@@ -205,7 +238,7 @@ async def test_intent_memory_recall_calls_three_paths_per_sub_intent_with_identi
         )
     )
 
-    assert [call["query"] for call in store.calls] == ["pytest", "测试"]
+    assert {call["query"] for call in store.calls} == {"pytest", "测试"}
     assert all(call["user_id"] == "user-1" for call in store.calls)
     assert all(call["session_id"] == "session-1" for call in store.calls)
     assert len(vector_store.calls) == 2
@@ -214,6 +247,40 @@ async def test_intent_memory_recall_calls_three_paths_per_sub_intent_with_identi
     assert all(call["session_id"] == "session-1" for call in prediction_store.calls)
     assert result[INTENT_MEMORY_RECALL_STATE_KEY][0]["intent_type"] == "read"
     assert result[INTENT_MEMORY_RECALL_STATE_KEY][1]["intent_type"] == "write"
+
+
+@pytest.mark.asyncio
+async def test_intent_memory_recall_processes_sub_intents_concurrently_in_input_order() -> None:
+    store = SlowMemoryStore(delay_seconds=0.1)
+    node = IntentMemoryRecallNode(
+        _config_without_model(top_k=1, max_concurrency=3),
+        memory_store=store,
+    )
+
+    started_at = time.perf_counter()
+    result = await node(
+        _state(
+            intents=[
+                {"sub_intent": "first intent", "keywords": ["first"], "intent_type": "read"},
+                {"sub_intent": "second intent", "keywords": ["second"], "intent_type": "write"},
+                {"sub_intent": "third intent", "keywords": ["third"], "intent_type": "read"},
+            ]
+        )
+    )
+    elapsed = time.perf_counter() - started_at
+
+    recalls = result[INTENT_MEMORY_RECALL_STATE_KEY]
+    assert elapsed < 0.2
+    assert [item["sub_intent"] for item in recalls] == [
+        "first intent",
+        "second intent",
+        "third intent",
+    ]
+    assert [item["results"][0]["text"] for item in recalls] == [
+        "mongo summary for first",
+        "mongo summary for second",
+        "mongo summary for third",
+    ]
 
 
 @pytest.mark.asyncio
@@ -332,6 +399,34 @@ class DuplicateMemoryStore(FakeMemoryStore):
         ]
 
 
+class SlowMemoryStore(FakeMemoryStore):
+    """Fake Mongo store that delays each search to expose sub-intent concurrency."""
+
+    def __init__(self, delay_seconds: float) -> None:
+        """Store the per-search delay and initialize call history."""
+
+        super().__init__()
+        self.delay_seconds = delay_seconds
+
+    async def akeyword_search_compressed_memories(
+        self,
+        *,
+        user_id: str,
+        session_id: str | None = None,
+        query: str,
+        top_k: int,
+    ) -> list[dict[str, object]]:
+        """Delay before delegating to the base fake keyword search."""
+
+        await asyncio.sleep(self.delay_seconds)
+        return await super().akeyword_search_compressed_memories(
+            user_id=user_id,
+            session_id=session_id,
+            query=query,
+            top_k=top_k,
+        )
+
+
 class DuplicateVectorStore(FakeVectorStore):
     """Fake vector store that duplicates Mongo facts by id and normalized text."""
 
@@ -376,7 +471,10 @@ def _state(intents: list[dict[str, object]] | None = None) -> dict[str, object]:
     }
 
 
-def _config_without_model(top_k: int = 5) -> IntentMemoryRecallNodeConfig:
+def _config_without_model(
+    top_k: int = 5,
+    max_concurrency: int = 15,
+) -> IntentMemoryRecallNodeConfig:
     """Return an enabled recall config that uses candidate fallback ranking."""
 
     return IntentMemoryRecallNodeConfig(
@@ -387,6 +485,7 @@ def _config_without_model(top_k: int = 5) -> IntentMemoryRecallNodeConfig:
         api_key="",
         context_window=512,
         top_k=top_k,
+        max_concurrency=max_concurrency,
     )
 
 

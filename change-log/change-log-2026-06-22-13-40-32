@@ -1,0 +1,9 @@
+Gateway channel adapter vulnerability fixes:
+
+- Fixed channel egress Kafka consumption to read KafkaJsonMessage.value and commit offsets only after successful WebSocket push handling.
+- Changed delivery outbox behavior so pending delivery records can be republished, while published or sent records suppress duplicate publish attempts.
+- Added delivery published status persistence for in-memory and Mongo conversation stores.
+- Added worker-side canonical conversation_key validation before actor submission to reject forged ingress records.
+- Added idle cleanup for per-conversation actor queues and tasks.
+- Preserved Kafka cancel routing by using the request source when building the cancel conversation key.
+- Added regression coverage for egress commits, delivery publish state, forged ingress rejection, actor cleanup, and cancel source routing.

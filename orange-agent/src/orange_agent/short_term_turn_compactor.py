@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from typing import Any
 
 from orange_agent.config import AgentConfig
-from orange_agent.memory_compression import _build_chat_model, _invoke_json, estimate_tokens
+from orange_agent.llm_tasks import LlmTaskContext, LlmTaskOptions, LlmTaskRunner
+from orange_agent.memory_compression import _build_chat_model, estimate_tokens
+from orange_agent.prompts.memory import render_short_term_turn_compaction_prompt
 from orange_agent.short_term_memory import ShortTermTurn, ToolCallSummary, truncate_tool_output
 
 logger = logging.getLogger("orange_agent")
@@ -56,7 +57,7 @@ class ShortTermTurnCompactor:
                 used_fallback=False,
             )
 
-        llm_turn = self._llm_compacted_turn(tool_compacted_turn)
+        llm_turn = await self._llm_compacted_turn(tool_compacted_turn)
         if llm_turn is not None:
             llm_tokens = self.estimate_turn_tokens(llm_turn)
             if llm_tokens <= limit:
@@ -114,27 +115,44 @@ class ShortTermTurnCompactor:
         ]
         return _replace_turn(turn, tool_calls=tool_calls)
 
-    def _llm_compacted_turn(self, turn: ShortTermTurn) -> ShortTermTurn | None:
+    async def _llm_compacted_turn(self, turn: ShortTermTurn) -> ShortTermTurn | None:
         """Ask the memory chat model to summarize one oversized turn into the same schema."""
 
-        try:
-            parsed = _invoke_json(self._chat_model_for_compaction(), _turn_compaction_prompt(turn))
-            compacted = _turn_from_llm_payload(turn, parsed)
+        result = await LlmTaskRunner(self._chat_model_for_compaction()).ainvoke_json(
+            prompt=_turn_compaction_prompt(turn),
+            options=LlmTaskOptions(
+                name="short_term_compaction",
+                timeout_seconds=15,
+                retry_attempts=1,
+                repair_json=True,
+            ),
+            context=LlmTaskContext(user_id=turn.user_id, session_id=turn.session_id),
+            validator=lambda parsed: _turn_from_llm_payload(turn, parsed),
+            fallback=lambda exc: None,
+        )
+        compacted = result.value
+        if compacted is not None:
             if self.estimate_turn_tokens(compacted) <= 0:
-                raise ValueError("Compacted turn must contain estimable content.")
+                logger.warning(
+                    "agent.memory.short_term.turn_compaction.llm_failed "
+                    "session_id=%s user_id=%s turn_id=%s error_type=%s error=%s",
+                    turn.session_id,
+                    turn.user_id,
+                    turn.turn_id,
+                    "ValueError",
+                    "Compacted turn must contain estimable content.",
+                )
+                return None
             return compacted
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "agent.memory.short_term.turn_compaction.llm_failed "
-                "session_id=%s user_id=%s turn_id=%s error_type=%s error=%s",
-                turn.session_id,
-                turn.user_id,
-                turn.turn_id,
-                type(exc).__name__,
-                str(exc),
-                exc_info=True,
-            )
-            return None
+        logger.warning(
+            "agent.memory.short_term.turn_compaction.llm_failed "
+            "session_id=%s user_id=%s turn_id=%s error_type=%s",
+            turn.session_id,
+            turn.user_id,
+            turn.turn_id,
+            result.error_type or "",
+        )
+        return None
 
     def _chat_model_for_compaction(self) -> Any:
         """Return the cached OpenAI-compatible memory chat model."""
@@ -216,21 +234,14 @@ def _turn_token_text(turn: ShortTermTurn) -> str:
 
 
 def _turn_compaction_prompt(turn: ShortTermTurn) -> str:
-    """Build a JSON-only prompt that asks for a compact short-term turn payload."""
+    """Return centralized short-term turn compaction prompt text for legacy callers."""
 
     payload = {
         "user_message": turn.user_message,
         "agent_message": turn.agent_message,
         "tool_calls": [dict(tool_call) for tool_call in turn.tool_calls],
     }
-    return (
-        "Compress this single conversation turn for short-term memory. Return only a JSON "
-        "object with keys user_message, agent_message, and tool_calls. Preserve the user's "
-        "intent, assistant conclusion, key decisions, todos, preferences, errors, and tool "
-        "result facts. For each tool call keep name and input, and replace output with a "
-        "concise factual summary. Do not invent details.\n\n"
-        f"Turn JSON:\n{json.dumps(payload, ensure_ascii=False)}"
-    )
+    return render_short_term_turn_compaction_prompt(payload).text
 
 
 def _turn_from_llm_payload(original: ShortTermTurn, payload: dict[str, Any]) -> ShortTermTurn:

@@ -1,0 +1,6 @@
+本次变更：
+1. 新增内部记忆路由模块，开始按 turn 信号区分 user_preferences、recent_profile 和 experience 写入目标。
+2. 调整 post-turn 调度入口，避免三类记忆默认全部并行写入。
+3. 为 recent_profile 增加 support_count、source_turn_ids、status 等元数据。
+4. 扩展长期记忆和 experience 的抽取提示，强调分层和可复用成功模式。
+5. 开始补充长期偏好与 recent_profile 的去重/稳定化逻辑。

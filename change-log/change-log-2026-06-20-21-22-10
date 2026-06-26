@@ -1,0 +1,7 @@
+生产级分布式能力补齐：
+
+- Gateway scheduler 新增任务执行期间锁续租，默认启用，续租间隔可配置，未配置时按 lease_seconds / 3 且最小 1 秒。
+- Scheduled task 与 system task 完成路径增加当前 worker 锁前置条件；失锁后 run 记录为失败，不再推进成功状态或清理其他 worker 的锁。
+- Scheduled task run 增加 execution_id，并透传到 Agent stream；onboarding normalize-and-write 请求也携带 execution_id。
+- Agent 新增可选 Redis Pub/Sub cancel bus；/v1/chat/cancel 保留本机取消并 best-effort 广播取消事件，发布失败只记录 warning。
+- 更新配置模型、模板注释与覆盖测试，包含续租、失锁、取消总线和配置校验。

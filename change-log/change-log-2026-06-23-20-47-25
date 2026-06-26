@@ -1,0 +1,1 @@
+Fixed the scheduler worker Ctrl+C regression test stub so it matches the startup path while preserving the clean shutdown behavior change.

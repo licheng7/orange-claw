@@ -17,6 +17,17 @@ def test_workspace_for_creates_user_directory_under_shared_root(tmp_path: Path) 
     assert reused == workspace
 
 
+def test_root_for_returns_user_workspace_without_creating_it(tmp_path: Path) -> None:
+    """Return the per-user workspace boundary without creating the directory."""
+
+    manager = UserWorkspaceManager(tmp_path)
+
+    root = manager.root_for("user-1")
+
+    assert root == tmp_path.resolve() / "user-1"
+    assert not root.exists()
+
+
 @pytest.mark.parametrize(
     "user_id",
     [
@@ -65,3 +76,13 @@ def test_workspace_for_rejects_user_directory_symlink_escape(tmp_path: Path) -> 
 
     with pytest.raises(UserWorkspaceError):
         manager.workspace_for("user-1")
+
+
+def test_root_for_rejects_existing_user_file(tmp_path: Path) -> None:
+    """Reject a non-directory path before using it as a user workspace boundary."""
+
+    (tmp_path / "user-1").write_text("not a directory", encoding="utf-8")
+    manager = UserWorkspaceManager(tmp_path)
+
+    with pytest.raises(UserWorkspaceError):
+        manager.root_for("user-1")

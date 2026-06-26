@@ -1,0 +1,5 @@
+Channel-adapter conversation orchestration:
+- Added `orange_gateway.conversation` package with conversation key/message/event models, orchestration constants, an in-memory store, a Mongo-backed store, and a `ConversationOrchestrator` that enforces single-active-message serialization, FIFO queueing, and interrupt-priority resume rules.
+- Extended Gateway config and YAML template comments with Mongo collection settings for `channel_messages`, `conversation_state`, `channel_deliveries`, and `interrupt_sessions`, and wired a lazy `conversation_store` factory into the FastAPI app state.
+- Re-exported conversation orchestration types from `orange_gateway`, registered the new package in `pyproject.toml`, and kept the compatibility `orange_gateway.app` entrypoint exposing the lazy getter.
+- Added focused tests for FIFO dispatch, waiting-for-user queue retention, correct interrupt reply preemption, wrong/expired interrupt rejection, ingress idempotency, Mongo index creation, and snapshot/interrupt/delivery persistence.

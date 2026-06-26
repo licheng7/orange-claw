@@ -1,0 +1,15 @@
+Onboarding pending normalization and pre-confirmation cleanup
+
+- Added the gateway onboarding status value `pending_normalization` for users whose
+  onboarding answers could not be LLM-normalized before final confirmation.
+- Added a Gateway session-store transition that preserves raw onboarding data while
+  marking the user as pending normalization and no longer blocking normal chat.
+- Added Agent `POST /v1/memory/onboarding/normalize` to run the existing LLM
+  onboarding normalizer without writing long-term memory.
+- Updated Gateway onboarding to call Agent normalization before showing the final
+  confirmation step, retry once on failure, and skip onboarding after two failures.
+- Strengthened the onboarding normalization prompt to strip Chinese conversational
+  wrappers from values such as assistant name and user name.
+- Added gateway, session-store, and agent endpoint tests for normalized final
+  confirmation, retry behavior, pending-normalization fallback, and normalize-only
+  endpoint failures.

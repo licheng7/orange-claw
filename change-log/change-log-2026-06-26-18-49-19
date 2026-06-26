@@ -1,0 +1,15 @@
+# 变更记录 2026-06-26-18-49-19
+
+## 背景
+TUI 聊天输入框（`ChatInput`）此前只在插入文本（`insert` / `load_text` / 宽度变化重排）时调用 `_resize_to_text()` 调整高度，能够随换行变高；但删除多行内容（退格、删除、剪切、撤销）走的是 Textual `TextArea` 自身的编辑动作，不会触发重排，导致删除多行后输入框高度无法回缩。
+
+## 改动
+- `orange-channel/src/orange_channel/tui/app.py`
+  - 在 `ChatInput` 上新增 `on_text_area_changed(event)` 处理器，监听 Textual `TextArea.Changed` 消息，在任意文档内容变化（含删除）时调用 `_resize_to_text()`。这样输入框既能随增行变高，也能随删行变矮。该消息仍会冒泡到应用级 `on_text_area_changed`（刷新斜杠建议），两者互不影响。
+
+- `tests/test_tui_app.py`
+  - 新增回归测试 `test_textual_input_shrinks_when_lines_are_deleted`：先用四行文本把输入框撑高，再删除尾部三行，断言文本回到单行且高度回缩到 `MIN_VISUAL_HEIGHT`。
+
+## 验证
+- `python -m pytest tests/test_tui_app.py`（177 passed）
+- `python -m ruff check tests/test_tui_app.py orange-channel/src/orange_channel/tui/app.py`（All checks passed）

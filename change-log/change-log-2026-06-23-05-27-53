@@ -1,0 +1,5 @@
+修复 Bailian provider 的 Responses API 回归，并让自定义 SubAgent 模型复用 Bailian 工具绑定封装。
+本次更新包含：
+1. 只在 provider_name 为 bailian 时注入 use_responses_api 和 enable_thinking。
+2. 为 Bailian 自定义 SubAgent 模型增加同样的 bind_tools 保留逻辑，避免 built-in tool dict 丢失。
+3. 补充相关回归测试与行为断言。

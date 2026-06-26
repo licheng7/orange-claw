@@ -1,0 +1,7 @@
+修复 channel 启动与 gateway worker 日志归属问题。
+
+变更内容:
+1. orange-channel TUI 启动前先读取并检查 enabled，禁用时直接退出。
+2. 保持 channel TUI 使用 orange-common 接受的模块名进行 setup_logging。
+3. 为 gateway conversation worker 增加日志绑定辅助函数，将运行日志挂到受管 handler。
+4. 补充对应的 CLI 回归测试，覆盖 disabled 早退出、日志模块名、conversation worker 日志绑定。

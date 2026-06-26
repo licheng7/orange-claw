@@ -1,4 +1,11 @@
 [console_scripts]
+gateway-conversation-worker = orange_gateway.conversation_cli:main
+gateway-scheduler-worker = orange_gateway.scheduler_cli:main
 orange-agent = orange_agent.cli:main
+orange-agent-post-turn-worker = orange_agent.post_turn_worker_cli:main
+orange-channel = orange_channel.cli:main
+orange-channel-web-ui = orange_channel.web_ui.cli:main
 orange-gateway = orange_gateway.cli:main
-orange-tui = orange_tui.cli:main
+orange-gateway-sw = orange_gateway.scheduler_cli:main
+orange-web-ui-start = orange_channel.scripts:web_ui_start
+orange-web-ui-stop = orange_channel.scripts:web_ui_stop

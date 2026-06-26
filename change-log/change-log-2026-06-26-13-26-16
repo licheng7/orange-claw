@@ -1,0 +1,53 @@
+本次变更：加固 attachment_parse 节点（健壮性 + parse_mode 标签 + 文档修正）。
+
+背景：
+review attachment_parse 节点发现其在解析模型卡死/坏文件时不够健壮，部分标签与 CLAUDE.md
+文档失真。用户确认“附件内容绕过合规审查”这一安全缺口本次不处理（附件视为可信），仅修节点
+自身的健壮性与文档问题。
+
+A 超时界限（config + 节点 + 模板）：
+- AttachmentParseNodeConfig 新增 model_timeout_seconds（默认 30.0, gt=0），区别于继承的
+  timeout_seconds（整节点外层守卫 120s）。
+- _call_openai_compatible_model 构造 OpenAI 客户端改为传 timeout=model_timeout_seconds,
+  max_retries=0。原因：整段解析跑在 asyncio.to_thread 内，外层图守卫的 asyncio.wait_for
+  取消不了底层线程，模型卡死会泄漏线程；给阻塞 HTTP 调用本身限界才是真正修复，max_retries=0
+  避免 SDK 默认 2 次内部重试叠加超时。
+- 模板 YAML attachment_parse 段补 model_timeout_seconds 注释，说明与 timeout_seconds 的区别。
+
+B 异常降级（节点）：
+- 模块加 logger；新增 _failed_parse(message) 统一产出降级结果
+  （parse_mode="unsupported", complete=False, parsed_units=[], limits=_base_limits()）。
+- 重构 _parse_sync：把 _stored_attachment_from_context 一并纳入 try；
+  except AttachmentProcessingError → 降级；新增 except Exception → logger.warning(exc_info=...)
+  后降级。效果：缺失/非法路径、损坏 PDF/DOCX/XLSX、解析库异常都降级为 unsupported，
+  对话继续，不再 propagate 炸整轮（此前仅捕获 AttachmentProcessingError，且
+  _stored_attachment_from_context 调用还在 try 之外）。
+
+C parse_mode 标签（节点）：
+- _summarize_document_text 改为返回 (text, summarized)：未配置模型走截断分支时 summarized=False。
+- _parse_pdf / _parse_docx / _parse_xlsx 据此生成标签：真正调用模型总结 → {base}_summary，
+  仅截断原文 → {base}_text（base 为 pdf/docx/xlsx）。修正了此前未配模型也叫 *_text_summary
+  的误导。图片 image_multimodal、纯文本/markdown/html_text 标签不变。
+
+D 文档（CLAUDE.md）：
+- 修正“Agent outer graph”管线描述：实际顺序是 compliance_review → memory_route_gate →
+  (条件执行的 attachment_parse/short_term/long_term/query_rewrite/intent_split/intent_memory_recall)
+  → message_context_compose → deepagents → END；说明 route mode（full_recall/rewrite_only/
+  fast_path/clarify）会跳过部分节点，attachment_parse 仅在有附件或 full_recall 时执行，
+  并明确 memory_route_gate 在 attachment_parse 之前（原文档把二者顺序写反）。
+
+测试（tests/）：
+- test_attachment_parse_node.py：
+  - B：附件文件不存在 → 降级 unsupported/complete=False 且不抛；monkeypatch
+    _parse_stored_attachment 抛通用 RuntimeError → 降级且不抛。
+  - C：真实 .xlsx 在未配置模型下解析 → parse_mode == "xlsx_text"。
+  - A：monkeypatch openai.OpenAI 捕获构造 kwargs，配置模型后触发图片解析，断言
+    timeout == model_timeout_seconds 且 max_retries == 0。
+- test_graph_config.py：attachment_parse 加载用例补 model_timeout_seconds 断言。
+
+验证：
+- python -m pytest tests/test_attachment_parse_node.py tests/test_graph_config.py
+  tests/test_agent_config.py 全部通过（188 passed）；ruff check 改动文件全部通过。
+
+不在本次范围：
+- 附件合规审查（用户决定附件可信）；图片原图是否直传多模态主模型；把解析迁出图节点等架构变更。

@@ -1,0 +1,8 @@
+Session Mailbox 全量修复
+
+- 新增 SessionMailboxStore Protocol 与 SessionMailboxService，将 HTTP 路由中的活跃校验、发送、错误通知、消息大小限制和 receive 限流收敛到服务层。
+- Redis mailbox store 改为 Lua 原子 activate/refresh，并为 BLPOP 使用独立 blocking Redis client 和连接池配置。
+- session mailbox lifecycle runner 改为并发刷新，记录每轮 total/refreshed/activated/released/failed/elapsed_ms 统计并暴露给 readiness details。
+- WebSocket session 重新注册时释放因切换而变空的旧 mailbox owner，断开连接仍释放最后 session owner。
+- 新增 mailbox 配置项、TTL 校验和 YAML 模板注释：Redis 连接池、refresh/receive 并发、单消息最大字节数。
+- 更新 mailbox 和 gateway config 测试，覆盖原子 owner index、blocking client、并发刷新统计、receive 限流、超大消息 413、双端 active 校验和配置校验。

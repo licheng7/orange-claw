@@ -38,6 +38,8 @@ class MongoMemoryStore(BaseStore):
         compressed_collection: Any | None = None,
         recent_profile_collection: Any | None = None,
         short_term_turn_collection: Any | None = None,
+        reflection_candidate_collection: Any | None = None,
+        reflection_evaluation_collection: Any | None = None,
     ) -> None:
         """Initialize indexes for long-term, compressed, profile, and turn collections."""
 
@@ -53,6 +55,16 @@ class MongoMemoryStore(BaseStore):
         self._short_term_turn_collection = (
             short_term_turn_collection
             if short_term_turn_collection is not None
+            else long_term_collection
+        )
+        self._reflection_candidate_collection = (
+            reflection_candidate_collection
+            if reflection_candidate_collection is not None
+            else long_term_collection
+        )
+        self._reflection_evaluation_collection = (
+            reflection_evaluation_collection
+            if reflection_evaluation_collection is not None
             else long_term_collection
         )
         _ensure_namespace_key_unique_index(self._long_term_collection)
@@ -81,6 +93,24 @@ class MongoMemoryStore(BaseStore):
             [("turn_id", 1)],
             name="short_term_turn_id_lookup",
         )
+        self._reflection_candidate_collection.create_index(
+            [("user_id", 1), ("issue_type", 1)],
+            unique=True,
+            name="reflection_candidate_unique",
+        )
+        self._reflection_candidate_collection.create_index(
+            [("user_id", 1), ("session_id", 1), ("updated_at", -1)],
+            name="reflection_candidate_recent_lookup",
+        )
+        self._reflection_evaluation_collection.create_index(
+            [("trace_id", 1), ("turn_id", 1)],
+            unique=True,
+            name="reflection_evaluation_unique",
+        )
+        self._reflection_evaluation_collection.create_index(
+            [("user_id", 1), ("session_id", 1), ("created_at", -1)],
+            name="reflection_evaluation_recent_lookup",
+        )
 
     @classmethod
     def from_config(cls, config: Any) -> MongoMemoryStore:
@@ -107,6 +137,8 @@ class MongoMemoryStore(BaseStore):
             database[config.compressed_collection],
             database[config.recent_profile_collection],
             database["agent_short_term_turns"],
+            database[config.reflection_candidate_collection],
+            database[config.reflection_evaluation_collection],
         )
 
     def batch(self, ops: Any) -> list[Result]:
@@ -417,6 +449,7 @@ class MongoMemoryStore(BaseStore):
             category = str(item.get("category", "")).strip()
             label = str(item.get("label", "")).strip()
             normalized_label = str(item.get("normalized_label", "")).strip()
+            semantic_key = str(item.get("semantic_key", "")).strip() or normalized_label
             if not category or not label or not normalized_label:
                 continue
             query = {
@@ -425,19 +458,36 @@ class MongoMemoryStore(BaseStore):
                 "category": category,
                 "normalized_label": normalized_label,
             }
-            existing = self._recent_profile_collection.find_one(query, {"first_seen_at": 1})
+            existing = self._recent_profile_collection.find_one(
+                query,
+                {
+                    "first_seen_at": 1,
+                    "support_count": 1,
+                    "source_turn_ids": 1,
+                    "status": 1,
+                },
+            )
             first_seen_at = existing.get("first_seen_at") if existing else now
+            support_count = int(existing.get("support_count") or 0) + 1 if existing else 1
+            source_turn_ids = _merge_recent_profile_source_turn_ids(
+                existing.get("source_turn_ids") if existing else [],
+                item.get("source_turn_id"),
+            )
             document = {
                 "kind": "recent_profile_memory",
                 "user_id": user_id,
                 "session_id": session_id,
                 "category": category,
                 "normalized_label": normalized_label,
+                "semantic_key": semantic_key,
                 "label": label,
                 "details": _optional_text(item.get("details")),
                 "first_seen_at": first_seen_at,
                 "last_seen_at": now,
                 "source_turn_id": str(item.get("source_turn_id", "")).strip(),
+                "source_turn_ids": source_turn_ids,
+                "support_count": support_count,
+                "status": str(item.get("status", "")).strip() or _recent_profile_status(support_count),
             }
             self._recent_profile_collection.update_one(query, {"$set": document}, upsert=True)
         self._prune_recent_profile_items(user_id, session_id, max_items)
@@ -483,6 +533,94 @@ class MongoMemoryStore(BaseStore):
             .limit(limit)
         )
         return [_recent_profile_payload(document) for document in cursor]
+
+    def upsert_reflection_candidate(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        issue_type: str,
+        evidence: str,
+        user_correction: str,
+        assistant_miss: str,
+        trace_id: str,
+        source_turn_ids: list[str],
+        confidence: float,
+        memory_target: str,
+        expiry_at: str,
+        support_count: int = 1,
+    ) -> None:
+        """Upsert one reflection candidate and increment its support count."""
+
+        now = _utc_now()
+        query = {"user_id": user_id, "issue_type": issue_type}
+        existing = self._reflection_candidate_collection.find_one(
+            query,
+            {"support_count": 1, "source_turn_ids": 1},
+        )
+        existing_support = int(existing.get("support_count") or 0) if existing else 0
+        merged_turn_ids = _merge_recent_profile_source_turn_ids(
+            existing.get("source_turn_ids") if existing else [],
+            source_turn_ids[0] if source_turn_ids else "",
+        )
+        merged_turn_ids = _merge_recent_profile_source_turn_ids(merged_turn_ids, trace_id)
+        document = {
+            "kind": "reflection_candidate",
+            "user_id": user_id,
+            "session_id": session_id,
+            "issue_type": issue_type,
+            "evidence": evidence,
+            "user_correction": user_correction,
+            "assistant_miss": assistant_miss,
+            "trace_id": trace_id,
+            "source_turn_ids": merged_turn_ids,
+            "confidence": confidence,
+            "memory_target": memory_target,
+            "expiry_at": expiry_at,
+            "support_count": existing_support + max(1, support_count),
+            "updated_at": now,
+        }
+        self._reflection_candidate_collection.update_one(query, {"$set": document}, upsert=True)
+
+    def recent_reflection_candidates(
+        self,
+        *,
+        user_id: str,
+        issue_type: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Return recent reflection candidates for one user and issue type."""
+
+        if limit <= 0:
+            return []
+        cursor = (
+            self._reflection_candidate_collection.find(
+                {
+                    "kind": "reflection_candidate",
+                    "user_id": user_id,
+                    "issue_type": issue_type,
+                }
+            )
+            .sort([("updated_at", -1)])
+            .limit(limit)
+        )
+        return [dict(document) for document in cursor]
+
+    def record_reflection_evaluation(self, evaluation: dict[str, Any]) -> None:
+        """Persist one reflection evaluation row with idempotent trace/turn identity."""
+
+        now = _utc_now()
+        document = {
+            "kind": "reflection_evaluation",
+            "created_at": now,
+            "updated_at": now,
+            **evaluation,
+        }
+        self._reflection_evaluation_collection.update_one(
+            {"trace_id": evaluation["trace_id"], "turn_id": evaluation["turn_id"]},
+            {"$set": document, "$setOnInsert": document},
+            upsert=True,
+        )
 
     async def arecent_profile_items(
         self,
@@ -648,9 +786,19 @@ def _recent_profile_payload(document: dict[str, Any]) -> dict[str, Any]:
         "category": str(document.get("category", "")),
         "label": str(document.get("label", "")),
         "details": _optional_text(document.get("details")),
+        "semantic_key": str(document.get("semantic_key", "")).strip() or str(
+            document.get("normalized_label", "")
+        ).strip(),
         "first_seen_at": _json_safe_value(document.get("first_seen_at", "")),
         "last_seen_at": _json_safe_value(document.get("last_seen_at", "")),
         "source_turn_id": str(document.get("source_turn_id", "")),
+        "source_turn_ids": [
+            str(turn_id)
+            for turn_id in document.get("source_turn_ids", [])
+            if str(turn_id).strip()
+        ],
+        "support_count": int(document.get("support_count") or 0),
+        "status": str(document.get("status", "")),
     }
 
 
@@ -661,6 +809,30 @@ def _optional_text(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _merge_recent_profile_source_turn_ids(
+    existing: Any,
+    source_turn_id: Any,
+) -> list[str]:
+    """Merge recent profile source turn IDs while preserving insertion order."""
+
+    merged: list[str] = []
+    if isinstance(existing, list):
+        for item in existing:
+            value = str(item).strip()
+            if value and value not in merged:
+                merged.append(value)
+    value = str(source_turn_id or "").strip()
+    if value and value not in merged:
+        merged.append(value)
+    return merged[-20:]
+
+
+def _recent_profile_status(support_count: int) -> str:
+    """Return the current lifecycle status for a recent profile row."""
+
+    return "stable" if support_count >= 2 else "candidate"
 
 
 def _query_terms(query: str) -> list[str]:

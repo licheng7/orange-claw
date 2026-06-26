@@ -1,0 +1,5 @@
+1. 将不明确意图的人机澄清从 intent_split 前移到 memory_route_gate 和 query_rewrite：intent_split 恢复为单纯意图拆分提示。
+2. memory_route_gate 新增 clarify 路由模式，模型返回澄清时会规范化 question/options 并写入 clarification_request；“继续”“它呢”“这个呢”等规则兜底仍走 rewrite_only。
+3. query_rewrite 支持固定澄清 JSON 标记，无法确认真实目标时写入 clarification_request，不再强行改写成具体任务。
+4. 外层 graph runtime 新增 clarification_request 中断处理，route gate 或 query rewrite 命中澄清后直接输出现有 ask/interrupt 形态，不进入后续意图拆分、召回或 DeepAgents。
+5. 补充 prompt、memory route gate、query rewrite 和流式 ask 短路测试。

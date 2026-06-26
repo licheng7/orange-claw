@@ -1,0 +1,34 @@
+本次变更：依据代码评审结论（设计不合理 + 性能问题）批量修复 8 处问题，覆盖正确性、事件循环阻塞、内存泄漏、数据库全量拉取与 Redis 往返放大等。所有改动均为外科手术式小改，未改变任何节点拓扑与公开接口。
+
+背景与动机：
+对当前项目做了一次全项目设计/性能评审（评审范围为热点模块，因工作区 diff 主要是删除 .pyc/日志等生成物，无可逐行 review 的代码改动）。评审用 8 个 finder 角度并行扫描 + 1 票偏召回校验，确认了一批真实问题。本次按严重度从高到低修复其中 8 项，两项大型架构问题（流式与编译图双实现、app.py 3653 行 god 模块拆分）因需设计讨论暂未动。
+
+主要变更：
+1. 【正确性/数据丢失】orange-agent/service/app.py：_persist_post_turn_jobs 在 durable job 创建抛异常时原本仍 return True，导致 _record_successful_turn 认为“durable 已接管副作用”而跳过进程内兜底记忆写入，该轮长期/经验/短期记忆被静默丢弃。改为异常时 return False，让兜底写入路径执行，符合“外部依赖缺失则降级”的设计目标。
+
+2. 【性能/事件循环阻塞】orange-agent/middleware/legacy.py：DangerousExecuteApprovalMiddleware.awrap_model_call 原本在异步路径上同步执行 _review_response（其内部 ShellAuditClient.audit 走同步 httpx.post，会阻塞整个事件循环、冻结同进程所有并发会话）。改为 await asyncio.to_thread(self._review_response, ...)。asyncio.to_thread 会复制 contextvars 上下文，故链路中的 langgraph interrupt()（人审批断点）仍能读到图执行上下文、GraphInterrupt 也能正常向上传播，审批语义不变；阻塞的 HTTP 往返移出事件循环。新增 import asyncio。
+
+3. 【性能/事件循环阻塞】orange-gateway/api/websocket/handler.py：每条聊天消息同步调用 session_store.get_user（阻塞 PyMongo），而相邻的 ensure_active_session / handle_gateway_command 都已用 to_thread 卸载。改为 await asyncio.to_thread(get_user, user_id)，避免 Mongo 慢/主从切换时冻结该 worker 上所有连接。
+
+4. 【性能/设计】三个图内节点（query_rewrite / long_term_memory_load / intent_memory_recall）的 ChatOpenAI 客户端原本未设 timeout 与 max_retries，热路径上 await。经查 runtime._execute_graph_node 已用 asyncio.wait_for(timeout_seconds) 包裹每个节点（流式与编译图两条路径都走它），故已有节点级超时；但客户端仍无请求级超时、且 SDK 默认 max_retries=2 会在节点预算内放大延迟。改为构造时传 timeout=self._config.timeout_seconds（复用 NodeExecutionGuardConfig 既有字段，无需新增配置）、max_retries=0（重试交由节点级 guard 统一负责，避免 SDK 与节点双重重试）。
+
+5. 【性能/内存泄漏】orange-gateway/conversation/worker.py：_delivery_sequences 按 (conversation_key, message_id, event_type) 写入计数但从不清理，message_id 每轮唯一，长驻 worker 内存随累计轮次无界增长。新增 _discard_delivery_sequences(message_id)，在 _execute_command 的 finally 块（与 _active_* 清理同处）按 message_id 清除对应条目。
+
+6. 【性能/Redis 往返放大】orange-agent/redis_checkpoint.py：_blob_keys_for_checkpoints 原本逐个 checkpoint 调用 _load_checkpoint_summary（每个 2~4 次串行 hget），而 _prune_checkpoints 在每次 put 都对 kept(默认上限50)+stale 列表各调一次，长会话每次写入上百次串行往返。改为用既有的 _pipeline_hgetall 一次性批量取回所有 checkpoint 哈希，再用新增 _channel_versions_from_record 解析 channel_versions（兼容 str/bytes 字段名）。
+
+7. 【性能（安全约束下）】orange-agent/sandbox.py：_workspace_contains_symlink_escape 在每条 shell 命令前对整个 workspace 做递归 os.walk + 逐条 Path.is_symlink()（每次额外 lstat）。这是安全边界检查（防止符号链接逃逸），结果【不可缓存】——某命令可创建逃逸软链、后续命令立即利用，缓存“干净”结论会放行逃逸。故保留“每命令全量遍历”的安全语义，仅把遍历改为 os.scandir：DirEntry.is_symlink()/is_dir() 复用扫描的 stat，syscall 约减半，判定结果完全等价。docstring 显式说明为何不缓存。
+
+8. 【性能/数据库全量拉取】
+   - orange-gateway/scheduling/store.py：list_runs 原为 list(cursor)[:limit]（先把全部匹配 run 文档拉进内存再切片），改为 .sort("started_at", -1).limit(limit) 在 DB 端限制。
+   - orange-gateway/sessions/store.py：list_pending_onboarding_normalization_users 原为 find 全量 + Python 排序 + 切片，改为 .sort("onboarding_updated_at", 1).limit(limit)。Mongo 升序中缺失/null 字段排在最前，与原先用 datetime.min 兜底的语义一致。
+
+测试与校验：
+- 直接覆盖改动代码的测试全部通过：test_agent_middleware、test_redis_checkpoint、test_gateway_scheduler、test_gateway_session_store、test_conversation_worker、test_query_rewrite_node、test_intent_memory_recall_node、test_intent_split_node、test_message_context_compose_node 等。
+- 为配合 DB 端 .sort()/.limit()，更新了两个测试 fake：tests/test_gateway_scheduler.py 的 FakeCursor 新增 limit()；tests/test_gateway_session_store.py 的 FakeCollection.find 改为返回新增的 FakeCursor（支持 sort/limit/迭代），与真实 pymongo 游标 API 对齐。
+- ruff：本次改动文件全部通过（long_term_memory_load_node.py 第 432 行 E501 为既有问题，不在本次改动范围，未触碰）。
+- 全量回归：既有失败（test_memory_compression、test_memory_prediction、test_long_term_memory_load_node 的 user_preferences schema 断言、test_agent_service_streaming 上下文组装类断言、test_sandbox_backend 的 deno 子进程用例）均为工作区原有失败，与本次变更无关——已通过“撤销 app.py 单行改动对比 streaming 用例失败数（14 对 14，无变化）”及“逐项核对失败位于未改动代码路径”确认本次未引入任何新失败。
+
+暂未处理（需后续设计讨论）：
+- runtime.py 流式 _stream_graph 与编译 StateGraph 双实现导致的拓扑分叉风险。
+- app.py 3653 行 god 模块按职责拆分。
+- legacy.py 危险命令判定在多个函数中重复、app.py 与 agent.py 的 secret 脱敏列表漂移（Exa/审计密钥）等可维护性/安全相关项。

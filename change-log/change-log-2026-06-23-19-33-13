@@ -1,0 +1,1 @@
+Restructured `config/orange-gateway.yaml` and `config/templates/orange-gateway.yaml` to keep only Gateway-owned settings plus scheduler storage/notification defaults. Removed scheduler worker-only fields from `GatewayConfig`, forbade unknown config keys, updated tests for the split, and refreshed README wording to point worker settings at `config/orange-gateway-sw.yaml`.

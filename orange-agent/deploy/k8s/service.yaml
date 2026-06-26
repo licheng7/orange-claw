@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: orange-agent
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: orange-agent
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

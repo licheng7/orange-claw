@@ -1,0 +1,6 @@
+Config discovery and SubAgent registry cleanup
+
+- Added shared config path discovery that prefers local config files and falls back to config/templates.
+- Updated Agent, Gateway, and TUI default config paths to use the shared fallback.
+- Moved SubAgent tool registry constants into an independent tool_registry module shared by config validation and runtime building.
+- Added fallback-path tests for Agent, graph, Gateway, and TUI config discovery.

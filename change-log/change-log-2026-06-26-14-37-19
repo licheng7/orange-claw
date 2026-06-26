@@ -1,0 +1,55 @@
+本次变更：让 memory_route_gate 在“路由不确定”时触发澄清追问（低置信升级 clarify）+ 一致性加固。
+
+背景：
+用户本意是“当 LLM 无法从输入判断该执行何种 mode 策略时，先追问用户”。但现状相反——
+memory_route_gate 把 clarify 当成“LLM 主动选的第 4 种 mode”，而真正“判不出来”的情况
+（低 confidence）被静默按 mode 执行，confidence 字段产而不用（全仓库无路由逻辑消费，仅进日志）。
+
+设计决策（已与用户确认）：
+- 两处分工保留：memory_route_gate 负责“路由不确定”的追问，query_rewrite 负责“指代/内容模糊”的
+  追问（query_rewrite 不动）。
+- 低 confidence 也追问：让 confidence 真正生效，成为“是否追问”的开关。
+- 不追问且不确定时默认 full_recall：保守兜底不变（模型未配置/调用失败/输出非法仍走确定性规则降级）。
+
+实现：
+
+1. 配置（config.py + 模板 YAML）
+   MemoryRouteGateNodeConfig 新增：
+   - clarify_on_low_confidence: bool = True —— 是否在置信度不足时升级为 clarify。
+   - min_route_confidence: float = 0.35（ge=0, le=1）—— 触发阈值；模型返回的非 clarify mode
+     其 confidence 低于该值且开关开启时升级为 clarify。设 0 等同关闭。
+   - model_timeout_seconds: float = 5.0 —— 单次分类模型调用超时（区别于整节点外层守卫 timeout_seconds）。
+   模板 orange-agent.yaml memory_route_gate 段补三字段注释。
+
+2. clarify 逻辑（memory_route_gate_node.py）
+   - _normalize_model_route：解析出合法非 clarify mode 后，新增判断——经
+     _should_clarify_low_confidence(mode, confidence)（clarify_on_low_confidence 且
+     confidence < min_route_confidence）为真时，改为返回 clarify state
+     （reason=f"low_confidence_{mode}"，question/options 交给 normalize_clarification_request 默认值兜底）。
+   - 模型主动 mode=="clarify" 分支不变（仍带模型给的 question/options）。
+   - 复用现有澄清基础设施：clarify state 经 _state_update 写 CLARIFICATION_REQUEST_STATE_KEY，
+     runtime 自动分支到 clarification_interrupt（LangGraph interrupt）。未改 resume 机制。
+
+3. 一致性加固（与 compliance/attachment 同款，本节点每轮必跑、影响面更大）
+   - _get_model：ChatOpenAI 传 timeout=model_timeout_seconds, max_retries=0。
+   - _normalize_model_route 解析前经 _extract_json_payload 剥离 ```json 围栏 / 提取首个 {...}，
+     避免模型给带围栏的合法分类 → json.loads 抛错 → 静默降级到关键词规则/full_recall。
+
+不改动：强制路由 _forced_route、确定性兜底 _fallback_route（默认 full_recall）、
+确定性规则 _deterministic_route（不引入 clarify，保证模型挂掉时不对每个请求追问）。
+
+测试（tests/）：
+- test_memory_route_gate_node.py：低置信(0.2)升级 clarify 且写 clarification_request（默认问句/选项）；
+  阈值边界(0.4≥0.35)保持原 mode 不追问；clarify_on_low_confidence=False 时低置信(0.1)仍按原 mode；
+  带 ```json 围栏的合法分类被正确解析；monkeypatch ChatOpenAI 断言 timeout/max_retries=0。
+  现有 17 例（模型路由 confidence 均≥0.5、主动 clarify confidence 0.5/0.8）不受阈值影响，回归通过。
+- test_graph_config.py：memory_route_gate 加载用例补 model_timeout_seconds / clarify_on_low_confidence
+  / min_route_confidence 断言。
+
+验证：
+- python -m pytest tests/test_memory_route_gate_node.py tests/test_graph_config.py
+  tests/test_agent_config.py 全部通过；ruff check 改动文件全部通过。
+
+不在本次范围：
+- 把 clarify 从 route_gate 移走（两处分工保留）；query_rewrite 的 clarify 逻辑；
+  fast_path 隐式分支 bug（上一轮 review 发现，单独处理）。

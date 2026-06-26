@@ -1,6 +1,7 @@
 import pytest
 from orange_agent.config import QueryRewriteNodeConfig
 from orange_agent.graph.nodes.long_term_memory_load import USER_LONG_TERM_MEMORY_STATE_KEY
+from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 from orange_agent.graph.nodes.query_rewrite import (
     QUERY_REWRITE_FALLBACK_REASON_STATE_KEY,
     QUERY_REWRITE_STATE_KEY,
@@ -84,6 +85,29 @@ async def test_query_rewrite_empty_input_returns_empty_string() -> None:
 
 
 @pytest.mark.asyncio
+async def test_query_rewrite_fast_path_returns_original_input_without_calling_model() -> None:
+    model = FakeRewriteModel("不应调用")
+    node = QueryRewriteNode(_enabled_config(), model=model)
+
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "你好"}],
+            MEMORY_ROUTE_RESULT_STATE_KEY: {
+                "mode": "fast_path",
+                "reason": "test",
+                "confidence": 1.0,
+            },
+        }
+    )
+
+    assert result == {
+        QUERY_REWRITE_STATE_KEY: "你好",
+        QUERY_REWRITE_FALLBACK_REASON_STATE_KEY: "memory_route_fast_path",
+    }
+    assert model.calls == []
+
+
+@pytest.mark.asyncio
 async def test_query_rewrite_returns_model_text() -> None:
     model = FakeRewriteModel("查询 Orange Claw 的配置")
     node = QueryRewriteNode(_enabled_config(), model=model)
@@ -126,6 +150,28 @@ async def test_query_rewrite_falls_back_on_failure_empty_or_non_text_response() 
 
 
 @pytest.mark.asyncio
+async def test_query_rewrite_returns_clarification_request_for_marker_json() -> None:
+    model = FakeRewriteModel(
+        '{"action":"clarify","question":"你想让我处理哪个对象？",'
+        '"options":["补充对象","说明目标","提供上下文"]}'
+    )
+    node = QueryRewriteNode(_enabled_config(), model=model)
+
+    result = await node({"messages": [{"role": "user", "content": "帮我弄一下"}]})
+
+    assert result == {
+        QUERY_REWRITE_STATE_KEY: "帮我弄一下",
+        QUERY_REWRITE_FALLBACK_REASON_STATE_KEY: "clarify",
+        "clarification_request": {
+            "question": "你想让我处理哪个对象？",
+            "options": ["补充对象", "说明目标", "提供上下文"],
+            "source": "query_rewrite",
+            "reason": "clarify",
+        },
+    }
+
+
+@pytest.mark.asyncio
 async def test_query_rewrite_prompt_keeps_current_input_when_memory_exceeds_window() -> None:
     model = FakeRewriteModel(["压缩记忆", "改写"])
     node = QueryRewriteNode(_enabled_config(context_window=120), model=model)
@@ -156,7 +202,9 @@ async def test_query_rewrite_prompt_keeps_current_input_when_memory_exceeds_wind
     assert "<<<END_CURRENT_USER_INPUT>>>" in prompt
     assert "<<<MEMORY_CONTEXT_FOR_REFERENCE_ONLY>>>" in prompt
     assert "最终确认：改写对象只能是上方 CURRENT_USER_INPUT 标记内的当前用户输入。" in prompt
-    assert prompt.endswith("请只输出针对上述当前用户输入的改写后 query 文本。")
+    assert prompt.endswith(
+        "请只输出针对上述当前用户输入的改写后 query 文本；如需澄清，只输出固定 JSON 标记。"
+    )
 
 
 @pytest.mark.asyncio
@@ -338,7 +386,9 @@ async def test_query_rewrite_prompt_orders_current_input_before_bounded_memory()
     )
     assert "短期内容" in prompt
     assert "长期偏好" in prompt
-    assert prompt.endswith("请只输出针对上述当前用户输入的改写后 query 文本。")
+    assert prompt.endswith(
+        "请只输出针对上述当前用户输入的改写后 query 文本；如需澄清，只输出固定 JSON 标记。"
+    )
 
 
 @pytest.mark.asyncio
@@ -398,4 +448,36 @@ def _enabled_config(context_window: int = 1000) -> QueryRewriteNodeConfig:
         url="https://rewrite.example.test/v1",
         api_key="rewrite-key",
         context_window=context_window,
+    )
+
+
+@pytest.mark.parametrize(
+    "memory_context",
+    ["", "无", "短期记忆上下文：\n\n最近一轮：用户问 X", "a" * 500],
+)
+def test_prompt_length_matches_rendered_scaffold_length(memory_context: str) -> None:
+    """The cached prompt-length estimate must equal the actual rendered scaffold length."""
+
+    node = QueryRewriteNode(_enabled_config())
+    user_input = "请改写这句话"
+
+    expected = len(node._prompt_scaffold(user_input, memory_context))
+    assert node._prompt_length(user_input, memory_context) == expected
+    # Cached overhead must stay correct across repeated and varied calls on one node.
+    assert node._prompt_length(user_input, memory_context) == expected
+
+
+def test_prompt_length_recomputes_overhead_for_new_user_input() -> None:
+    """Switching user_input must invalidate the cached scaffold overhead."""
+
+    node = QueryRewriteNode(_enabled_config())
+    first_input = "第一个问题"
+    second_input = "完全不同长度的另一个更长的问题输入"
+    memory_context = "短期记忆上下文：\n\n最近一轮"
+
+    assert node._prompt_length(first_input, memory_context) == len(
+        node._prompt_scaffold(first_input, memory_context)
+    )
+    assert node._prompt_length(second_input, memory_context) == len(
+        node._prompt_scaffold(second_input, memory_context)
     )

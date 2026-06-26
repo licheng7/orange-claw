@@ -1,0 +1,7 @@
+系统任务表与 onboarding pending 整理巡检
+
+- 新增 Gateway system_tasks/system_task_runs 配置、Mongo store、执行器注册表与默认 onboarding_pending_normalization 任务。
+- scheduler-worker 启动时注册默认系统任务，并在持有 ZooKeeper 分片时周期 claim/执行系统巡检。
+- 新增 onboarding pending 整理执行器，批量扫描 pending_normalization 用户，调用 Agent 严格 normalize-and-write 后完成 Gateway onboarding 状态。
+- Agent 新增 /v1/memory/onboarding/normalize-and-write，严格 LLM 清洗成功后才写入 user_identity，失败不走 fallback。
+- 增加系统任务 store、worker integration、pending onboarding 扫描、Agent 严格写入端点相关测试。

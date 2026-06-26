@@ -1,0 +1,5 @@
+本次变更：
+1. 排查 TUI 输入任意内容都会显示 “Agent returned no response content.” 的链路，确认错误来自 Agent Service 对运行时输出的空响应判定。
+2. 增加 Agent Service 的最终响应兜底解析：当运行时没有产生 on_chat_model_stream 文本，但在 on_chat_model_end 或 on_chain_end 的 output 中包含最终 assistant message 时，正常提取并发送 delta。
+3. 将响应 delta 的记录、计数和 SSE 输出封装为独立方法，避免流式 chunk 与最终响应兜底两条路径重复实现。
+4. 补充回归测试，覆盖只有最终消息、没有 token 级 stream chunk 的运行时，避免误报空响应错误。

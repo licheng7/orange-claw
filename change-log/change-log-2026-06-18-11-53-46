@@ -1,0 +1,7 @@
+长期记忆 user_identity 固定字段改造
+
+- Move onboarding identity step definitions into orange_common so Gateway and Agent share the same fixed identity field keys.
+- Add Agent user_identity initialization endpoint and Gateway hello-time initialization for newly created users.
+- Keep user_identity.json fields fixed, initialized to empty strings, and filter onboarding writes to fixed identity keys only.
+- Extend one-turn long-term memory LLM decisions with a user_identity field update section while preserving entry-list behavior for other memory documents.
+- Preserve empty identity fields in memory inspection output while omitting empty fields from runtime context rendering.

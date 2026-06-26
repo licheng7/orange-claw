@@ -1,0 +1,6 @@
+变更内容：
+1. 收敛 orange-agent / gateway / channel 配置文件边界，保留 logging 但剥离非本模块配置。
+2. 为更多节点补齐 api_key，统一使用当前百炼 API key。
+3. 将 Redis / ZooKeeper / MongoDB / Milvus / Kafka 等中间件地址统一检查并保留为 10.88.7.104。
+4. 修正 TUI、Web UI、scheduler loader 对 logging 顶层键的处理，避免严格模型报错。
+5. 补充配置回归测试，覆盖新增严格解析与日志绑定行为。

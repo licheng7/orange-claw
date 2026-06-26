@@ -1,0 +1,12 @@
+Agent observability and Gateway eval stability fixes.
+
+- Changed Agent SSE observability to aggregate assistant deltas into one output_summary artifact per run.
+- Made Agent observation start, event, artifact, and finish writes best-effort so Mongo failures do not block chat streaming.
+- Added artifact count limiting through the existing per-run cap and preserved redaction/truncation behavior.
+- Added Gateway eval dataset upload support for multipart/form-data file uploads while preserving raw JSONL bodies.
+- Added python-multipart as a runtime dependency for multipart request parsing.
+- Fixed rubric semantics so rubric cases fail explicitly when no judge is configured and judge errors are recorded as case failures.
+- Kept deterministic rule failures ahead of judge calls.
+- Isolated single-case eval execution errors so runs complete with failed case counters instead of hanging aggregate state.
+- Made eval case result upserts avoid double-counting aggregate run counters.
+- Added focused regression tests for observability degradation, dataset upload modes, rubric/judge behavior, case failures, counters, and duplicate result writes.

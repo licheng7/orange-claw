@@ -192,7 +192,7 @@ async def test_short_term_memory_load_falls_back_to_mongo_on_pending_redis_error
     }
     assert queue.cache_reads == []
     assert queue.pending_reads == [("user-1", "abc")]
-    assert queue.recent_reads == []
+    assert queue.recent_reads == [("user-1", "abc")]
     assert store.calls == []
     assert store.short_term_calls == [("user-1", "abc", 3)]
 

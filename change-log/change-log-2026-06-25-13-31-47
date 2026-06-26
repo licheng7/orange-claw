@@ -1,0 +1,5 @@
+本次变更：
+
+1. 修复 Agent 流式服务在 on_chain_end 最终事件中误提取 HumanMessage 内容的问题。
+2. 最终事件兜底提取现在只接受 assistant/ai 消息，避免把用户原文当作 Agent 回复发送。
+3. 增加回归测试，覆盖 DeepAgents 最终链输出仅包含用户消息时不产生 delta，并返回空响应错误。

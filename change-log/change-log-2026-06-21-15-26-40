@@ -1,0 +1,9 @@
+Gateway channel adapter queue refactor
+
+- Added canonical channel inbound/outbound message models and a WebSocket channel adapter.
+- Added Kafka JSON producer/consumer helpers, Gateway channel egress push worker, and a conversation worker CLI.
+- Wired Kafka-enabled WebSocket chat to enqueue canonical ingress and immediately return chat.queued without running the Agent in the socket handler.
+- Added egress startup/shutdown wiring for Gateway WebSocket session pushes.
+- Added gateway-conversation-worker script and orange-gateway conversation-worker subcommand.
+- Updated TUI to allow consecutive sends and render chat.queued, queue.position_changed, and chat.dequeued events.
+- Added tests for Kafka-mode WebSocket enqueueing, worker FIFO dispatch, audit completion, and TUI queue behavior.

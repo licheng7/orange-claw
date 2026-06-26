@@ -1,0 +1,30 @@
+本次变更：按 gateway-sw（定时任务 worker）评审改进计划落地 Phase 1（稳定性止血）及随附的 DST 修复。覆盖事件循环阻塞、优雅关闭、recurrence 追赶风暴、基础设施错误分类、配置校验五项，外加 recurrence 的 DST 安全化。改动均为局部修改，未改变 worker 的轮询/分片/租约整体架构与公开接口。
+
+背景与动机：
+对 orange-gateway-sw 做了端到端评审（CLI 引导 → worker 轮询/心跳/系统任务/租约续约循环 → ZooKeeper 协调 → Mongo store → executor/recurrence → Redis 通知），确认了一批稳定性与性能问题。本次实现计划中“性价比最高的一档”——Phase 1 全部五项，并把随手可做的 DST 修复（原计划 P2-8）一并完成。较大的 Phase 2 #6（端到端幂等，跨 channel/Kafka/会话编排子系统）与 Phase 3/4（tick 并发、runs TTL、健康/指标端点等）留作后续单独推进。
+
+主要变更：
+
+1. 【事件循环阻塞 → to_thread】orange_gateway/scheduling/worker.py
+   worker 是单事件循环，原先在 async 路径上直接调用同步阻塞的 PyMongo store 方法（claim_due_task、create_run_for_claim、mark_run_running、mark_run_lost_lock、complete_success/complete_failure、renew_task_lock，以及 session_store.list_active_sessions、system_task_store.* 等）。Mongo 一慢会冻结整个循环——连租约续约协程都无法按时触发，导致“续约已启用”却租约静默过期、任务被重复抢占。现全部改为 await asyncio.to_thread(...) 卸载到线程，循环不再被阻塞。
+
+2. 【优雅关闭】worker.py + cli.py
+   原先 asyncio.run(worker.run_forever()) 只处理 KeyboardInterrupt；supervisor/k8s 的 SIGTERM 走默认行为直接退出，跳过 finally 的 coordinator.stop()，丢弃在途任务租约 → 到期后被重复执行。新增：worker.request_shutdown()（可在信号处理器中调用）+ 基于 asyncio.Event 的可中断 sleep（_sleep_or_shutdown）；run_forever 主循环、心跳/系统任务后台循环、tick 认领循环都改为感知 shutdown 标志：收到信号后不再认领新任务，当前 tick 内在途任务跑完后退出，再 coordinator.stop() 释放 ZK 临时节点。cli.run_scheduler_worker 改为经 _run_scheduler_worker_with_signals 注册 SIGTERM/SIGINT → request_shutdown（无运行 loop / 不支持 add_signal_handler 的平台优雅降级，保持原 KeyboardInterrupt 行为，CLI 单测靠手动驱动协程仍通过）。
+
+3. 【recurrence 追赶风暴 + 同时修 DST】orange_gateway/scheduling/recurrence.py
+   next_recurring_fire_at 原以陈旧的 task["next_fire_at"] 逐步递推，停机数小时后会连续触发到追上现在（catch-up storm）。现 next_recurring_fire_at(task, *, now=None) 把阈值取 max(scheduled_fire_at, now)，返回严格晚于该阈值的“第一个未来槽”，从而停机后只补一次而非逐个回放；interval/hourly 经 _next_interval_fire 保留原相位网格（不随停机时长漂移）；daily/weekly/monthly 从阈值当天开始搜索，顺带修正了 weekly 旧逻辑“永不当天触发”的边界问题。DST 安全化：新增 _local_fire_datetime_from_parts，构造本地触发时刻时检测 spring-forward 空洞（经 UTC 往返后墙钟时间变化即判定为不存在的本地时刻）并前移到首个有效时刻，避免静默偏移一小时。complete_success 调用处使用真实 now（生产即 clamp）。
+
+4. 【基础设施错误分类 + 不消耗重试预算】orange_gateway/scheduling/errors.py + worker.py + store.py + constants.py
+   原 is_recoverable_infrastructure_error 只识别 pymongo/kazoo，executor 调 Gateway 的 httpx 连接/超时错误与 5xx 被当作“任务失败”消耗有限重试预算甚至 dead-letter。现 errors 新增 _is_recoverable_http_error：httpx.TransportError（连接/读写/超时）与 5xx HTTPStatusError 视为可恢复 infra，4xx 仍为真实失败。worker._execute_claimed_task 在 executor 抛非 ScheduledTaskExecutionError 异常时区分：可恢复 infra → 调用新增 store.release_for_infra_retry（释放锁、不推进 attempt/不 dead-letter、把 next_fire_at 前移 INFRA_RETRY_BACKOFF_SECONDS=60s 以避免“同一 tick 内反复重认领”的微风暴，run 记为 retrying），待依赖恢复后于后续 tick 自然重试；其余异常仍走 complete_failure。新增常量 INFRA_RETRY_BACKOFF_SECONDS。
+
+5. 【配置跨字段校验】orange_gateway/scheduler_config.py
+   新增 model_validator：当 lease_renewal_enabled 且显式设置 lease_renewal_interval_seconds 时，必须 < lease_seconds，否则续约只会在租约过期后才触发，任务会被重复抢占。未显式设置时仍走 worker 内 lease_seconds/3 的安全默认。
+
+测试：
+- tests/test_gateway_scheduler.py：更新两处 recurrence 断言为传入显式 now=计划触发时刻（“准点触发”场景，结果与原预期一致且不再依赖墙钟）；新增 test_recurring_next_fire_skips_windows_missed_during_outage（追赶=跳过）、test_worker_infra_error_releases_without_consuming_retry_budget（infra 错误释放、任务保持 active、next_fire_at 前移、run=retrying、单 tick 只产生一条 run）、test_worker_tick_stops_claiming_after_shutdown_requested、test_recoverable_infrastructure_error_classifies_gateway_http_failures（连接/超时/5xx 可恢复，4xx 不可恢复）；FakeCursor 新增 limit() 支持。
+- tests/test_scheduler_config.py：新增续约间隔 >= 租约被拒、< 租约被接受两个用例。
+- 全量相关回归通过：test_gateway_scheduler / test_scheduler_config / test_cli / test_gateway_session_store / test_conversation_worker 共 125 passed；ruff 对所有改动文件 All checks passed。
+
+未处理（评审计划中的后续项，建议单独推进）：
+- P2-6 端到端幂等：scheduler 交付经 channel 适配器 → Kafka ingress → 会话编排消费，幂等键（trace_id/idempotency_key）当前每次重认领都变化，做“稳定键 + 消费端去重”属于跨子系统改动，需与会话编排一并设计，不宜在本次草率 bolt-on。
+- P2-7 孤儿 run reaper、P3（tick 并发 + httpx 连接复用 + claim 索引对齐）、P4（runs TTL/归档、健康与指标端点、通知解耦）。

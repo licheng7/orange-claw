@@ -1,0 +1,4 @@
+修正 ask_user 澄清工具回归测试。
+
+- 将 ask_user 的工具描述断言改为检查澄清与非审批语义，避免绑定到多行 docstring 的首行序列化细节。
+- 保留对 ask_user 无条件注册和 interrupt 载荷结构的回归覆盖。

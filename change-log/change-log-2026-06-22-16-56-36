@@ -1,0 +1,8 @@
+Gateway Session Mailbox concurrent consistency fix.
+
+- Changed Redis mailbox ownership from a single owner value to per-Gateway owner leases indexed by session.
+- Made mailbox send atomic with a Lua compare-and-act script that returns delivered, recipient_inactive, or recipient_queue_full.
+- Made release atomic so one Gateway instance only removes its own lease and discards queued mail after the final owner leaves.
+- Updated HTTP mailbox delivery handling to trust the atomic send result and preserve error_notification responses.
+- Added lifecycle best-effort cleanup for orphan queues before reactivating expired owner sessions.
+- Expanded session mailbox tests for inactive recipients, full queues, multi-owner release, owner refresh, and HTTP race outcomes.

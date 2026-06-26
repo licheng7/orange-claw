@@ -1,0 +1,1 @@
+Updated Gateway chat.error handling to use a configured public error message for websocket and conversation egress paths, added config validation and regression tests, and synced gateway YAML comments/defaults.

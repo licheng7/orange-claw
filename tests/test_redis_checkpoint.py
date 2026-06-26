@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from logging import INFO
+from logging import DEBUG, ERROR, INFO
 from typing import Any
 
 import pytest
@@ -379,12 +379,12 @@ def test_plain_redis_checkpoint_saver_async_methods() -> None:
     asyncio.run(run())
 
 
-def test_plain_redis_checkpoint_saver_logs_safe_timings(caplog) -> None:  # noqa: ANN001
+def test_plain_redis_checkpoint_saver_logs_safe_debug_timings(caplog) -> None:  # noqa: ANN001
     redis = FakeRedis()
     saver = PlainRedisCheckpointSaver(redis, key_prefix="test", ttl_seconds=60)
     config = {"configurable": {"thread_id": "thread-1", "checkpoint_ns": ""}}
 
-    with caplog.at_level(INFO, logger="orange_agent"):
+    with caplog.at_level(DEBUG, logger="orange_agent"):
         saved_config = saver.put(
             config,
             _checkpoint("cp-123456789", "hello"),
@@ -413,6 +413,31 @@ def test_plain_redis_checkpoint_saver_logs_safe_timings(caplog) -> None:  # noqa
     assert "checkpoint_id=cp-123456789" in logs
     assert "hello" not in logs
     assert "draft" not in logs
+    assert {record.levelno for record in caplog.records} == {DEBUG}
+
+
+def test_plain_redis_checkpoint_saver_hides_timings_at_info(caplog) -> None:  # noqa: ANN001
+    redis = FakeRedis()
+    saver = PlainRedisCheckpointSaver(redis, key_prefix="test", ttl_seconds=60)
+    config = {"configurable": {"thread_id": "thread-1", "checkpoint_ns": ""}}
+
+    with caplog.at_level(INFO, logger="orange_agent"):
+        saved_config = saver.put(
+            config,
+            _checkpoint("cp-123456789", "hello"),
+            {"source": "input"},
+            {"messages": "1"},
+        )
+        saver.put_writes(saved_config, [("messages", "draft")], "task-1")
+        assert saver.get_tuple({"configurable": {"thread_id": "thread-1"}}) is not None
+
+    logs = "\n".join(record.message for record in caplog.records)
+    assert "checkpoint.put.start thread_id=thread-1" not in logs
+    assert "checkpoint.put.end thread_id=thread-1" not in logs
+    assert "checkpoint.put_writes.start thread_id=thread-1" not in logs
+    assert "checkpoint.put_writes.end thread_id=thread-1" not in logs
+    assert "checkpoint.get_tuple.start thread_id=thread-1" not in logs
+    assert "checkpoint.get_tuple.end thread_id=thread-1" not in logs
 
 
 def test_plain_redis_checkpoint_saver_logs_error_and_reraises(caplog) -> None:  # noqa: ANN001
@@ -439,3 +464,4 @@ def test_plain_redis_checkpoint_saver_logs_error_and_reraises(caplog) -> None:  
     assert "checkpoint.load_tuple.error thread_id=thread-1" in logs
     assert "checkpoint.get_tuple.error thread_id=thread-1" in logs
     assert "error_type=RuntimeError" in logs
+    assert {record.levelno for record in caplog.records} == {ERROR}

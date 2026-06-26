@@ -1,0 +1,55 @@
+本次变更：加固 compliance_review 合规门控节点（失败优雅降级 + 关键词匹配升级）。
+
+背景：
+compliance_review 是 LangGraph 入口安全门控节点。审查发现其在常见故障下会静默失效：
+LLM 调用出错/解析失败直接放行（fail-open）；模型返回带 ```json 围栏时 json.loads 抛错亦放行；
+关键词匹配是「整串相等」（已文档化），作为黑名单几乎无效。
+
+需求与修复：
+
+需求1：LLM 失败处理改为优雅降级
+- 重构 ComplianceReviewNode.__call__ 决策流程（compliance_review_node.py）：
+  1) 未启用/无用户输入 → 放行；
+  2) 关键词命中 → 阻断（早于任何模型调用，并记审计日志）；
+  3) 否则 _review_with_retry：循环 review_retry_attempts+1 次，每次用
+     asyncio.wait_for(review_timeout_seconds) 逐次施加超时，捕获超时/异常后重试，
+     全部失败返回哨兵 _DEGRADE；
+  4) _DEGRADE → 记降级日志 → 放行（关键词前置已通过，即“降级到关键词、通过则放行”）；
+     True → 放行；False → 阻断（记日志）。
+- 超时在节点内逐次施加（而非依赖外层图守卫），外层守卫取消是 BaseException 无法被捕获降级；
+  内层超时(默认 10s×2 次=20s)先于外层守卫(120s)触发。节点不再因 LLM 失败抛错。
+
+需求2：关键词匹配升级（语义 + 性能）
+- _matches_sensitive_word 由「整串相等」改为「子串包含、大小写不敏感」；
+- 用 stdlib re 把所有敏感词编译为单个 alternation 正则（re.IGNORECASE），懒构建并缓存
+  （_get_sensitive_pattern），对长文本一遍扫描；空词表 → None → 不匹配（保持 [] 关闭语义）。
+
+配套修复（直接支撑“让 LLM 判定真正生效”）：
+- _get_model：ChatOpenAI 传 timeout=review_timeout_seconds, max_retries=0
+  （原无 timeout、默认内部重试 2 次，会与降级逻辑打架）；
+- _parse_review_response：解析前经 _extract_json_payload 剥离 ```json/``` 围栏并提取首个
+  {...} 子串，避免模型加围栏导致解析失败→被迫降级放行；
+- 新增审计/降级日志：阻断（命中来源 sensitive_word/llm）与降级事件可观测。
+
+配置（config.py + 模板 YAML）：
+- ComplianceReviewNodeConfig 新增 review_timeout_seconds(默认 10.0, gt=0)、
+  review_retry_attempts(默认 1, ge=0)；
+- config/templates/orange-agent.yaml 的 compliance_review 段补两字段注释，并改写
+  sensitive_words 注释为“子串包含、大小写不敏感命中即阻断，兼作 LLM 失败降级兜底”。
+
+说明（范围调整）：
+- 计划中曾考虑新增 is_model_configured() 运行时守卫处理“enabled 但未配置模型”，但
+  ComplianceReviewNodeConfig 已有 _validate_enabled_fields：enabled=true 时强制 model/url/api_key
+  非空，否则配置加载即失败。该场景在正常配置下不可达，故不新增运行时守卫，避免死代码。
+
+测试（tests/）：
+- test_compliance_review_node.py：
+  - 改写原 exact-match 用例为子串语义（“not harmful enough”含“harmful”→阻断且模型未调用）；
+  - 新增大小写不敏感命中、LLM 出错重试 1 次后降级放行（断言调用 2 次）、超时降级、
+    关键词在模型必失败时仍阻断、带 ```json 围栏的阻断判定被正确解析、不可解析输出降级放行；
+  - FakeReviewModel 增 delay 以模拟超时；_enabled_config 可覆盖新字段。
+- test_graph_config.py：compliance_review 加载用例覆盖 review_timeout_seconds/review_retry_attempts。
+
+验证：
+- python -m pytest tests/test_compliance_review_node.py tests/test_graph_config.py
+  tests/test_agent_config.py 全部通过（191 passed）；ruff check 改动文件全部通过。

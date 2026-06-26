@@ -1,0 +1,24 @@
+# Gateway scheduler worker deployment config.
+#
+# Keep this file focused on deployment-time overrides. The loader supplies all
+# other values from code defaults.
+agent_url: "http://orange-agent:8081"
+mongodb:
+  host: "10.88.7.104"
+  port: 27017
+  username: "orange"
+  password: "orange123"
+  auth_source: "admin"
+  database: "orange_claw"
+zookeeper:
+  hosts: "10.88.7.104:2181"
+  namespace: "/orange-claw/gateway-scheduler"
+notification:
+  enabled: true
+  redis:
+    host: "10.88.7.104"
+    port: 6379
+    username: null
+    password: null
+    db: 0
+    channel: "orange-claw:gateway:scheduler-events"

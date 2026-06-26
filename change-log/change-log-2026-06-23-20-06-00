@@ -1,0 +1,1 @@
+Changed the gateway scheduler worker Ctrl+C path to return cleanly instead of re-raising KeyboardInterrupt, and added a regression test for the quiet shutdown.

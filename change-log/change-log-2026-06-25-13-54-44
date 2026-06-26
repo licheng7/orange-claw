@@ -1,0 +1,6 @@
+本次变更继续排查并收敛 Agent 重复用户问题的回归覆盖。
+
+1. 将 human-only 最终链路输出的测试从完整 HTTP 流改为直接覆盖最终事件解析函数，避免无响应错误路径导致测试等待过久。
+2. 增加断言：on_chain_end 只包含 HumanMessage 时不能提取为 assistant 文本。
+3. 增加断言：on_chain_end 同时包含 HumanMessage 与 AIMessage 时仍保留 assistant fallback 输出，避免修复误伤正常最终消息回退。
+4. 移除不再使用的 FinalChainHumanOnlyRuntime 测试 fake。

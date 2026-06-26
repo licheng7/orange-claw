@@ -1,0 +1,6 @@
+1. 新增 `orange-channel` 模块，承载 TUI 与内置 Web UI 的统一 channel 层。
+2. 将 `orange-tui` 降级为兼容包装，主实现迁入 `orange_channel.tui`。
+3. 集成内置浏览器 Web UI 包 `orange_channel.web_ui`，并提供启动/停止入口。
+4. 新增独立配置 `config/orange-channel.yaml` 和模板 `config/templates/orange-channel.yaml`，TUI/Web UI 配置拆分。
+5. 将 Web UI 和 TUI 默认配置改为启用，并将 Gateway 的 `langchain_web` 默认开启。
+6. 更新 README、配置说明和测试用例，验证通过 `pytest` 与 `ruff`。

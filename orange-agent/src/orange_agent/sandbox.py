@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
-import platform
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -19,32 +20,54 @@ from deepagents.backends.sandbox import SandboxBackendProtocol
 
 from orange_agent.cancellation import AgentRunCanceled, current_run_handle
 from orange_agent.config import AgentSandboxConfig
+from orange_agent.middleware.legacy import (
+    _all_command_path_targets,
+    _is_virtual_workspace_absolute_path,
+    _is_workspace_path_target,
+    _shell_tokens,
+    _workspace_virtual_relative_path,
+)
 
 _SHELL_ISOLATION_ERROR = (
-    "shell execution requires an isolation backend for workspace-only access."
+    "shell execution is disabled by agent.sandbox.shell_isolation."
 )
 _SHELL_WRAPPED_COMMANDS = (
     "ls",
     "cat",
+    "head",
+    "tail",
+    "stat",
+    "wc",
+    "touch",
+    "mkdir",
     "rm",
     "unlink",
     "rmdir",
     "shred",
-    "touch",
-    "mkdir",
     "cp",
     "mv",
     "chmod",
     "chown",
     "chgrp",
-    "stat",
+    "ln",
+    "install",
     "find",
-    "head",
-    "tail",
     "grep",
+    "rg",
     "sed",
     "tee",
     "truncate",
+    "dd",
+    "tar",
+    "zip",
+    "unzip",
+    "curl",
+    "wget",
+    "python",
+    "python3",
+    "node",
+    "npm",
+    "deno",
 )
 _SHELL_WRAPPED_INTERPRETERS = (
     "bash",
@@ -52,7 +75,6 @@ _SHELL_WRAPPED_INTERPRETERS = (
     "zsh",
 )
 _PROCESS_POLL_SECONDS = 0.05
-
 
 class OrangeSandboxBackend(FilesystemBackend, SandboxBackendProtocol):
     """DeepAgents sandbox backend for configured local script and shell execution."""
@@ -72,7 +94,6 @@ class OrangeSandboxBackend(FilesystemBackend, SandboxBackendProtocol):
         )
         self._deno_executable = _resolve_executable(config.deno_executable, ("deno",))
         self._shell_executable = _resolve_executable(config.shell_executable, ("bash", "sh"))
-        self._sandbox_exec = _resolve_shell_isolation_backend(config.shell_isolation)
 
     @property
     def id(self) -> str:
@@ -109,7 +130,7 @@ class OrangeSandboxBackend(FilesystemBackend, SandboxBackendProtocol):
         return self._run_process(process_args, effective_timeout)
 
     def _build_process_args(self, command: str) -> list[str]:
-        """Translate a command string into script or isolated shell subprocess arguments."""
+        """Translate a command string into script or process-runner shell arguments."""
 
         try:
             parts = shell_split(command)
@@ -170,27 +191,26 @@ class OrangeSandboxBackend(FilesystemBackend, SandboxBackendProtocol):
         return args
 
     def _build_shell_args(self, command: str) -> list[str]:
-        """Build isolated shell subprocess arguments for a workspace command."""
+        """Build process-runner shell subprocess arguments for a workspace command."""
 
         if not self.config.shell_enabled:
             raise ValueError(
                 "only 'python <file.py>', 'python3 <file.py>', or 'deno run <file.ts>' "
                 "are allowed when shell execution is disabled."
             )
+        if self.config.shell_isolation == "disabled":
+            raise ValueError(_SHELL_ISOLATION_ERROR)
         if self._shell_executable is None:
             raise ValueError("No shell executable found; configure agent.sandbox.shell_executable.")
-        if self._sandbox_exec is None:
-            raise ValueError(_SHELL_ISOLATION_ERROR)
         if _workspace_contains_symlink_escape(self.workspace_dir):
             raise ValueError("workspace symlink targets must stay inside the sandbox workspace.")
-        return [
-            self._sandbox_exec,
-            "-p",
-            self._build_macos_sandbox_profile(),
-            self._shell_executable,
-            "-lc",
-            self._build_shell_command(command),
-        ]
+        outside_target = _first_outside_workspace_shell_target(command, self.workspace_dir)
+        if outside_target is not None:
+            raise ValueError(
+                "shell path target must stay inside the sandbox workspace: "
+                f"{outside_target}"
+            )
+        return [self._shell_executable, "-lc", self._build_shell_command(command)]
 
     def _build_shell_command(self, command: str) -> str:
         """Prefix a shell command with workspace virtual-path wrappers."""
@@ -213,67 +233,21 @@ class OrangeSandboxBackend(FilesystemBackend, SandboxBackendProtocol):
             + definitions
         )
 
-    def _build_macos_sandbox_profile(self) -> str:
-        """Return a sandbox-exec profile that confines shell file access to the workspace."""
-
-        workspace = _sandbox_literal(str(self.workspace_dir))
-        workspace_ancestors = _sandbox_workspace_ancestor_literals(self.workspace_dir)
-        network_rule = "(allow network*)\n" if self.config.network_enabled else ""
-        return (
-            "(version 1)\n"
-            "(deny default)\n"
-            "(allow process*)\n"
-            "(allow sysctl-read)\n"
-            "(allow mach-lookup)\n"
-            f"{network_rule}"
-            f"(allow file-read* (subpath {workspace}))\n"
-            f"(allow file-read-metadata (subpath {workspace}))\n"
-            f"(allow file-write* (subpath {workspace}))\n"
-            f"(allow file-write-create (subpath {workspace}))\n"
-            f"(allow file-write-unlink (subpath {workspace}))\n"
-            "(allow file-read* (literal \"/dev/null\"))\n"
-            "(allow file-read*\n"
-            "  (subpath \"/bin\")\n"
-            "  (subpath \"/sbin\")\n"
-            "  (subpath \"/usr/bin\")\n"
-            "  (subpath \"/usr/lib\")\n"
-            "  (subpath \"/usr/sbin\")\n"
-            "  (subpath \"/System/Library\")\n"
-            "  (subpath \"/Library/Apple\")\n"
-            "  (subpath \"/private/var/db\")\n"
-            "  (subpath \"/dev\"))\n"
-            "(allow file-read-metadata\n"
-            "  (literal \"/\")\n"
-            "  (literal \"/bin\")\n"
-            "  (literal \"/sbin\")\n"
-            "  (literal \"/usr\")\n"
-            "  (literal \"/usr/bin\")\n"
-            "  (literal \"/usr/lib\")\n"
-            "  (literal \"/usr/sbin\")\n"
-            "  (literal \"/System\")\n"
-            "  (literal \"/System/Library\")\n"
-            "  (literal \"/Library\")\n"
-            f"{workspace_ancestors})\n"
-            "(allow file-map-executable\n"
-            "  (subpath \"/bin\")\n"
-            "  (subpath \"/sbin\")\n"
-            "  (subpath \"/usr/bin\")\n"
-            "  (subpath \"/usr/lib\")\n"
-            "  (subpath \"/usr/sbin\")\n"
-            "  (subpath \"/System/Library\")\n"
-            "  (subpath \"/Library/Apple\")\n"
-            "  (subpath \"/private/var/db\")\n"
-            "  (subpath \"/dev\"))\n"
-        )
-
     def _resolve_workspace_script(self, raw_path: str, suffix: str) -> Path:
-        """Resolve host or virtual workspace script paths without escaping the workspace."""
+        """Resolve host or virtual workspace script paths without escaping the workspace.
+
+        Absolute host paths that already live under the current workspace are reused
+        directly. Other absolute paths continue to be treated as virtual workspace paths.
+        """
 
         path = Path(raw_path).expanduser()
-        if path.is_absolute() and path.exists():
-            raw_resolved = path
-        elif path.is_absolute():
-            raw_resolved = self.workspace_dir / path.relative_to("/")
+        if path.is_absolute():
+            if path == self.workspace_dir or self.workspace_dir in path.parents:
+                raw_resolved = path
+            elif _is_virtual_workspace_absolute_path(path):
+                raw_resolved = self.workspace_dir / _workspace_virtual_relative_path(path)
+            else:
+                raise ValueError("script path must stay inside the sandbox workspace.")
         else:
             raw_resolved = self.workspace_dir / path
         if _escapes_workspace_via_symlink(raw_resolved, self.workspace_dir):
@@ -297,14 +271,15 @@ class OrangeSandboxBackend(FilesystemBackend, SandboxBackendProtocol):
             self._shell_tmp_dir.mkdir(parents=True, exist_ok=True)
             run_handle = current_run_handle()
             process = subprocess.Popen(
-                args,
-                cwd=str(self.workspace_dir),
+                self._build_launcher_args(args),
+                cwd=None,
                 env=self._build_process_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                start_new_session=True,
+                start_new_session=False,
+                close_fds=False,
             )
             stdout, stderr = _communicate_with_cancel(process, timeout, run_handle)
         except AgentRunCanceled:
@@ -339,14 +314,39 @@ class OrangeSandboxBackend(FilesystemBackend, SandboxBackendProtocol):
         )
 
     def _build_process_env(self) -> dict[str, str]:
-        """Return a subprocess environment with temp files confined to the workspace."""
+        """Return a minimal subprocess environment without service credentials."""
 
-        env = os.environ.copy()
         tmp_dir = str(self._shell_tmp_dir)
-        env["TMPDIR"] = tmp_dir
-        env["TMP"] = tmp_dir
-        env["TEMP"] = tmp_dir
+        env = {
+            "HOME": str(self.workspace_dir),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "LC_ALL": os.environ.get("LC_ALL", os.environ.get("LANG", "C.UTF-8")),
+            "PATH": os.environ.get(
+                "PATH",
+                "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            ),
+            "PWD": str(self.workspace_dir),
+            "TMPDIR": tmp_dir,
+            "TMP": tmp_dir,
+            "TEMP": tmp_dir,
+        }
+        python_path = os.environ.get("PYTHONPATH")
+        if python_path:
+            env["PYTHONPATH"] = python_path
         return env
+
+    def _build_launcher_args(self, args: list[str]) -> list[str]:
+        """Wrap subprocess args in a fork-safe launcher that prepares workspace state."""
+
+        return [
+            sys.executable,
+            str(Path(__file__).with_name("sandbox_process_runner.py")),
+            "--workspace",
+            str(self.workspace_dir),
+            "--setsid",
+            "--",
+            *args,
+        ]
 
 
 def _build_shell_prelude_setup(workspace: str, tmp_dir: str) -> str:
@@ -363,7 +363,7 @@ def _build_shell_prelude_setup(workspace: str, tmp_dir: str) -> str:
 
 
 def _build_shell_prelude_definitions() -> str:
-    """Return shell functions that map workspace paths and nested shell commands."""
+    """Return shell functions that map only the explicit orange workspace virtual root."""
 
     filesystem_wrappers = "\n".join(
         f'{name}() {{ __orange_map_and_run {shell_quote(name)} "$@"; }}'
@@ -376,8 +376,12 @@ def _build_shell_prelude_definitions() -> str:
     return (
         "__orange_map_path() {\n"
         "  case \"$1\" in\n"
-        "    /) printf '%s\\n' \"$__orange_workspace\" ;;\n"
-        "    /*) printf '%s/%s\\n' \"$__orange_workspace\" \"${1#/}\" ;;\n"
+        "    /orange_workspace) printf '%s\\n' \"$__orange_workspace\" ;;\n"
+        "    /orange_workspace/*) printf '%s/%s\\n' "
+        "\"$__orange_workspace\" \"${1#/orange_workspace/}\" ;;\n"
+        "    \"$__orange_workspace\") printf '%s\\n' \"$1\" ;;\n"
+        "    \"$__orange_workspace\"/*) printf '%s\\n' \"$1\" ;;\n"
+        "    /*) printf '%s\\n' \"$1\" ;;\n"
         "    ../*|*/../*|..|*/..) printf '%s\\n' \"$1\" ;;\n"
         "    *) printf '%s\\n' \"$1\" ;;\n"
         "  esac\n"
@@ -388,6 +392,25 @@ def _build_shell_prelude_definitions() -> str:
         "    *) return 1 ;;\n"
         "  esac\n"
         "}\n"
+        "__orange_append_mapped_arg() {\n"
+        "  __orange_arg=\"$1\"\n"
+        "  case \"$__orange_arg\" in\n"
+        "    *=*)\n"
+        "      __orange_key=\"${__orange_arg%%=*}\"\n"
+        "      __orange_value=\"${__orange_arg#*=}\"\n"
+        "      if __orange_should_map_arg \"$__orange_value\"; then\n"
+        "        __orange_mapped_arg=\"$__orange_key=$(__orange_map_path \"$__orange_value\")\"\n"
+        "      else\n"
+        "        __orange_mapped_arg=\"$__orange_arg\"\n"
+        "      fi ;;\n"
+        "    *)\n"
+        "      if __orange_should_map_arg \"$__orange_arg\"; then\n"
+        "        __orange_mapped_arg=\"$(__orange_map_path \"$__orange_arg\")\"\n"
+        "      else\n"
+        "        __orange_mapped_arg=\"$__orange_arg\"\n"
+        "      fi ;;\n"
+        "  esac\n"
+        "}\n"
         "__orange_map_and_run() {\n"
         "  __orange_cmd=\"$1\"\n"
         "  shift\n"
@@ -396,14 +419,53 @@ def _build_shell_prelude_definitions() -> str:
         "  while [ \"$__orange_i\" -lt \"$__orange_count\" ]; do\n"
         "    __orange_arg=\"$1\"\n"
         "    shift\n"
-        "    if __orange_should_map_arg \"$__orange_arg\"; then\n"
-        "      set -- \"$@\" \"$(__orange_map_path \"$__orange_arg\")\"\n"
-        "    else\n"
-        "      set -- \"$@\" \"$__orange_arg\"\n"
-        "    fi\n"
+        "    __orange_append_mapped_arg \"$__orange_arg\"\n"
+        "    set -- \"$@\" \"$__orange_mapped_arg\"\n"
         "    __orange_i=$((__orange_i + 1))\n"
         "  done\n"
         "  command \"$__orange_cmd\" \"$@\"\n"
+        "}\n"
+        "__orange_cd_and_run() {\n"
+        "  __orange_count=$#\n"
+        "  __orange_i=0\n"
+        "  while [ \"$__orange_i\" -lt \"$__orange_count\" ]; do\n"
+        "    __orange_arg=\"$1\"\n"
+        "    shift\n"
+        "    __orange_append_mapped_arg \"$__orange_arg\"\n"
+        "    set -- \"$@\" \"$__orange_mapped_arg\"\n"
+        "    __orange_i=$((__orange_i + 1))\n"
+        "  done\n"
+        "  command cd \"$@\"\n"
+        "  __orange_status=$?\n"
+        "  if [ \"$__orange_status\" -eq 0 ]; then\n"
+        "    PWD=\"$(command pwd)\"\n"
+        "    export PWD\n"
+        "  fi\n"
+        "  return \"$__orange_status\"\n"
+        "}\n"
+        "__orange_dir_stack_and_run() {\n"
+        "  __orange_cmd=\"$1\"\n"
+        "  shift\n"
+        "  __orange_count=$#\n"
+        "  __orange_i=0\n"
+        "  while [ \"$__orange_i\" -lt \"$__orange_count\" ]; do\n"
+        "    __orange_arg=\"$1\"\n"
+        "    shift\n"
+        "    __orange_append_mapped_arg \"$__orange_arg\"\n"
+        "    set -- \"$@\" \"$__orange_mapped_arg\"\n"
+        "    __orange_i=$((__orange_i + 1))\n"
+        "  done\n"
+        "  if command -v builtin >/dev/null 2>&1; then\n"
+        "    builtin \"$__orange_cmd\" \"$@\"\n"
+        "  else\n"
+        "    command \"$__orange_cmd\" \"$@\"\n"
+        "  fi\n"
+        "  __orange_status=$?\n"
+        "  if [ \"$__orange_status\" -eq 0 ]; then\n"
+        "    PWD=\"$(command pwd)\"\n"
+        "    export PWD\n"
+        "  fi\n"
+        "  return \"$__orange_status\"\n"
         "}\n"
         "__orange_shell_and_run() {\n"
         "  __orange_cmd=\"$1\"\n"
@@ -422,26 +484,18 @@ def _build_shell_prelude_definitions() -> str:
         "      __orange_i=$((__orange_i + 2))\n"
         "      continue\n"
         "    fi\n"
-        "    set -- \"$@\" \"$__orange_arg\"\n"
+        "    __orange_append_mapped_arg \"$__orange_arg\"\n"
+        "    set -- \"$@\" \"$__orange_mapped_arg\"\n"
         "    __orange_i=$((__orange_i + 1))\n"
         "  done\n"
         "  command \"$__orange_cmd\" \"$@\"\n"
         "}\n"
+        "cd() { __orange_cd_and_run \"$@\"; }\n"
+        "pushd() { __orange_dir_stack_and_run pushd \"$@\"; }\n"
+        "popd() { __orange_dir_stack_and_run popd \"$@\"; }\n"
         f"{filesystem_wrappers}\n"
         f"{shell_wrappers}\n"
     )
-
-
-def _sandbox_workspace_ancestor_literals(workspace_dir: Path) -> str:
-    """Return sandbox profile metadata literals for workspace ancestor directories."""
-
-    ancestors: list[str] = []
-    for path in reversed(workspace_dir.parents):
-        if str(path) == "/":
-            continue
-        ancestors.append(f"  (literal {_sandbox_literal(str(path))})\n")
-    return "".join(dict.fromkeys(ancestors))
-
 
 def _resolve_executable(configured: str | None, candidates: tuple[str, ...]) -> str | None:
     """Resolve a configured executable or auto-discover the first candidate."""
@@ -467,20 +521,16 @@ def _is_deno_script_command(parts: list[str]) -> bool:
     return len(parts) == 3 and parts[0] == "deno" and parts[1] == "run" and parts[2].endswith(".ts")
 
 
-def _resolve_shell_isolation_backend(shell_isolation: str) -> str | None:
-    """Resolve the strong shell isolation backend, refusing unsupported platforms."""
+def _first_outside_workspace_shell_target(command: str, workspace_dir: Path) -> str | None:
+    """Return the first explicit shell path target that escapes the workspace."""
 
-    if shell_isolation != "auto":
-        return None
-    if platform.system() != "Darwin":
-        return None
-    return shutil.which("sandbox-exec")
-
-
-def _sandbox_literal(value: str) -> str:
-    """Quote a string for use as a sandbox-exec profile literal."""
-
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return command
+    for target in _all_command_path_targets(tokens):
+        if not _is_workspace_path_target(target, workspace_dir):
+            return target
+    return None
 
 
 def _escapes_workspace_via_symlink(path: Path, workspace_dir: Path) -> bool:
@@ -502,18 +552,31 @@ def _escapes_workspace_via_symlink(path: Path, workspace_dir: Path) -> bool:
 
 
 def _workspace_contains_symlink_escape(workspace_dir: Path) -> bool:
-    """Return whether an existing workspace symlink resolves outside the workspace."""
+    """Return whether an existing workspace symlink resolves outside the workspace.
 
-    for root, dirs, files in os.walk(workspace_dir):
-        root_path = Path(root)
-        for name in dirs + files:
-            path = root_path / name
-            if path.is_symlink():
+    This is a security check run before every shell command, so its result is intentionally
+    NOT cached: a command could create an escaping symlink that a later command exploits, and a
+    stale "clean" verdict would permit the escape. The traversal uses os.scandir so symlink/dir
+    classification reuses the scan's cached stat instead of issuing a fresh lstat per entry.
+    """
+
+    stack = [workspace_dir]
+    while stack:
+        current_dir = stack.pop()
+        try:
+            entries = list(os.scandir(current_dir))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink():
                 try:
-                    path.resolve().relative_to(workspace_dir)
+                    Path(entry.path).resolve().relative_to(workspace_dir)
                 except ValueError:
                     return True
-        dirs[:] = [name for name in dirs if not (root_path / name).is_symlink()]
+                # Do not descend into symlinked directories.
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(Path(entry.path))
     return False
 
 
@@ -523,7 +586,8 @@ def _terminate_process_group(process: subprocess.Popen[str]) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
-        return
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.pid, signal.SIGKILL)
     process.communicate()
 
 

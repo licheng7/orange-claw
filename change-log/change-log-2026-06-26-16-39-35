@@ -1,0 +1,41 @@
+本次变更：将 orange-channel 的浏览器 Web UI 在“客户端可达”范围内与 TUI 功能对齐，并实现“快捷生成 user_id 且持久化到浏览器缓存”。仅改 Web UI 前端三件套 + 其 config/app.py/模板/测试，未改网关。
+
+背景与动机：
+原 Web UI（web_ui/static/app.js 137 行）是极简 SSE 客户端，与正在打磨的 TUI 差距大，且有真实缺陷：
+1. 接收用 EventSource.onmessage，但网关 _sse_frame 发的是具名事件（event: delta 等），onmessage 收不到 → 异步模式 SSE 几乎收不到内容。
+2. 只处理 delta/message/error，但网关从不发 message；终态是 done（payload 空），答案仅靠 delta 增量到达 → done/ask/canceled/trace/queued 全被忽略。
+3. 身份写死 default，无持久化。
+经核对，langchain-web 渠道网关侧已支持 streaming/attachments/markdown/interrupt_reply/cancel（channel/adapters.py、http.py:462/542/576），故客户端对齐无需改网关。
+
+主要变更：
+
+1. static/app.js 重写
+   - SSE 修复：对每个 signal（started/delta/trace/ask/done/error/canceled/queued/queue_position_changed/delivery_ack）注册 addEventListener，保留 onmessage 兜底；统一进 handleGatewayEvent。
+   - 完整事件状态机（对齐 TUI format_gateway_event 语义）：started 占位、delta 累积、done 收尾并落地 markdown、ask 渲染问题+选项并记录 interrupt_id（下条消息带 reply_to_interrupt_id）、trace 过滤 waiting_for_model 后作进度行、error/canceled 复位、queued/queue_position_changed 显示队列位置。
+   - 身份与会话（用户要求）：getOrCreateUserId 读写 localStorage["orange.web.user_id"]，校验 ^device-[0-9a-f]{32}$，无效则生成 device-<hex>（与 tui/user_identity.py 同格式）；getOrCreateSessionId 持久化 session（web-<uuid>）；“New session”按钮新建会话并重连 SSE；身份输入框可编辑并写回。
+   - 附件：文件选择 → 扩展/MIME 白名单 + 10MiB 校验（对齐 gateway/attachments.py），FileReader 转 base64，组 {filename,mime_type,size_bytes,content_base64} 放入 attachments[]；仅附件时 content 默认“请解析附件内容。”。
+   - 取消：Stop 按钮 + Esc → POST /v1/channels/langchain-web/cancel（带 user_id/session_id/trace_id）。
+   - Markdown：零依赖、先 HTML 转义再渲染（代码块/行内代码/粗斜体/链接/无序列表/换行），防 XSS。
+   - 去重：SSE 与同步 POST 响应 events 可能重叠，非 delta/trace 事件按 delivery_id 或 type+trace_id+message_id 去重（集合上限 500）。
+   - Enter 发送 / Shift+Enter 换行；trace_id 用 web-<uuid>；timezone 用 Intl 解析。
+
+2. static/index.html + styles.css
+   - 身份区改为可折叠 details（自动填充、可编辑、tenant 收进高级）；新增附件选择/待发 chip、Stop、New session 按钮、进度状态行、ask 选项区；补充 user/assistant/system/ask 消息样式、代码块、附件 chip、按钮 secondary/link 变体。
+
+3. config / app.py / 模板
+   - web_ui/config.py 新增 auto_generate_user_id: bool=True（true 时浏览器自动生成 device-<hex> 并存 localStorage，忽略 default_user_id；false 用 default_user_id）；纳入 allowed_keys。
+   - web_ui/app.py::runtime_config 透出 autoGenerateUserId（按 JS 布尔字面量 true/false 序列化，避免 Python bool 串）。
+   - config/templates/orange-channel-web.yaml 按硬规则补该字段中文注释。
+
+4. 测试
+   - tests/test_channel_config.py：YAML 解析断言含 auto_generate_user_id=false；新增默认值=true 用例。
+   - 新增 tests/test_web_ui_app.py：/config.js 含 autoGenerateUserId 且不泄漏 host/port；false 渲染为 JS false（不含 "False"）；/ 返回 HTML。
+   - node --check 校验 app.js 语法通过。
+
+未纳入（需改网关，已在计划注明，单独立项）：
+- langchain-web 的 onboarding 流程（网关该渠道无 onboarding 支持）。
+- scheduler → SSE 定时任务完成通知（当前仅投递到 WebSocket 会话，未桥接到 langchain-web SSE）。
+
+验证：
+- 单测：test_channel_config / test_web_ui_app / test_channel_imports / test_langchain_web_channel / test_channel_egress / test_cli / test_readme_docs 共 50 passed；ruff 对改动 py 文件 All checks passed；app.js node --check 通过。
+- 端到端手动（建议）：起网关（Kafka 关闭走 POST events）+ web-ui，验证 ①首次自动生成 device- user_id 且刷新不变；②流式逐字+最终 markdown；③新会话切换并重连；④图片/pdf 附件解析；⑤Stop 取消；⑥ask 回复带 reply_to_interrupt_id。开启 Kafka 复测可验证 SSE 具名事件修复且无重复渲染。

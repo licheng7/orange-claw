@@ -4,12 +4,40 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import PydanticUseDefault
+
+from orange_agent.tool_registry import SUBAGENT_TOOL_GROUP_NAMES, SUBAGENT_TOOL_NAMES
 
 DEFAULT_REDIS_TTL_SECONDS = 15 * 24 * 60 * 60
 DEFAULT_COMPLIANCE_BLOCKED_RESPONSE = "orange无法回复这个问题"
-
-
+DEFAULT_SAFE_SHELL_COMMAND_ALLOWLIST = [
+    "pwd",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "wc",
+    "stat",
+    "date",
+    "mkdir -p",
+    "touch",
+    "pytest",
+    "python -m pytest",
+    "npm test",
+    "npm run test",
+    "npm run build",
+]
 class AgentConfigError(RuntimeError):
     """Raised when agent model configuration is missing or invalid."""
 
@@ -23,6 +51,50 @@ def _strip_required(value: str) -> str:
     if not value:
         raise ValueError("Value must not be empty.")
     return value
+
+
+def _service_config_candidates(root: Path, filenames: tuple[str, ...]) -> list[Path]:
+    """Build service config candidates across current and legacy filenames."""
+
+    candidates = [root / "config" / filename for filename in filenames]
+    candidates.extend(root / "config" / "templates" / filename for filename in filenames)
+    return candidates
+
+
+def _resolve_project_root_from_config_path(path: Path) -> Path | None:
+    """Return the project root for a config path under config/ or config/templates/."""
+
+    if path.parent.name == "config":
+        return path.parent.parent
+    if path.parent.name == "templates" and path.parent.parent.name == "config":
+        return path.parent.parent.parent
+    return None
+
+
+def _resolve_service_config_path(path: str | Path | None, filenames: tuple[str, ...]) -> Path:
+    """Resolve a service config path with fallbacks across supported filenames."""
+
+    if path is None:
+        project_root = Path(__file__).resolve().parents[3]
+        for candidate in _service_config_candidates(project_root, filenames):
+            if candidate.exists():
+                return candidate
+        return _service_config_candidates(project_root, filenames)[0]
+
+    config_path = Path(path)
+    if not config_path.is_absolute():
+        config_path = Path.cwd() / config_path
+    if config_path.exists():
+        return config_path
+
+    project_root = _resolve_project_root_from_config_path(config_path)
+    if project_root is None:
+        return config_path
+
+    for candidate in _service_config_candidates(project_root, filenames):
+        if candidate.exists():
+            return candidate
+    return _service_config_candidates(project_root, filenames)[0]
 
 
 class MongoMemoryConfig(BaseModel):
@@ -40,6 +112,14 @@ class MongoMemoryConfig(BaseModel):
         default="agent_recent_profile_memory",
         min_length=1,
     )
+    reflection_candidate_collection: str = Field(
+        default="agent_reflection_candidates",
+        min_length=1,
+    )
+    reflection_evaluation_collection: str = Field(
+        default="agent_reflection_evaluations",
+        min_length=1,
+    )
 
     @field_validator(
         "host",
@@ -48,6 +128,8 @@ class MongoMemoryConfig(BaseModel):
         "long_term_collection",
         "compressed_collection",
         "recent_profile_collection",
+        "reflection_candidate_collection",
+        "reflection_evaluation_collection",
     )
     @classmethod
     def _validate_required_text(cls, value: str) -> str:
@@ -83,7 +165,7 @@ class ShortTermRedisConfig(BaseModel):
 class ShortTermMemoryConfig(BaseModel):
     """Two-level short-term turn queue settings."""
 
-    enabled: bool = False
+    enabled: bool = True
     recent_turn_limit: int = Field(default=20, ge=1)
     pending_compression_limit: int = Field(default=10, ge=1)
     single_turn_token_limit: int = Field(default=5000, ge=1)
@@ -137,6 +219,37 @@ class MemoryPredictionConfig(BaseModel):
         return _strip_required(value)
 
 
+class ReflectionMemoryConfig(BaseModel):
+    """Post-turn reflection gating and consolidation settings."""
+
+    enabled: bool = True
+    candidate_support_threshold: int = Field(default=2, ge=1)
+    candidate_expiry_days: int = Field(default=14, ge=1)
+    max_rules_per_user: int = Field(default=50, ge=1)
+
+
+class PostTurnJobConfig(BaseModel):
+    """Durable post-turn memory job settings backed by MongoDB."""
+
+    enabled: bool = True
+    turns_collection: str = Field(default="agent_post_turns", min_length=1)
+    jobs_collection: str = Field(default="agent_post_turn_jobs", min_length=1)
+    poll_interval_seconds: float = Field(default=2.0, gt=0)
+    concurrency: int = Field(default=2, ge=1)
+    lease_seconds: int = Field(default=300, ge=1)
+    lease_renewal_interval_seconds: float = Field(default=60.0, gt=0)
+    retry_backoff_seconds: float = Field(default=30.0, gt=0)
+    max_attempts: int = Field(default=5, ge=1)
+    batch_size: int = Field(default=10, ge=1)
+
+    @field_validator("turns_collection", "jobs_collection")
+    @classmethod
+    def _validate_required_text(cls, value: str) -> str:
+        """Strip Mongo collection names and reject empty values."""
+
+        return _strip_required(value)
+
+
 class MemorySearchConfig(BaseModel):
     """Runtime historical compressed-memory search tool settings."""
 
@@ -154,19 +267,67 @@ class MemoryInspectConfig(BaseModel):
     enabled: bool = False
 
 
+class OnboardingNormalizationConfig(BaseModel):
+    """LLM cleanup settings for first-login onboarding answers before memory writes."""
+
+    enabled: bool = False
+    model: str | None = None
+    url: str | None = None
+    api_key: SecretStr | None = None
+    context_window: int = Field(default=4096, gt=0)
+    timeout_seconds: float = Field(default=5.0, gt=0)
+
+    @field_validator("model", "url", mode="before")
+    @classmethod
+    def _empty_text_to_none(cls, value: object) -> object:
+        """Treat empty optional provider strings as unset for fallback-only startup."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_api_key_to_none(cls, value: object) -> object:
+        """Treat an empty normalization API key as missing credentials."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("model", "url")
+    @classmethod
+    def _validate_optional_text(cls, value: str | None) -> str | None:
+        """Strip configured provider strings while preserving unset values."""
+
+        if value is None:
+            return None
+        return _strip_required(value)
+
+    def is_model_configured(self) -> bool:
+        """Return whether onboarding normalization can call an LLM."""
+
+        return self.model is not None and self.url is not None and self.api_key is not None
+
+
 class AgentMemoryConfig(BaseModel):
     """Long-term memory settings for the agent runtime."""
 
     enabled: bool = False
-    source_path: str = Field(default="/memories/AGENTS.md", min_length=1)
+    source_path: str = Field(default="config/ORANGE-AGENT.md", min_length=1)
     namespace_prefix: str = Field(default="orange-agent", min_length=1)
     mongodb: MongoMemoryConfig = Field(default_factory=MongoMemoryConfig)
     short_term: ShortTermMemoryConfig = Field(default_factory=ShortTermMemoryConfig)
     experience: ExperienceMemoryConfig = Field(default_factory=ExperienceMemoryConfig)
     recent_profile: RecentProfileMemoryConfig = Field(default_factory=RecentProfileMemoryConfig)
     prediction: MemoryPredictionConfig = Field(default_factory=MemoryPredictionConfig)
+    reflection: ReflectionMemoryConfig = Field(default_factory=ReflectionMemoryConfig)
+    post_turn_jobs: PostTurnJobConfig = Field(default_factory=PostTurnJobConfig)
     search: MemorySearchConfig = Field(default_factory=MemorySearchConfig)
     inspect: MemoryInspectConfig = Field(default_factory=MemoryInspectConfig)
+    onboarding_normalization: OnboardingNormalizationConfig = Field(
+        default_factory=OnboardingNormalizationConfig
+    )
 
     @field_validator("source_path", "namespace_prefix")
     @classmethod
@@ -205,6 +366,43 @@ class RedisCheckpointConfig(BaseModel):
         return value
 
 
+class AgentCancelBusConfig(BaseModel):
+    """Redis Pub/Sub settings for cross-process chat cancellation."""
+
+    enabled: bool = False
+    host: str = Field(default="10.88.7.104", min_length=1)
+    port: int = Field(default=6379, ge=1, le=65535)
+    username: str | None = None
+    password: SecretStr | None = None
+    db: int = Field(default=0, ge=0)
+    channel: str = Field(default="orange-claw:agent:cancel", min_length=1)
+
+    @field_validator("host", "channel")
+    @classmethod
+    def _validate_required_text(cls, value: str) -> str:
+        """Strip required Redis cancel bus text fields and reject blanks."""
+
+        return _strip_required(value)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def _empty_username_to_none(cls, value: object) -> object:
+        """Treat blank Redis usernames as unset."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _empty_password_to_none(cls, value: object) -> object:
+        """Treat blank Redis passwords as unset."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+
 class AgentCheckpointConfig(BaseModel):
     """Checkpoint persistence settings for the agent runtime."""
 
@@ -219,8 +417,8 @@ class AgentRuntimeConfig(BaseModel):
     """Runtime streaming guardrails and debug logging switches for model calls."""
 
     first_token_timeout_seconds: float = Field(default=120.0, gt=0)
-    response_timeout_seconds: float = Field(default=300.0, gt=0)
-    recursion_limit: int = Field(default=60, ge=1)
+    response_timeout_seconds: float = Field(default=900.0, gt=0)
+    recursion_limit: int = Field(default=100, ge=1)
     deepagents_event_debug: bool = False
     deepagents_wait_debug_interval_seconds: float = Field(default=10.0, gt=0)
     web_tool_loop_guard_enabled: bool = True
@@ -237,6 +435,24 @@ class AgentRuntimeConfig(BaseModel):
         return self
 
 
+class AgentObservabilityConfig(BaseModel):
+    """Mongo-backed Agent run and event observation settings."""
+
+    enabled: bool = True
+    runs_collection: str = Field(default="agent_observation_runs", min_length=1)
+    events_collection: str = Field(default="agent_observation_events", min_length=1)
+    artifacts_collection: str = Field(default="agent_observation_artifacts", min_length=1)
+    max_events_per_run: int = Field(default=200, ge=1)
+    preview_chars: int = Field(default=500, ge=1)
+
+    @field_validator("runs_collection", "events_collection", "artifacts_collection")
+    @classmethod
+    def _validate_required_text(cls, value: str) -> str:
+        """Strip Mongo collection names and reject empty values."""
+
+        return _strip_required(value)
+
+
 class AgentSandboxConfig(BaseModel):
     """Local script sandbox settings for DeepAgents execute support."""
 
@@ -245,10 +461,15 @@ class AgentSandboxConfig(BaseModel):
     python_enabled: bool = True
     typescript_enabled: bool = True
     shell_enabled: bool = True
+    safe_script_fast_lane_enabled: bool = True
+    safe_shell_allowlist_enabled: bool = True
+    safe_shell_command_allowlist: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_SAFE_SHELL_COMMAND_ALLOWLIST)
+    )
     python_executable: str | None = None
     deno_executable: str | None = None
     shell_executable: str | None = None
-    shell_isolation: Literal["auto"] = "auto"
+    shell_isolation: Literal["process", "disabled"] = "process"
     network_enabled: bool = True
     default_timeout_seconds: int = Field(default=30, gt=0)
     max_timeout_seconds: int = Field(default=120, gt=0)
@@ -281,12 +502,84 @@ class AgentSandboxConfig(BaseModel):
             return None
         return _strip_required(value)
 
+    @field_validator("safe_shell_command_allowlist", mode="before")
+    @classmethod
+    def _none_allowlist_to_default(cls, value: object) -> object:
+        """Treat null allowlist config as omitted so default safe commands still apply."""
+
+        if value is None:
+            raise PydanticUseDefault()
+        return value
+
+    @field_validator("safe_shell_command_allowlist")
+    @classmethod
+    def _validate_safe_shell_allowlist(cls, value: list[str]) -> list[str]:
+        """Strip safe shell allowlist entries and reject blank entries."""
+
+        normalized = []
+        for item in value:
+            normalized.append(_strip_required(item))
+        return normalized
+
     @model_validator(mode="after")
     def _validate_limits(self) -> "AgentSandboxConfig":
         """Ensure default timeouts cannot exceed the per-command cap."""
 
         if self.default_timeout_seconds > self.max_timeout_seconds:
             raise ValueError("default_timeout_seconds must not exceed max_timeout_seconds.")
+        return self
+
+
+class AgentShellAuditConfig(BaseModel):
+    """LLM audit settings for shell interpreter commands before execute runs them."""
+
+    enabled: bool = False
+    model: str | None = None
+    url: str | None = None
+    api_key: SecretStr | None = None
+    context_window: int = Field(default=4096, gt=0)
+    timeout_seconds: float = Field(default=10.0, gt=0)
+
+    @field_validator("model", "url", mode="before")
+    @classmethod
+    def _empty_text_to_none(cls, value: object) -> object:
+        """Treat empty optional provider strings as unset for disabled audit configs."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_api_key_to_none(cls, value: object) -> object:
+        """Treat empty audit API keys as missing credentials."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("model", "url")
+    @classmethod
+    def _validate_optional_text(cls, value: str | None) -> str | None:
+        """Strip configured provider strings while preserving disabled-node nulls."""
+
+        if value is None:
+            return None
+        return _strip_required(value)
+
+    @model_validator(mode="after")
+    def _validate_enabled_fields(self) -> "AgentShellAuditConfig":
+        """Require model connection fields when shell audit is enabled."""
+
+        if not self.enabled:
+            return self
+        missing = [
+            field_name
+            for field_name in ("model", "url", "api_key")
+            if getattr(self, field_name) is None
+        ]
+        if missing:
+            raise ValueError("shell_audit requires model, url, and api_key when enabled.")
         return self
 
 
@@ -369,9 +662,10 @@ class AgentMilvusConfig(BaseModel):
 
 
 class AgentWebConfig(BaseModel):
-    """Official web research tool settings for Tavily and Exa integrations."""
+    """Web research tool settings for Bailian built-ins or Tavily integrations."""
 
     enabled: bool = False
+    provider: Literal["bailian", "tavily"] = "bailian"
     tavily_api_key: SecretStr | None = None
     search_max_results: int = Field(default=5, ge=1)
     search_topic: Literal["general", "news", "finance"] = "general"
@@ -399,10 +693,15 @@ class AgentWebConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_enabled_key(self) -> "AgentWebConfig":
-        """Require explicit API keys before registering enabled web provider tools."""
+        """Require third-party keys only for provider branches that can use them."""
 
-        if self.enabled and self.tavily_api_key is None:
-            raise ValueError("tavily_api_key is required when agent.web.enabled is true.")
+        if self.enabled and self.provider == "tavily" and self.tavily_api_key is None:
+            raise ValueError(
+                "tavily_api_key is required when agent.web.enabled is true "
+                "and agent.web.provider is 'tavily'."
+            )
+        if self.exa_enabled and self.provider != "tavily":
+            raise ValueError("agent.web.exa_enabled is only supported with provider 'tavily'.")
         if self.exa_enabled and self.exa_api_key is None:
             raise ValueError("exa_api_key is required when agent.web.exa_enabled is true.")
         return self
@@ -415,6 +714,61 @@ class AgentDocumentsConfig(BaseModel):
     max_read_chars: int = Field(default=100_000, gt=0)
     max_table_rows: int = Field(default=500, gt=0)
     max_pdf_pages: int = Field(default=50, gt=0)
+
+
+class AgentScheduledTasksConfig(BaseModel):
+    """Gateway-backed scheduled task tool settings."""
+
+    enabled: bool = True
+    gateway_url: str = Field(default="http://127.0.0.1:8080", min_length=1)
+    default_timezone: str = Field(default="UTC", min_length=1)
+    request_timeout_seconds: float = Field(default=30.0, gt=0)
+    max_lifetime_days: int = Field(default=90, ge=1, le=90)
+
+    @field_validator("gateway_url", "default_timezone")
+    @classmethod
+    def _validate_required_text(cls, value: str) -> str:
+        """Strip scheduled task tool strings and reject empty values."""
+
+        return _strip_required(value)
+
+
+class AgentHeartbeatConfig(BaseModel):
+    """Proactive heartbeat memory and model settings."""
+
+    enabled: bool = True
+    max_records: int = Field(default=50, ge=1)
+    model: str | None = None
+    base_url: str | None = None
+    api_key: SecretStr | None = None
+    timeout_seconds: float = Field(default=30.0, gt=0)
+
+    @field_validator("model", "base_url", mode="before")
+    @classmethod
+    def _empty_text_to_none(cls, value: object) -> object:
+        """Treat empty heartbeat provider strings as a request to use defaults."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_api_key_to_none(cls, value: object) -> object:
+        """Treat an empty heartbeat API key as a request to use the default key."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("model", "base_url")
+    @classmethod
+    def _validate_optional_text(cls, value: str | None) -> str | None:
+        """Strip optional provider settings while preserving unset fallback values."""
+
+        if value is None:
+            return None
+        return _strip_required(value)
 
 
 class AgentSkillsConfig(BaseModel):
@@ -437,7 +791,94 @@ class AgentSkillsConfig(BaseModel):
         return value
 
 
-class ComplianceReviewNodeConfig(BaseModel):
+class AgentSubAgentDefinitionConfig(BaseModel):
+    """Declarative DeepAgents SubAgent definition loaded from agent.subagents."""
+
+    name: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    system_prompt: str = Field(min_length=1)
+    tools: list[str] = Field(min_length=1)
+    model: str | None = None
+    skills: list[str] = Field(default_factory=list)
+    response_format: dict[str, Any] | None = None
+
+    @field_validator("name", "description", "system_prompt")
+    @classmethod
+    def _validate_required_text(cls, value: str) -> str:
+        """Strip required subagent text fields and reject blank values."""
+
+        return _strip_required(value)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _empty_model_to_none(cls, value: object) -> object:
+        """Treat an empty subagent model as inheritance from the main agent."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("model")
+    @classmethod
+    def _validate_optional_model(cls, value: str | None) -> str | None:
+        """Strip optional model names while preserving unset inheritance."""
+
+        if value is None:
+            return None
+        return _strip_required(value)
+
+    @field_validator("tools")
+    @classmethod
+    def _validate_tools(cls, value: list[str]) -> list[str]:
+        """Reject empty or unknown subagent tool allowlist entries."""
+
+        tools = [_strip_required(tool) for tool in value]
+        allowed_tools = SUBAGENT_TOOL_NAMES | SUBAGENT_TOOL_GROUP_NAMES
+        unknown_tools = [tool for tool in tools if tool not in allowed_tools]
+        if unknown_tools:
+            raise ValueError(
+                "subagent tools must be known tool names or groups: "
+                + ", ".join(unknown_tools)
+            )
+        return tools
+
+    @field_validator("skills")
+    @classmethod
+    def _validate_skills(cls, value: list[str]) -> list[str]:
+        """Reject empty subagent skill source entries."""
+
+        return [_strip_required(skill) for skill in value]
+
+
+class AgentSubAgentsConfig(BaseModel):
+    """Configuration for optional DeepAgents task-tool SubAgent delegation."""
+
+    enabled: bool = True
+    general_purpose_enabled: bool = True
+    definitions: list[AgentSubAgentDefinitionConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_unique_names(self) -> "AgentSubAgentsConfig":
+        """Reject duplicate SubAgent names before building the agent runtime."""
+
+        names = [definition.name for definition in self.definitions]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(
+                "agent.subagents.definitions names must be unique: "
+                + ", ".join(duplicates)
+            )
+        return self
+
+
+class NodeExecutionGuardConfig(BaseModel):
+    """Common timeout and retry guard settings for LangGraph node execution."""
+
+    timeout_seconds: float = Field(default=120.0, gt=0)
+    retry_attempts: int = Field(default=1, ge=0)
+
+
+class ComplianceReviewNodeConfig(NodeExecutionGuardConfig):
     """LLM-backed compliance review node settings for user input routing."""
 
     enabled: bool = False
@@ -448,6 +889,8 @@ class ComplianceReviewNodeConfig(BaseModel):
     context_window: int = Field(default=4096, gt=0)
     sensitive_words: list[str] = Field(default_factory=list)
     blocked_response: str = DEFAULT_COMPLIANCE_BLOCKED_RESPONSE
+    review_timeout_seconds: float = Field(default=10.0, gt=0)
+    review_retry_attempts: int = Field(default=1, ge=0)
 
     @field_validator("model", "address", "url", mode="before")
     @classmethod
@@ -520,7 +963,53 @@ class ComplianceReviewNodeConfig(BaseModel):
         return self
 
 
-class LongTermMemoryLoadNodeConfig(BaseModel):
+class AttachmentParseNodeConfig(NodeExecutionGuardConfig):
+    """Stored attachment parsing node settings."""
+
+    enabled: bool = True
+    model: str | None = None
+    address: str | None = None
+    url: str | None = None
+    api_key: SecretStr | None = None
+    text_edge_chars: int = Field(default=8000, gt=0)
+    max_document_pages: int = Field(default=10, gt=0)
+    context_window: int = Field(default=4096, gt=0)
+    model_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    @field_validator("model", "address", "url", mode="before")
+    @classmethod
+    def _empty_text_to_none(cls, value: object) -> object:
+        """Treat empty optional text fields as unset for non-model parse modes."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_api_key_to_none(cls, value: object) -> object:
+        """Treat an empty API key as unconfigured."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("model", "address", "url")
+    @classmethod
+    def _validate_optional_text(cls, value: str | None) -> str | None:
+        """Strip configured text values while preserving unset defaults."""
+
+        if value is None:
+            return None
+        return _strip_required(value)
+
+    def is_model_configured(self) -> bool:
+        """Return whether provider settings can support model-backed parsing."""
+
+        return self.model is not None and self.url is not None and self.api_key is not None
+
+
+class LongTermMemoryLoadNodeConfig(NodeExecutionGuardConfig):
     """LLM-backed long-term memory loading node settings."""
 
     enabled: bool = True
@@ -566,13 +1055,13 @@ class LongTermMemoryLoadNodeConfig(BaseModel):
         return self.model is not None and self.url is not None and self.api_key is not None
 
 
-class ShortTermMemoryLoadNodeConfig(BaseModel):
+class ShortTermMemoryLoadNodeConfig(NodeExecutionGuardConfig):
     """Outer-graph short-term memory loading node settings."""
 
     enabled: bool = True
 
 
-class QueryRewriteNodeConfig(BaseModel):
+class QueryRewriteNodeConfig(NodeExecutionGuardConfig):
     """LLM-backed user query rewrite node settings."""
 
     enabled: bool = True
@@ -615,7 +1104,70 @@ class QueryRewriteNodeConfig(BaseModel):
         return self.model is not None and self.url is not None and self.api_key is not None
 
 
-class IntentSplitNodeConfig(BaseModel):
+class MemoryRouteGateNodeConfig(NodeExecutionGuardConfig):
+    """Lightweight route gate settings for memory recall flow selection."""
+
+    deep_reasoning_mode: Literal["auto"] | bool = "auto"
+    model: str | None = None
+    address: str | None = None
+    url: str | None = None
+    api_key: SecretStr | None = None
+    context_window: int = Field(default=4096, gt=0)
+    model_timeout_seconds: float = Field(default=30.0, gt=0)
+    clarify_on_low_confidence: bool = True
+    min_route_confidence: float = Field(default=0.35, ge=0.0, le=1.0)
+
+    @field_validator("deep_reasoning_mode", mode="before")
+    @classmethod
+    def _validate_deep_reasoning_mode(cls, value: object) -> object:
+        """Accept auto or explicit booleans while rejecting ambiguous strings."""
+
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized == "auto":
+                return "auto"
+            if normalized == "true":
+                return True
+            if normalized == "false":
+                return False
+        raise ValueError("deep_reasoning_mode must be one of: auto, true, false.")
+
+    @field_validator("model", "address", "url", mode="before")
+    @classmethod
+    def _empty_text_to_none(cls, value: object) -> object:
+        """Treat empty optional text fields as unset for conservative fallback."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_api_key_to_none(cls, value: object) -> object:
+        """Treat an empty API key as unconfigured for model-backed routing."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("model", "address", "url")
+    @classmethod
+    def _validate_optional_text(cls, value: str | None) -> str | None:
+        """Strip configured provider text while preserving unset defaults."""
+
+        if value is None:
+            return None
+        return _strip_required(value)
+
+    def is_model_configured(self) -> bool:
+        """Return whether the route gate can call its fallback classifier model."""
+
+        return self.model is not None and self.url is not None and self.api_key is not None
+
+
+class IntentSplitNodeConfig(NodeExecutionGuardConfig):
     """LLM-backed user intent splitting node settings."""
 
     enabled: bool = True
@@ -659,7 +1211,7 @@ class IntentSplitNodeConfig(BaseModel):
         return self.model is not None and self.url is not None and self.api_key is not None
 
 
-class IntentMemoryRecallNodeConfig(BaseModel):
+class IntentMemoryRecallNodeConfig(NodeExecutionGuardConfig):
     """LLM-backed intent memory recall node settings."""
 
     enabled: bool = True
@@ -669,6 +1221,7 @@ class IntentMemoryRecallNodeConfig(BaseModel):
     api_key: SecretStr | None = None
     context_window: int = Field(default=4096, gt=0)
     top_k: int = Field(default=5, gt=0)
+    max_concurrency: int = Field(default=15, gt=0)
 
     @field_validator("model", "address", "url", mode="before")
     @classmethod
@@ -703,18 +1256,23 @@ class IntentMemoryRecallNodeConfig(BaseModel):
         return self.model is not None and self.url is not None and self.api_key is not None
 
 
-class MessageContextComposeNodeConfig(BaseModel):
+class MessageContextComposeNodeConfig(NodeExecutionGuardConfig):
     """Deterministic message context composition node settings."""
 
-    enabled: bool = True
-    include_short_term_history: bool = False
+    include_short_term_history: bool = True
     short_term_summary_limit: int = Field(default=3, ge=0)
     context_char_limit: int = Field(default=12_000, gt=0)
+    context_token_limit: int | None = Field(default=None, gt=0)
+    long_term_relevance_fallback_count: int = Field(default=2, ge=0)
+    render_mode: Literal["natural_language", "json"] = "natural_language"
+    attachment_into_user_message: bool = True
+    intent_recall_advisory_note: bool = True
 
 
-class DeepAgentsNodeConfig(BaseModel):
+class DeepAgentsNodeConfig(NodeExecutionGuardConfig):
     """Core DeepAgents node invocation diagnostics settings."""
 
+    timeout_seconds: float = Field(default=900.0, gt=0)
     context_log_enabled: bool = True
 
 
@@ -724,11 +1282,15 @@ class GraphNodesConfig(BaseModel):
     compliance_review: ComplianceReviewNodeConfig = Field(
         default_factory=ComplianceReviewNodeConfig
     )
+    attachment_parse: AttachmentParseNodeConfig = Field(default_factory=AttachmentParseNodeConfig)
     short_term_memory_load: ShortTermMemoryLoadNodeConfig = Field(
         default_factory=ShortTermMemoryLoadNodeConfig
     )
     long_term_memory_load: LongTermMemoryLoadNodeConfig = Field(
         default_factory=LongTermMemoryLoadNodeConfig
+    )
+    memory_route_gate: MemoryRouteGateNodeConfig = Field(
+        default_factory=MemoryRouteGateNodeConfig
     )
     query_rewrite: QueryRewriteNodeConfig = Field(default_factory=QueryRewriteNodeConfig)
     intent_split: IntentSplitNodeConfig = Field(default_factory=IntentSplitNodeConfig)
@@ -744,16 +1306,20 @@ class GraphNodesConfig(BaseModel):
 class GraphConfig(BaseModel):
     """Top-level LangGraph orchestration configuration."""
 
+    model_config = ConfigDict(extra="forbid")
+
     nodes: GraphNodesConfig = Field(default_factory=GraphNodesConfig)
 
 
 class AgentConfig(BaseModel):
     """Configuration for building an agent runtime."""
 
+    model_config = ConfigDict(extra="forbid")
+
     provider_name: str = Field(
         default="bailian",
         min_length=1,
-        description="Provider entry under api_keys in config/orange-claw.yaml.",
+        description="Provider entry under api_keys in config/orange-agent.yaml.",
     )
     api_key: SecretStr = Field(
         description="API key for the selected OpenAI-compatible provider.",
@@ -774,42 +1340,49 @@ class AgentConfig(BaseModel):
         default="You are Orange Agent, a pragmatic coding assistant.",
         description="Default system prompt for the DeepAgents runtime.",
     )
-    default_user_id: str = Field(
-        default="default",
-        min_length=1,
-        description="Default user identifier for clients that need one.",
-    )
     expose_thinking: bool = Field(
         default=True,
         description="Expose sanitized planning and progress trace events, not raw reasoning.",
     )
+    expose_reasoning: bool = Field(
+        default=False,
+        description=(
+            "Stream the model's native reasoning_content as chat.reasoning events. "
+            "Independent of expose_thinking (sanitized progress); default False keeps "
+            "raw reasoning hidden."
+        ),
+    )
     memory: AgentMemoryConfig = Field(default_factory=AgentMemoryConfig)
     checkpoint: AgentCheckpointConfig = Field(default_factory=AgentCheckpointConfig)
     runtime: AgentRuntimeConfig = Field(default_factory=AgentRuntimeConfig)
+    observability: AgentObservabilityConfig = Field(
+        default_factory=AgentObservabilityConfig
+    )
     sandbox: AgentSandboxConfig = Field(default_factory=AgentSandboxConfig)
+    shell_audit: AgentShellAuditConfig = Field(default_factory=AgentShellAuditConfig)
     interpreter: AgentInterpreterConfig = Field(default_factory=AgentInterpreterConfig)
     embedding: AgentEmbeddingConfig = Field(default_factory=AgentEmbeddingConfig)
     milvus: AgentMilvusConfig = Field(default_factory=AgentMilvusConfig)
     web: AgentWebConfig = Field(default_factory=AgentWebConfig)
     documents: AgentDocumentsConfig = Field(default_factory=AgentDocumentsConfig)
+    scheduled_tasks: AgentScheduledTasksConfig = Field(
+        default_factory=AgentScheduledTasksConfig
+    )
+    heartbeat: AgentHeartbeatConfig = Field(default_factory=AgentHeartbeatConfig)
+    cancel_bus: AgentCancelBusConfig = Field(default_factory=AgentCancelBusConfig)
     skills: AgentSkillsConfig = Field(default_factory=AgentSkillsConfig)
-
-    @field_validator("default_user_id")
-    @classmethod
-    def _validate_default_user_id(cls, value: str) -> str:
-        return _strip_required(value)
-
+    subagents: AgentSubAgentsConfig = Field(default_factory=AgentSubAgentsConfig)
 
 def default_config_path() -> Path:
-    """Return the repository default config path."""
+    """Return the primary local agent config path or its template fallback."""
 
-    return Path(__file__).resolve().parents[3] / "config" / "orange-claw.yaml"
+    return _resolve_service_config_path(None, ("orange-agent.yaml",))
 
 
 def default_graph_config_path() -> Path:
-    """Return the repository default LangGraph orchestration config path."""
+    """Return the merged agent config path used as the LangGraph source of truth."""
 
-    return Path(__file__).resolve().parents[3] / "config" / "graph-config.yaml"
+    return _resolve_service_config_path(None, ("orange-agent.yaml",))
 
 
 def default_workspace_dir() -> Path:
@@ -839,9 +1412,9 @@ def load_agent_config(
     provider_name: str = "bailian",
     system_prompt: str | None = None,
 ) -> AgentConfig:
-    """Load a selected agent provider configuration from orange-claw YAML."""
+    """Load one agent provider configuration from the primary agent YAML."""
 
-    config_path = Path(path) if path is not None else default_config_path()
+    config_path = _resolve_service_config_path(path, ("orange-agent.yaml",))
     if not config_path.exists():
         raise AgentConfigError(f"Agent config file not found: {config_path}")
 
@@ -852,6 +1425,8 @@ def load_agent_config(
 
     if not isinstance(raw_config, dict):
         raise AgentConfigError("Agent config must be a YAML mapping.")
+
+    _validate_agent_config_keys(raw_config)
 
     api_keys = raw_config.get("api_keys")
     if not isinstance(api_keys, dict):
@@ -900,20 +1475,28 @@ def load_agent_config(
         agent_config = {}
     if not isinstance(agent_config, dict):
         raise AgentConfigError("Agent config field 'agent' must be a mapping.")
+    if "default_user_id" in agent_config:
+        raise AgentConfigError(
+            "Agent config field 'agent.default_user_id' is no longer supported."
+        )
 
     for field_name in (
-        "default_user_id",
         "expose_thinking",
         "memory",
         "checkpoint",
         "runtime",
         "sandbox",
+        "shell_audit",
         "interpreter",
         "embedding",
         "milvus",
         "web",
         "documents",
+        "scheduled_tasks",
+        "heartbeat",
+        "cancel_bus",
         "skills",
+        "subagents",
     ):
         if field_name in agent_config:
             values[field_name] = agent_config[field_name]
@@ -932,9 +1515,13 @@ def load_agent_config(
 
 
 def load_graph_config(path: str | Path | None = None) -> GraphConfig:
-    """Load LangGraph orchestration configuration from graph-config YAML."""
+    """Load LangGraph orchestration configuration from the merged agent YAML.
 
-    config_path = Path(path) if path is not None else default_graph_config_path()
+    The loader accepts a top-level logging section for shared log setup, but
+    strips it before model validation so graph nodes stay isolated.
+    """
+
+    config_path = _resolve_service_config_path(path, ("orange-agent.yaml",))
     if not config_path.exists():
         raise GraphConfigError(f"Graph config file not found: {config_path}")
 
@@ -948,10 +1535,35 @@ def load_graph_config(path: str | Path | None = None) -> GraphConfig:
     if not isinstance(raw_config, dict):
         raise GraphConfigError("Graph config must be a YAML mapping.")
 
+    _validate_graph_config_keys(raw_config)
+    graph_values = {"nodes": raw_config.get("nodes", {})}
+
     try:
-        return GraphConfig(**raw_config)
+        return GraphConfig(**graph_values)
     except ValidationError as exc:
         raise GraphConfigError(f"Graph config validation failed: {exc}") from exc
+
+
+def _validate_agent_config_keys(raw_config: dict[str, Any]) -> None:
+    """Reject non-agent top-level YAML keys before model parsing."""
+
+    allowed_keys = {"logging", "api_keys", "agent", "nodes"}
+    extra_keys = sorted(key for key in raw_config if key not in allowed_keys)
+    if extra_keys:
+        raise AgentConfigError(
+            "Agent config contains unsupported top-level keys: " + ", ".join(extra_keys)
+        )
+
+
+def _validate_graph_config_keys(raw_config: dict[str, Any]) -> None:
+    """Reject top-level YAML keys that do not belong to agent graph config."""
+
+    allowed_keys = {"logging", "api_keys", "agent", "nodes"}
+    extra_keys = sorted(key for key in raw_config if key not in allowed_keys)
+    if extra_keys:
+        raise GraphConfigError(
+            "Graph config contains unsupported top-level keys: " + ", ".join(extra_keys)
+        )
 
 
 def _normalize_sandbox_workspace(

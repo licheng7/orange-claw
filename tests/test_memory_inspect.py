@@ -56,6 +56,23 @@ class FakeCollection:
 class FakeMemoryStore:
     def __init__(self, *, fail_recent_profile: bool = False) -> None:
         self.profile = {
+            "/memories/user_identity.json": {
+                "content": json.dumps(
+                    {
+                        "type": "user_identity",
+                        "updated_at": "2026-01-05T00:00:00+00:00",
+                        "fields": {
+                            "assistant_name": "小橘子",
+                            "speaking_style": "",
+                            "user_name": "李雷",
+                            "user_address": "主人",
+                        },
+                        "onboarding_id": "onboarding:user-1",
+                        "session_id": "session-1",
+                        "source": "onboarding",
+                    }
+                )
+            },
             "/memories/user_preferences.json": {
                 "content": json.dumps(
                     {
@@ -265,6 +282,16 @@ def _tool(store: FakeMemoryStore, **kwargs) -> LongTermMemoryManagerTool:  # noq
 
 
 @pytest.mark.asyncio
+async def test_memory_inspect_rejects_blank_runtime_user_id() -> None:
+    """Verify memory inspection fails when the runtime user identity is missing."""
+
+    with pytest.raises(RuntimeError, match="user_id is required"):
+        await _tool(FakeMemoryStore()).inspect(
+            runtime={"configurable": {"user_id": "   ", "session_id": "session-1"}},
+        )
+
+
+@pytest.mark.asyncio
 async def test_memory_inspect_lists_default_groups_and_hides_collection_names() -> None:
     raw = await _tool(FakeMemoryStore()).inspect(
         runtime={"configurable": {"user_id": "user-1", "session_id": "session-1"}},
@@ -279,8 +306,10 @@ async def test_memory_inspect_lists_default_groups_and_hides_collection_names() 
         PREDICTIONS,
         EXPERIENCE_LESSONS,
     ]
-    assert result["total_items"] == 8
+    assert result["total_items"] == 9
     serialized = json.dumps(result, ensure_ascii=False)
+    identity_items = result["groups"][0]["items"]
+    assert identity_items[0]["fields"]["speaking_style"] == ""
     assert "agent_memory_vectors" not in serialized
     assert "agent_compressed_memory" not in serialized
     assert STORED_IN_LABELS[LONG_TERM_PROFILE] in serialized
@@ -349,7 +378,7 @@ async def test_memory_inspect_storage_failure_keeps_other_groups() -> None:
 
     assert [group["dimension"] for group in result["groups"]] == [LONG_TERM_PROFILE]
     assert "recent_profile_failed" in result["warnings"]
-    assert result["total_items"] == 2
+    assert result["total_items"] == 3
 
 
 def test_memory_inspect_tool_exposes_expected_name_and_args() -> None:

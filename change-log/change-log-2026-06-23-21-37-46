@@ -1,0 +1,1 @@
+Restored the shared gateway scheduler CLI test fixture to keep system tasks enabled so the new cancellation regression stays isolated.

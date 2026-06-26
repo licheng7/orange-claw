@@ -1,0 +1,10 @@
+集成 LangChain Web UI Gateway channel adapter 第一版。
+
+- 新增标准 Gateway channel 协议模型：ChannelEnvelope、ChannelBody、ChannelCommand、ChannelSignal、ChannelCapability 与 adapter Protocol。
+- 新增 LangChainWebChannelAdapter，负责 LangChain Web UI payload、CanonicalInboundMessage、Agent stream event 与标准 Web UI event 的互转。
+- 新增 /v1/channels/langchain-web/messages、/cancel 与 /events endpoint，Kafka 模式复用 channel.ingress，本地模式复用现有 Agent streamer。
+- 新增 in-process ChannelEventBroker，让 langchain-web Kafka egress 可同时供 SSE endpoint 消费。
+- 增加 gateway.langchain_web 配置、模板注释、CORS 接入和 channel protocol 文档。
+- 增加 LangChain Web channel、Gateway route、egress fanout 与配置读取测试。
+
+备注：尝试通过 git submodule add 拉取 langchain-ai/agent-chat-ui 时网络传输中断，未留下可提交的子模块状态；后端 Gateway adapter 和 endpoint 已先完成。

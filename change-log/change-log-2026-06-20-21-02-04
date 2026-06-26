@@ -1,0 +1,7 @@
+统一 LLM Prompt 管理
+
+- 新增 orange_agent.prompts 包，提供 PromptSpec、PromptMessages、PromptKind 元信息类型。
+- 集中管理 Agent system prompt、graph node prompts、memory/experience/onboarding/heartbeat LLM task prompts、shell audit、attachment parse、JSON repair prompts。
+- 保留原私有 _xxx_prompt() 兼容包装，旧调用点继续接收字符串或消息内容。
+- 新增 tests/test_prompts.py，覆盖 prompt 元信息、id 唯一性、JSON 输出契约和兼容包装。
+- 验证目标 prompt 迁移相关测试和 ruff 检查通过。

@@ -1,0 +1,9 @@
+Gateway conversation state machine high-availability update
+
+- Reworked the conversation worker so channel.ingress is the only execution-driving topic.
+- Added per-conversation actors that serially apply user messages, interrupt replies, cancel requests, and Agent stream events.
+- Added cancel_requested ingress handling that cancels only the active execution and preserves queued messages.
+- Added active lease metadata and stale Agent event fencing to prevent old executions from overwriting current state.
+- Added stable outbound delivery IDs backed by channel_deliveries before publishing channel.egress.
+- Marked conversation.command as deprecated in configuration comments and kept conversation.event as audit-only.
+- Added regression coverage for cancel preserving queued work and stale lease terminal events.

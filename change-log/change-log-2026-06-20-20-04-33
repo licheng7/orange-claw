@@ -1,0 +1,11 @@
+LLM task runner refactor
+
+- Added orange_agent.llm_tasks with a shared LlmTaskRunner, task options, context,
+  and result metadata for single-step non-agent LLM calls.
+- Routed memory JSON helper behavior through the shared runner while preserving the
+  existing JSONInvocationError compatibility surface.
+- Migrated long-term memory updates, short-term turn compaction, memory compression
+  topic extraction, and onboarding normalization to runner-backed JSON calls with
+  explicit timeout, retry, repair, and fallback behavior.
+- Added focused tests for runner parsing, repair, fallback, retry classification,
+  validator failures, metadata, and sanitized logging.

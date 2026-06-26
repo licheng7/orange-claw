@@ -1,0 +1,23 @@
+本次变更：修复同一 session 内 Agent 复述上一轮旧回复的问题。
+
+问题现象：
+用户在同一个 session 内发送简单问候（如 "hello" / "hello bro"），Agent 却返回上一轮、甚至上次服务进程周期里的旧回复（例如此前处理图片 URL 的“图片无法访问”回复），而不是针对当前问候生成新回复。重启服务后仍复现。
+
+根本原因：
+1. service 层构造 stream_config 时将 configurable.thread_id 设为 request.session_id。
+2. 内层 DeepAgents 运行时与外层 graph 共用同一个 checkpointer，且内层 message 通道使用追加（add_messages）语义。
+3. 内层 DeepAgents 按 thread_id（= session_id）复用 Redis checkpoint，把上一轮完整 message 历史载回，新的用户消息被追加其后，模型据此复述了上一轮回复。
+4. checkpoint 持久化在 Redis，重启不清，导致跨进程周期复现。
+
+修复方案：
+1. 在 orange-agent/src/orange_agent/graph/runtime.py 的 OrangeGraphRuntime 中新增 _reset_deepagents_thread 方法：在每个新用户回合（dict 输入路径）进入 DeepAgents 前，按 session_id 清除内层 DeepAgents 的 checkpoint，避免历史串味。
+2. 仅在新回合（dict 输入）路径执行重置；中断恢复（Command 输入）路径不重置，以保留被中断的 checkpoint，保证人审、危险命令确认等 interrupt/resume 能力不被破坏。
+3. 将 checkpointer 透传并保存到 OrangeGraphRuntime 实例；deepagents_node 显式接收并传递 config，使流式与非流式路径行为一致。
+4. 重置调用包裹异常保护，删除失败仅记录 warning，不影响正常回合流程。
+
+测试覆盖：
+1. 新增 test_agent_chat_stream_resets_inner_deepagents_thread_for_new_turn：验证新回合会按 session_id 清除内层 DeepAgents thread。
+2. 新增 test_reset_deepagents_thread_skips_command_resume_path：验证中断恢复（Command）路径不清除 checkpoint。
+
+注意事项：
+线上受影响的历史 session（session_id=661d1b54-355f-471b-8e39-45f9b8dd16c9）在 Redis 中已存在的旧 checkpoint 需手动清理：删除 checkpoint thread 相关 key（…:checkpoint:thread:<session>:*）后再验证。

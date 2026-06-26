@@ -1,0 +1,6 @@
+Skip system sources for all successful-turn memory writes.
+
+- Added a shared system-memory skip check for heartbeat and scheduler sources.
+- Stopped heartbeat and scheduler turns from scheduling long-term memory and recent profile updates.
+- Kept system-source turns out of short-term memory and extended the same skip behavior to experience lesson extraction.
+- Added regression coverage that verifies heartbeat and scheduler turns do not enter any successful-turn memory system.

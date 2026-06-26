@@ -1,0 +1,7 @@
+全链路观测、日志和评测可靠性修复：
+
+- Agent observation 写入改为按 stream 串行调度到线程，避免同步 Mongo 操作阻塞事件循环。
+- Gateway eval 后台执行中的 Mongo 状态更新和结果写入改为线程执行，降低高并发下阻塞 Gateway 的风险。
+- Eval 后台任务被取消时会将 run 收敛为 failed，并把未完成 case 计入 failed/fail 计数，避免长期 running。
+- Eval 输出摘要、错误消息、judge 结果和 metadata 增加 secret-like 值脱敏，并对 trace_id 的 case 片段做日志安全归一化。
+- 修复异常 case 结果 duration_ms 只记录构造耗时的问题，并补充相关回归测试。

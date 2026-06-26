@@ -1,17 +1,76 @@
 from pathlib import Path
 
 import pytest
-from orange_agent.config import DEFAULT_REDIS_TTL_SECONDS, AgentConfigError, load_agent_config
+from orange_agent.config import (
+    DEFAULT_REDIS_TTL_SECONDS,
+    AgentConfigError,
+    GraphConfigError,
+    default_config_path,
+    default_graph_config_path,
+    load_agent_config,
+    load_graph_config,
+)
 
 
 def _write_config(path: Path, body: str) -> None:
     path.write_text(body, encoding="utf-8")
 
 
+def test_default_agent_config_path_falls_back_to_template(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify default agent config discovery works when only templates are published."""
+
+    module_file = tmp_path / "orange-agent" / "src" / "orange_agent" / "config.py"
+    module_file.parent.mkdir(parents=True)
+    module_file.write_text("# test module marker\n", encoding="utf-8")
+    template_path = tmp_path / "config" / "templates" / "orange-agent.yaml"
+    template_path.parent.mkdir(parents=True)
+    template_path.write_text("api_keys: {}\n", encoding="utf-8")
+    monkeypatch.setattr("orange_agent.config.__file__", str(module_file))
+
+    assert default_config_path() == template_path
+
+
+def test_default_graph_config_path_falls_back_to_template(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify graph config discovery uses the agent template."""
+
+    module_file = tmp_path / "orange-agent" / "src" / "orange_agent" / "config.py"
+    module_file.parent.mkdir(parents=True)
+    module_file.write_text("# test module marker\n", encoding="utf-8")
+    template_path = tmp_path / "config" / "templates" / "orange-agent.yaml"
+    template_path.parent.mkdir(parents=True)
+    template_path.write_text("nodes: {}\n", encoding="utf-8")
+    monkeypatch.setattr("orange_agent.config.__file__", str(module_file))
+
+    assert default_graph_config_path() == template_path
+
+
+def test_default_graph_config_path_uses_agent_config_when_local_file_exists(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify graph defaults read nodes from the service's agent config file."""
+
+    module_file = tmp_path / "orange-agent" / "src" / "orange_agent" / "config.py"
+    module_file.parent.mkdir(parents=True)
+    module_file.write_text("# test module marker\n", encoding="utf-8")
+    config_path = tmp_path / "config" / "orange-agent.yaml"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text("nodes: {}\n", encoding="utf-8")
+    monkeypatch.setattr("orange_agent.config.__file__", str(module_file))
+
+    assert default_graph_config_path() == config_path
+
+
 def test_load_agent_config_reads_provider(tmp_path: Path) -> None:
     """Verify the default provider fields are loaded and secrets stay redacted."""
 
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -30,8 +89,8 @@ api_keys:
     assert config.base_url == "https://example.test/v1"
     assert config.model == "fake-model"
     assert config.reasoning_effort is None
-    assert config.default_user_id == "default"
     assert config.expose_thinking
+    assert not config.expose_reasoning
     assert not config.memory.enabled
     assert not config.memory.experience.enabled
     assert config.memory.experience.extraction_history_turns == 5
@@ -41,8 +100,25 @@ api_keys:
     assert not config.memory.prediction.search_enabled
     assert config.memory.prediction.collection == "agent_memory_predictions"
     assert config.memory.prediction.max_predictions_per_fact == 3
+    assert config.memory.source_path == "config/ORANGE-AGENT.md"
+    assert config.memory.post_turn_jobs.enabled
+    assert config.memory.post_turn_jobs.turns_collection == "agent_post_turns"
+    assert config.memory.post_turn_jobs.jobs_collection == "agent_post_turn_jobs"
+    assert config.memory.post_turn_jobs.poll_interval_seconds == 2.0
+    assert config.memory.post_turn_jobs.concurrency == 2
+    assert config.memory.post_turn_jobs.lease_seconds == 300
+    assert config.memory.post_turn_jobs.lease_renewal_interval_seconds == 60.0
+    assert config.memory.post_turn_jobs.retry_backoff_seconds == 30.0
+    assert config.memory.post_turn_jobs.max_attempts == 5
+    assert config.memory.post_turn_jobs.batch_size == 10
     assert config.memory.recent_profile.enabled
     assert config.memory.recent_profile.max_items_per_session == 30
+    assert not config.memory.onboarding_normalization.enabled
+    assert config.memory.onboarding_normalization.model is None
+    assert config.memory.onboarding_normalization.url is None
+    assert config.memory.onboarding_normalization.api_key is None
+    assert config.memory.onboarding_normalization.context_window == 4096
+    assert config.memory.onboarding_normalization.timeout_seconds == 5.0
     assert config.memory.search.enabled
     assert config.memory.search.keyword_top_k == 5
     assert config.memory.search.vector_top_k == 5
@@ -59,8 +135,8 @@ api_keys:
     assert config.memory.mongodb.recent_profile_collection == "agent_recent_profile_memory"
     assert config.checkpoint.redis.ttl_seconds == DEFAULT_REDIS_TTL_SECONDS
     assert config.runtime.first_token_timeout_seconds == 120
-    assert config.runtime.response_timeout_seconds == 300
-    assert config.runtime.recursion_limit == 60
+    assert config.runtime.response_timeout_seconds == 900
+    assert config.runtime.recursion_limit == 100
     assert not config.runtime.deepagents_event_debug
     assert config.runtime.deepagents_wait_debug_interval_seconds == 10.0
     assert config.runtime.web_tool_loop_guard_enabled
@@ -78,8 +154,22 @@ api_keys:
     assert config.documents.max_read_chars == 100_000
     assert config.documents.max_table_rows == 500
     assert config.documents.max_pdf_pages == 50
+    assert config.heartbeat.enabled
+    assert config.heartbeat.max_records == 50
+    assert config.heartbeat.model is None
+    assert config.heartbeat.base_url is None
+    assert config.heartbeat.api_key is None
+    assert config.heartbeat.timeout_seconds == 30.0
+    assert not config.cancel_bus.enabled
+    assert config.cancel_bus.host == "10.88.7.104"
+    assert config.cancel_bus.port == 6379
+    assert config.cancel_bus.channel == "orange-claw:agent:cancel"
     assert config.skills.paths == [Path(__file__).resolve().parents[1] / "skill"]
+    assert config.subagents.enabled
+    assert config.subagents.general_purpose_enabled
+    assert config.subagents.definitions == []
     assert not config.web.enabled
+    assert config.web.provider == "bailian"
     assert config.web.tavily_api_key is None
     assert not config.web.tavily_map_enabled
     assert not config.web.tavily_crawl_enabled
@@ -87,15 +177,84 @@ api_keys:
     assert config.sandbox.python_executable is None
     assert config.sandbox.deno_executable is None
     assert config.sandbox.shell_enabled
+    assert config.sandbox.safe_script_fast_lane_enabled
+    assert config.sandbox.safe_shell_allowlist_enabled
+    assert config.sandbox.safe_shell_command_allowlist == [
+        "pwd",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "rg",
+        "wc",
+        "stat",
+        "date",
+        "mkdir -p",
+        "touch",
+        "pytest",
+        "python -m pytest",
+        "npm test",
+        "npm run test",
+        "npm run build",
+    ]
     assert config.sandbox.shell_executable is None
-    assert config.sandbox.shell_isolation == "auto"
+    assert config.sandbox.shell_isolation == "process"
+    assert not config.shell_audit.enabled
+    assert config.shell_audit.model is None
+    assert config.shell_audit.url is None
+    assert config.shell_audit.api_key is None
+    assert config.shell_audit.context_window == 4096
+    assert config.shell_audit.timeout_seconds == 10.0
+    assert config.memory.source_path == "config/ORANGE-AGENT.md"
     assert "secret-key" not in repr(config)
+
+
+def test_load_agent_config_defaults_memory_source_path(tmp_path: Path) -> None:
+    """Verify the agent memory default points to the local markdown source."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+""",
+    )
+
+    config = load_agent_config(config_path)
+
+    assert config.memory.source_path == "config/ORANGE-AGENT.md"
+
+
+def test_load_agent_config_rejects_foreign_top_level_keys(tmp_path: Path) -> None:
+    """Verify agent config refuses repository-wide template leftovers."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+gateway:
+  enabled: true
+""",
+    )
+
+    with pytest.raises(AgentConfigError, match="gateway"):
+        load_agent_config(config_path)
 
 
 def test_load_agent_config_reads_named_multimodal_provider(tmp_path: Path) -> None:
     """Verify callers can explicitly load the Bailian multimodal provider."""
 
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -119,10 +278,46 @@ api_keys:
     assert config.model == "qwen3.7-plus"
 
 
-def test_load_agent_config_reads_persistence_settings(tmp_path: Path) -> None:
-    """Verify persistence, runtime, sandbox, web, and tool settings load together."""
+def test_load_graph_config_uses_longer_non_deepagents_node_timeouts() -> None:
+    """Verify non-DeepAgents graph nodes default to 120s while DeepAgents stays 900s."""
 
-    config_path = tmp_path / "orange-claw.yaml"
+    config = load_graph_config()
+    nodes = config.nodes
+
+    assert nodes.compliance_review.timeout_seconds == 120
+    assert nodes.attachment_parse.timeout_seconds == 120
+    assert nodes.short_term_memory_load.timeout_seconds == 120
+    assert nodes.long_term_memory_load.timeout_seconds == 120
+    assert nodes.query_rewrite.timeout_seconds == 120
+    assert nodes.intent_split.timeout_seconds == 120
+    assert nodes.intent_memory_recall.timeout_seconds == 120
+    assert nodes.message_context_compose.timeout_seconds == 120
+    assert nodes.deepagents.timeout_seconds == 900
+
+
+def test_load_graph_config_rejects_foreign_top_level_keys(tmp_path: Path) -> None:
+    """Verify graph config rejects top-level sections owned by other modules."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+logging:
+  log_dir: "log"
+nodes: {}
+gateway:
+  agent_url: "http://gateway.test"
+""",
+    )
+
+    with pytest.raises(GraphConfigError, match="gateway"):
+        load_graph_config(config_path)
+
+
+def test_load_agent_config_rejects_legacy_default_user_id_field(tmp_path: Path) -> None:
+    """Verify the removed agent.default_user_id field now fails fast."""
+
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -132,11 +327,49 @@ api_keys:
     base_url: "https://example.test/v1"
     model: "fake-model"
 agent:
-  default_user_id: "user-default"
+  default_user_id: "legacy-user"
+""",
+    )
+
+    with pytest.raises(AgentConfigError, match="default_user_id"):
+        load_agent_config(config_path)
+
+
+def test_load_graph_config_reads_bak_graph_config(tmp_path: Path) -> None:
+    """Verify the archived graph config copy still loads for regression checks."""
+
+    config_path = tmp_path / "graph-config.yaml.bak"
+    _write_config(
+        config_path,
+        """
+nodes:
+  deepagents:
+    timeout_seconds: 901
+""",
+    )
+
+    config = load_graph_config(config_path)
+
+    assert config.nodes.deepagents.timeout_seconds == 901
+
+
+def test_load_agent_config_reads_persistence_settings(tmp_path: Path) -> None:
+    """Verify persistence, runtime, sandbox, web, and tool settings load together."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
   expose_thinking: false
   memory:
     enabled: true
-    source_path: "/memories/AGENTS.md"
+    source_path: "config/ORANGE-AGENT.md"
     namespace_prefix: "orange-agent"
     short_term:
       enabled: true
@@ -178,6 +411,13 @@ agent:
       scope: "user_all_sessions"
     inspect:
       enabled: true
+    onboarding_normalization:
+      enabled: true
+      model: "normalize-model"
+      url: "https://normalize.example.test/v1"
+      api_key: "normalize-key"
+      context_window: 1024
+      timeout_seconds: 1.5
     mongodb:
       host: "mongo.test"
       port: 27017
@@ -215,14 +455,26 @@ agent:
     python_enabled: true
     typescript_enabled: false
     shell_enabled: true
+    safe_script_fast_lane_enabled: false
+    safe_shell_allowlist_enabled: false
+    safe_shell_command_allowlist:
+      - "pwd"
+      - "ls"
     python_executable: ""
     deno_executable: null
     shell_executable: ""
-    shell_isolation: "auto"
+    shell_isolation: "process"
     network_enabled: true
     default_timeout_seconds: 5
     max_timeout_seconds: 10
     max_output_bytes: 4096
+  shell_audit:
+    enabled: true
+    model: "audit-model"
+    url: "https://audit.example.test/v1"
+    api_key: "audit-key"
+    context_window: 2048
+    timeout_seconds: 3.5
   interpreter:
     enabled: false
     tool_name: "quick_eval"
@@ -237,6 +489,21 @@ agent:
     max_read_chars: 1234
     max_table_rows: 12
     max_pdf_pages: 3
+  heartbeat:
+    enabled: true
+    max_records: 12
+    model: ""
+    base_url: null
+    api_key: ""
+    timeout_seconds: 4.5
+  cancel_bus:
+    enabled: true
+    host: "redis-cancel.test"
+    port: 6380
+    username: ""
+    password: ""
+    db: 2
+    channel: "agent-cancel-events"
   skills:
     paths:
       - "./skills-one"
@@ -255,6 +522,7 @@ agent:
     metric_type: "COSINE"
   web:
     enabled: true
+    provider: "tavily"
     tavily_api_key: "tvly-test"
     search_max_results: 7
     search_topic: "news"
@@ -275,7 +543,6 @@ agent:
 
     config = load_agent_config(config_path)
 
-    assert config.default_user_id == "user-default"
     assert not config.expose_thinking
     assert config.memory.enabled
     assert config.memory.mongodb.host == "mongo.test"
@@ -309,6 +576,13 @@ agent:
     assert config.memory.prediction.max_predictions_per_fact == 2
     assert not config.memory.recent_profile.enabled
     assert config.memory.recent_profile.max_items_per_session == 12
+    assert config.memory.onboarding_normalization.enabled
+    assert config.memory.onboarding_normalization.model == "normalize-model"
+    assert config.memory.onboarding_normalization.url == "https://normalize.example.test/v1"
+    assert config.memory.onboarding_normalization.api_key is not None
+    assert config.memory.onboarding_normalization.api_key.get_secret_value() == "normalize-key"
+    assert config.memory.onboarding_normalization.context_window == 1024
+    assert config.memory.onboarding_normalization.timeout_seconds == 1.5
     assert config.memory.search.enabled
     assert config.memory.search.keyword_top_k == 2
     assert config.memory.search.vector_top_k == 4
@@ -336,14 +610,24 @@ agent:
     assert config.sandbox.python_enabled
     assert not config.sandbox.typescript_enabled
     assert config.sandbox.shell_enabled
+    assert not config.sandbox.safe_script_fast_lane_enabled
+    assert not config.sandbox.safe_shell_allowlist_enabled
     assert config.sandbox.python_executable is None
     assert config.sandbox.deno_executable is None
     assert config.sandbox.shell_executable is None
-    assert config.sandbox.shell_isolation == "auto"
+    assert config.sandbox.shell_isolation == "process"
     assert config.sandbox.network_enabled
     assert config.sandbox.default_timeout_seconds == 5
     assert config.sandbox.max_timeout_seconds == 10
     assert config.sandbox.max_output_bytes == 4096
+    assert config.sandbox.safe_shell_command_allowlist == ["pwd", "ls"]
+    assert config.shell_audit.enabled
+    assert config.shell_audit.model == "audit-model"
+    assert config.shell_audit.url == "https://audit.example.test/v1"
+    assert config.shell_audit.api_key is not None
+    assert config.shell_audit.api_key.get_secret_value() == "audit-key"
+    assert config.shell_audit.context_window == 2048
+    assert config.shell_audit.timeout_seconds == 3.5
     assert not config.interpreter.enabled
     assert config.interpreter.tool_name == "quick_eval"
     assert config.interpreter.timeout_seconds == 2.5
@@ -356,6 +640,19 @@ agent:
     assert config.documents.max_read_chars == 1234
     assert config.documents.max_table_rows == 12
     assert config.documents.max_pdf_pages == 3
+    assert config.heartbeat.enabled
+    assert config.heartbeat.max_records == 12
+    assert config.heartbeat.model is None
+    assert config.heartbeat.base_url is None
+    assert config.heartbeat.api_key is None
+    assert config.heartbeat.timeout_seconds == 4.5
+    assert config.cancel_bus.enabled
+    assert config.cancel_bus.host == "redis-cancel.test"
+    assert config.cancel_bus.port == 6380
+    assert config.cancel_bus.username is None
+    assert config.cancel_bus.password is None
+    assert config.cancel_bus.db == 2
+    assert config.cancel_bus.channel == "agent-cancel-events"
     assert config.skills.paths == [
         Path(__file__).resolve().parents[1] / "skills-one",
         Path("/tmp/orange-skills-two").resolve(),
@@ -370,6 +667,7 @@ agent:
     assert config.milvus.database == "orange_claw"
     assert config.milvus.collection == "agent_memory_vectors"
     assert config.web.enabled
+    assert config.web.provider == "tavily"
     assert config.web.tavily_api_key is not None
     assert config.web.tavily_api_key.get_secret_value() == "tvly-test"
     assert config.web.search_max_results == 7
@@ -458,6 +756,14 @@ agent:
             "memory:\n    recent_profile:\n      max_items_per_session: 0",
             "max_items_per_session",
         ),
+        (
+            "memory:\n    onboarding_normalization:\n      context_window: 0",
+            "context_window",
+        ),
+        (
+            "memory:\n    onboarding_normalization:\n      timeout_seconds: 0",
+            "timeout_seconds",
+        ),
         ("memory:\n    search:\n      keyword_top_k: 0", "keyword_top_k"),
         ("memory:\n    search:\n      vector_top_k: 0", "vector_top_k"),
         ("memory:\n    search:\n      max_subqueries: 0", "max_subqueries"),
@@ -468,52 +774,64 @@ agent:
         ("milvus:\n    uri: ''", "uri"),
         ("milvus:\n    database: ''", "database"),
         ("milvus:\n    collection: ''", "collection"),
-        ("web:\n    enabled: true\n    tavily_api_key: ''", "tavily_api_key"),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n    search_max_results: 0",
+            "web:\n    enabled: true\n    provider: 'tavily'\n    tavily_api_key: ''",
+            "tavily_api_key",
+        ),
+        (
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n    search_max_results: 0",
             "search_max_results",
         ),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n    search_topic: 'video'",
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n    search_topic: 'video'",
             "search_topic",
         ),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n    extract_depth: 'deep'",
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n    extract_depth: 'deep'",
             "extract_depth",
         ),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n"
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n"
             "    tavily_crawl_max_depth: 0",
             "tavily_crawl_max_depth",
         ),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n"
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n"
             "    tavily_crawl_max_breadth: 0",
             "tavily_crawl_max_breadth",
         ),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n"
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n"
             "    tavily_crawl_limit: 0",
             "tavily_crawl_limit",
         ),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n"
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n"
             "    tavily_map_max_depth: 0",
             "tavily_map_max_depth",
         ),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n"
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n"
             "    tavily_map_max_breadth: 0",
             "tavily_map_max_breadth",
         ),
         (
-            "web:\n    enabled: true\n    tavily_api_key: 'tvly-test'\n"
+            "web:\n    enabled: true\n    provider: 'tavily'\n"
+            "    tavily_api_key: 'tvly-test'\n"
             "    tavily_map_limit: 0",
             "tavily_map_limit",
         ),
-        ("web:\n    exa_enabled: true\n    exa_api_key: ''", "exa_api_key"),
+        ("web:\n    exa_enabled: true\n    exa_api_key: ''", "exa_enabled"),
         (
-            "web:\n    exa_enabled: true\n    exa_api_key: 'exa-test'\n"
+            "web:\n    provider: 'tavily'\n    exa_enabled: true\n    exa_api_key: 'exa-test'\n"
             "    exa_max_results: 0",
             "exa_max_results",
         ),
@@ -526,6 +844,14 @@ agent:
         ),
         ("sandbox:\n    max_output_bytes: 0", "max_output_bytes"),
         ("sandbox:\n    shell_isolation: 'none'", "shell_isolation"),
+        ("sandbox:\n    shell_isolation: 'auto'", "shell_isolation"),
+        (
+            "shell_audit:\n    enabled: true\n    model: ''\n    url: 'https://audit.test'\n"
+            "    api_key: 'audit-key'",
+            "shell_audit",
+        ),
+        ("shell_audit:\n    context_window: 0", "context_window"),
+        ("shell_audit:\n    timeout_seconds: 0", "timeout_seconds"),
         ("interpreter:\n    tool_name: ''", "tool_name"),
         ("interpreter:\n    timeout_seconds: 0", "timeout_seconds"),
         ("interpreter:\n    memory_limit_bytes: 0", "memory_limit_bytes"),
@@ -534,6 +860,11 @@ agent:
         ("documents:\n    max_read_chars: 0", "max_read_chars"),
         ("documents:\n    max_table_rows: 0", "max_table_rows"),
         ("documents:\n    max_pdf_pages: 0", "max_pdf_pages"),
+        ("heartbeat:\n    max_records: 0", "max_records"),
+        ("heartbeat:\n    timeout_seconds: 0", "timeout_seconds"),
+        ("cancel_bus:\n    host: ''", "host"),
+        ("cancel_bus:\n    port: 0", "port"),
+        ("cancel_bus:\n    channel: ''", "channel"),
         ("skills:\n    paths:\n      - ''", "paths"),
     ],
 )
@@ -542,7 +873,7 @@ def test_load_agent_config_rejects_invalid_persistence_fields(
     body: str,
     field: str,
 ) -> None:
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         f"""
@@ -561,7 +892,7 @@ agent:
 
 
 def test_load_agent_config_allows_null_redis_ttls(tmp_path: Path) -> None:
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -588,7 +919,7 @@ agent:
 
 
 def test_load_agent_config_allows_empty_web_key_when_disabled(tmp_path: Path) -> None:
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -610,8 +941,35 @@ agent:
     assert config.web.tavily_api_key is None
 
 
+def test_load_agent_config_allows_bailian_web_without_tavily_key(tmp_path: Path) -> None:
+    """Verify Bailian web tools do not require a Tavily API key."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  web:
+    enabled: true
+    provider: "bailian"
+    tavily_api_key: ""
+""",
+    )
+
+    config = load_agent_config(config_path)
+
+    assert config.web.enabled
+    assert config.web.provider == "bailian"
+    assert config.web.tavily_api_key is None
+
+
 def test_load_agent_config_allows_empty_exa_key_when_disabled(tmp_path: Path) -> None:
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -634,7 +992,7 @@ agent:
 
 
 def test_load_agent_config_allows_empty_skill_paths(tmp_path: Path) -> None:
-    config_path = tmp_path / "config" / "orange-claw.yaml"
+    config_path = tmp_path / "config" / "orange-agent.yaml"
     config_path.parent.mkdir()
     _write_config(
         config_path,
@@ -656,7 +1014,7 @@ agent:
 
 
 def test_load_agent_config_resolves_skill_paths_from_project_root(tmp_path: Path) -> None:
-    config_path = tmp_path / "config" / "orange-claw.yaml"
+    config_path = tmp_path / "config" / "orange-agent.yaml"
     config_path.parent.mkdir()
     _write_config(
         config_path,
@@ -682,17 +1040,200 @@ agent:
     ]
 
 
+def test_load_agent_config_reads_subagent_definitions(tmp_path: Path) -> None:
+    """Verify YAML subagent definitions are parsed into config models."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  subagents:
+    enabled: true
+    general_purpose_enabled: true
+    definitions:
+      - name: "document-reviewer"
+        description: "Review documents."
+        system_prompt: "Review the document and report concise findings."
+        tools:
+          - "documents"
+          - "memory_search"
+        model: null
+        skills: []
+        response_format:
+          type: "json_object"
+      - name: "scheduler"
+        description: "Prepare scheduled task requests."
+        system_prompt: "Create a scheduling plan."
+        tools:
+          - "scheduled_tasks"
+        model: "openai:gpt-5.5"
+""",
+    )
+
+    config = load_agent_config(config_path)
+
+    assert config.subagents.enabled
+    assert config.subagents.general_purpose_enabled
+    assert [definition.name for definition in config.subagents.definitions] == [
+        "document-reviewer",
+        "scheduler",
+    ]
+    document_reviewer = config.subagents.definitions[0]
+    assert document_reviewer.tools == ["documents", "memory_search"]
+    assert document_reviewer.model is None
+    assert document_reviewer.skills == []
+    assert document_reviewer.response_format == {"type": "json_object"}
+    assert config.subagents.definitions[1].model == "openai:gpt-5.5"
+
+
+def test_load_agent_config_can_disable_default_general_purpose(tmp_path: Path) -> None:
+    """Verify YAML can disable the default general-purpose SubAgent profile."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  subagents:
+    general_purpose_enabled: false
+""",
+    )
+
+    config = load_agent_config(config_path)
+
+    assert config.subagents.general_purpose_enabled is False
+
+
+def test_load_agent_config_can_disable_default_subagent_registry(
+    tmp_path: Path,
+) -> None:
+    """Verify YAML can disable the default custom SubAgent registry."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  subagents:
+    enabled: false
+""",
+    )
+
+    config = load_agent_config(config_path)
+
+    assert config.subagents.enabled is False
+
+
+@pytest.mark.parametrize(
+    ("definitions_yaml", "message"),
+    [
+        (
+            """
+      - name: "duplicate"
+        description: "One."
+        system_prompt: "Prompt one."
+        tools: ["read_document"]
+      - name: "duplicate"
+        description: "Two."
+        system_prompt: "Prompt two."
+        tools: ["write_document"]
+""",
+            "unique",
+        ),
+        (
+            """
+      - name: "empty-description"
+        description: " "
+        system_prompt: "Prompt."
+        tools: ["read_document"]
+""",
+            "description",
+        ),
+        (
+            """
+      - name: "empty-system"
+        description: "Description."
+        system_prompt: " "
+        tools: ["read_document"]
+""",
+            "system_prompt",
+        ),
+        (
+            """
+      - name: "unknown-tool"
+        description: "Description."
+        system_prompt: "Prompt."
+        tools: ["not_a_tool"]
+""",
+            "not_a_tool",
+        ),
+        (
+            """
+      - name: "empty-tools"
+        description: "Description."
+        system_prompt: "Prompt."
+        tools: []
+""",
+            "tools",
+        ),
+    ],
+)
+def test_load_agent_config_rejects_invalid_subagents(
+    tmp_path: Path,
+    definitions_yaml: str,
+    message: str,
+) -> None:
+    """Verify invalid subagent registry definitions fail config loading."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        f"""
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  subagents:
+    enabled: true
+    definitions:
+{definitions_yaml}
+""",
+    )
+
+    with pytest.raises(AgentConfigError, match=message):
+        load_agent_config(config_path)
+
+
 def test_default_config_documents_expose_thinking() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
     assert "expose_thinking: true" in text
     assert "不会暴露模型原始思考过程" in text
+    assert "expose_reasoning: false" in text
 
 
 def test_default_config_documents_deepagents_event_debug() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
@@ -700,8 +1241,8 @@ def test_default_config_documents_deepagents_event_debug() -> None:
     assert "DeepAgents astream_events 的分类增强事件摘要" in text
     assert "false 只打印关键链路节点" in text
     assert "true 额外打印每个事件" in text
-    assert "recursion_limit: 60" in text
-    assert "默认 60" in text
+    assert "recursion_limit: 100" in text
+    assert "默认 100" in text
     assert "LangGraph 单次运行递归步数上限" in text
     assert "deepagents_wait_debug_interval_seconds: 10.0" in text
     assert "只影响“仍在等待事件”诊断频率" in text
@@ -712,12 +1253,15 @@ def test_default_config_documents_deepagents_event_debug() -> None:
 
 
 def test_default_config_documents_web_tools() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
     assert "web:" in text
     assert "Web 研究工具配置" in text
+    assert 'provider: "bailian"' in text
+    assert "web_search/web_extractor" in text
+    assert "仅 provider 为 tavily" in text
     assert "enabled: true" in text
     assert "tavily_api_key:" in text
     assert "空字符串表示未配置" in text
@@ -738,7 +1282,7 @@ def test_default_config_documents_web_tools() -> None:
 
 
 def test_default_config_documents_document_tools() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
@@ -751,7 +1295,7 @@ def test_default_config_documents_document_tools() -> None:
 
 
 def test_default_config_documents_short_term_turn_limit() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
@@ -761,7 +1305,7 @@ def test_default_config_documents_short_term_turn_limit() -> None:
 
 
 def test_default_config_documents_skills() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
@@ -774,8 +1318,28 @@ def test_default_config_documents_skills() -> None:
     assert "空字符串非法" in text
 
 
+def test_default_config_documents_subagents() -> None:
+    """Verify default config documents SubAgent delegation controls."""
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
+
+    text = config_path.read_text(encoding="utf-8")
+
+    assert "subagents:" in text
+    assert "enabled: true" in text
+    assert "向 create_deep_agent 传入自定义 SubAgent" in text
+    assert "general_purpose_enabled: true" in text
+    assert "内置 task 工具通用委派路径" in text
+    assert "definitions:" in text
+    assert "document-reviewer" in text
+    assert "read_document" in text
+    assert "memory_search" in text
+    assert "工具组名" in text
+    assert "core、documents、web、memory、scheduled_tasks" in text
+
+
 def test_default_config_documents_memory_search() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
@@ -790,7 +1354,7 @@ def test_default_config_documents_memory_search() -> None:
 
 
 def test_default_config_documents_memory_inspect() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
@@ -801,7 +1365,7 @@ def test_default_config_documents_memory_inspect() -> None:
 
 
 def test_default_config_documents_interpreter() -> None:
-    config_path = Path(__file__).resolve().parents[1] / "config" / "orange-claw.yaml"
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
     text = config_path.read_text(encoding="utf-8")
 
@@ -810,13 +1374,13 @@ def test_default_config_documents_interpreter() -> None:
     assert "tool_name: \"eval\"" in text
     assert "timeout_seconds: 5.0" in text
     assert "memory_limit_bytes: 67108864" in text
-    assert "max_result_chars: 4000" in text
+    assert "max_result_chars: 12000" in text
     assert "max_ptc_calls: 64" in text
     assert "不开放原生文件系统或 shell" in text
 
 
 def test_load_agent_config_reads_explicit_reasoning_effort(tmp_path: Path) -> None:
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -836,7 +1400,7 @@ api_keys:
 
 
 def test_load_agent_config_splits_legacy_model_reasoning_effort(tmp_path: Path) -> None:
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -855,7 +1419,7 @@ api_keys:
 
 
 def test_load_agent_config_rejects_invalid_reasoning_effort(tmp_path: Path) -> None:
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         """
@@ -873,7 +1437,7 @@ api_keys:
 
 
 def test_load_agent_config_rejects_missing_provider(tmp_path: Path) -> None:
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(config_path, "api_keys: {}\n")
 
     with pytest.raises(AgentConfigError, match="missing"):
@@ -891,7 +1455,7 @@ def test_load_agent_config_rejects_empty_required_fields(
         "model": "fake-model",
     }
     provider[field_name] = ""
-    config_path = tmp_path / "orange-claw.yaml"
+    config_path = tmp_path / "orange-agent.yaml"
     _write_config(
         config_path,
         "\n".join(

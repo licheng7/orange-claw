@@ -1,0 +1,15 @@
+变更时间：2026-06-22 14:27:54
+
+变更内容：
+- 新增公共 RuntimeHealth 组件状态模型，用于 Agent/Gateway readiness 明细。
+- Agent 新增 /ready，暴露 agent_runtime、cancel_bus、post_turn_background 状态，并迁移 startup/shutdown 到 FastAPI lifespan。
+- Gateway 新增 /ready 和 readiness capability，暴露 Kafka ingress producer、channel egress worker、scheduler notification、heartbeat loop 等状态。
+- Gateway Kafka conversation enabled 时在 startup 主动启动 ingress producer，失败时标记 required 组件 unready 并阻止启动。
+- Gateway 后台任务 done callback 会把异常退出写入 readiness，不再只依赖日志。
+- ChannelEgressPushWorker delivery_id 去重改为 bounded TTL/LRU，避免长时间运行无界增长。
+- Conversation worker 新增 health_snapshot()，明确 command topic 作为 durable execution bus 的当前语义并暴露 loop 状态。
+- 修复未跟踪 observability 模块中的 Ruff 长行问题，仅做格式换行以保证仓库级 lint 通过。
+
+验证：
+- python -m pytest tests/test_agent_service_*.py tests/test_gateway*.py tests/test_conversation_worker.py tests/test_channel_egress.py tests/test_agent_post_turn_jobs.py -q
+- python -m ruff check .

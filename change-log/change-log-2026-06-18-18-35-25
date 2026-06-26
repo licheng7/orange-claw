@@ -1,0 +1,7 @@
+调整长期记忆抽取策略。
+
+- 为 LongTermMemoryTurn 增加 suppress_explicit_memories 标记。
+- 在长期记忆 prompt 中强调允许全部 no_op、严格长期价值门槛、recent_interests 只保存短主题，以及 explicit_memories 的显式保存条件。
+- 当本轮已成功注册 scheduled_task 或 heartbeat future intent 时，服务层传入 suppress_explicit_memories=True。
+- 在长期记忆解析后强制 suppressed 轮次的 explicit_memories 为 no_op，避免模型误写 explicit_memories.json。
+- 增加长期记忆与 agent service 回归测试，覆盖 suppression、prompt 规则和普通轮次不受影响的行为。

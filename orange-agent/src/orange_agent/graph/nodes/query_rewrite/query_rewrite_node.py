@@ -1,5 +1,6 @@
 """LLM-backed user query rewrite graph node."""
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -9,12 +10,17 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from orange_agent.config import QueryRewriteNodeConfig
+from orange_agent.graph.clarification import (
+    CLARIFICATION_REQUEST_STATE_KEY,
+    normalize_clarification_request,
+)
 from orange_agent.graph.nodes.long_term_memory_load import (
     USER_LONG_TERM_MEMORY_STATE_KEY,
 )
 from orange_agent.graph.nodes.long_term_memory_load.long_term_memory_load_node import (
     render_user_long_term_memory_context,
 )
+from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 from orange_agent.graph.nodes.short_term_memory_load import (
     SHORT_TERM_MEMORY_STATE_KEY,
     SHORT_TERM_MEMORY_SYSTEM_PREFIX,
@@ -22,11 +28,18 @@ from orange_agent.graph.nodes.short_term_memory_load import (
 from orange_agent.graph.nodes.short_term_memory_load.short_term_memory_load_node import (
     _turn_context_lines,
 )
+from orange_agent.prompts.graph_nodes import (
+    render_query_rewrite_memory_compression_human_prompt,
+    render_query_rewrite_memory_compression_system_prompt,
+    render_query_rewrite_prompt,
+    render_query_rewrite_system_prompt,
+)
 
 logger = logging.getLogger("orange_agent")
 
 QUERY_REWRITE_STATE_KEY = "query_rewrite_result"
 QUERY_REWRITE_FALLBACK_REASON_STATE_KEY = "query_rewrite_fallback_reason"
+QUERY_REWRITE_CLARIFY_ACTION = "clarify"
 
 _CURRENT_INPUT_START = "<<<CURRENT_USER_INPUT>>>"
 _CURRENT_INPUT_END = "<<<END_CURRENT_USER_INPUT>>>"
@@ -100,8 +113,10 @@ class QueryRewriteNode:
 
         self._config = config
         self._model = model
+        self._prompt_overhead_input: str | None = None
+        self._prompt_overhead_chars = 0
 
-    async def __call__(self, state: dict[str, Any]) -> dict[str, str]:
+    async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
         """Return a state update with the rewritten query or the original input."""
 
         user_input = self._latest_user_input(state)
@@ -110,6 +125,8 @@ class QueryRewriteNode:
                 QUERY_REWRITE_STATE_KEY: "",
                 QUERY_REWRITE_FALLBACK_REASON_STATE_KEY: "",
             }
+        if self._memory_route_mode(state) == "fast_path":
+            return self._state_update(user_input, "memory_route_fast_path")
         if not self._config.enabled:
             return self._state_update(user_input, "disabled")
         if not self._config.is_model_configured():
@@ -137,6 +154,9 @@ class QueryRewriteNode:
                 exc_info=True,
             )
             return self._state_update(user_input, "model_error")
+        clarification = self._parse_clarification_request(rewritten_query)
+        if clarification is not None:
+            return self._clarification_state_update(user_input, clarification)
         return self._validated_state_update(user_input, rewritten_query)
 
     async def _rewrite_user_input(self, state: dict[str, Any], user_input: str) -> str:
@@ -163,6 +183,8 @@ class QueryRewriteNode:
             base_url=self._config.url,
             streaming=False,
             use_responses_api=False,
+            timeout=self._config.timeout_seconds,
+            max_retries=0,
         )
         return self._model
 
@@ -362,15 +384,37 @@ class QueryRewriteNode:
         short_context = self._short_term_context([last_turn_context])
         compressed_header = _COMPRESSED_MEMORY_PREFIX
         baseline = self._memory_context(short_context, compressed_header)
-        remaining = self._config.context_window - len(self._prompt_scaffold(user_input, baseline))
+        remaining = self._config.context_window - self._prompt_length(user_input, baseline)
         if remaining <= 0 or len(compressed_memory) <= remaining:
             return compressed_memory if remaining > 0 else ""
         return compressed_memory[:remaining]
 
     def _fits_prompt(self, user_input: str, memory_context: str) -> bool:
-        """Return whether the prompt fits the configured character window."""
+        """Return whether the prompt fits the configured character window.
 
-        return len(self._prompt_scaffold(user_input, memory_context)) <= self._config.context_window
+        Uses :meth:`_prompt_length` so the greedy budgeting loop can measure many
+        candidate memory contexts without re-rendering the full prompt scaffold each
+        time, while preserving the exact length the rendered scaffold would have.
+        """
+
+        return self._prompt_length(user_input, memory_context) <= self._config.context_window
+
+    def _prompt_length(self, user_input: str, memory_context: str) -> int:
+        """Return the rendered scaffold length without re-rendering the template.
+
+        The scaffold embeds ``memory_context`` (or ``"无"`` when empty) verbatim, so the
+        total length equals a fixed per-input overhead plus the embedded section length.
+        The overhead is computed once per ``user_input`` and cached, which removes the
+        O(n) full-template renders previously incurred while trimming old short turns.
+        """
+
+        memory_section = memory_context or "无"
+        if self._prompt_overhead_input != user_input:
+            placeholder = "\x00"
+            rendered = self._prompt_scaffold(user_input, placeholder)
+            self._prompt_overhead_input = user_input
+            self._prompt_overhead_chars = len(rendered) - len(placeholder)
+        return self._prompt_overhead_chars + len(memory_section)
 
     def _old_short_term_context(self, old_turn_contexts: list[str]) -> str:
         """Render old short-term turns as the compression input short-memory section."""
@@ -393,44 +437,19 @@ class QueryRewriteNode:
         return _COMPRESSED_MEMORY_PREFIX + compressed_memory
 
     def _prompt_scaffold(self, user_input: str, memory_context: str) -> str:
-        """Render prompt structure for context-window budgeting."""
+        """Return centralized query rewrite human prompt text for legacy callers."""
 
-        memory_section = memory_context or "无"
-        return "\n\n".join(
-            [
-                _CURRENT_INPUT_START,
-                user_input,
-                _CURRENT_INPUT_END,
-                _MEMORY_START,
-                memory_section,
-                _MEMORY_END,
-                "最终确认：改写对象只能是上方 CURRENT_USER_INPUT 标记内的当前用户输入。",
-                _FINAL_INSTRUCTION,
-            ]
-        )
+        return render_query_rewrite_prompt(user_input, memory_context).text
 
     def _compression_system_prompt(self) -> str:
-        """Return instructions for compressing memory before query rewrite."""
+        """Return centralized query rewrite compression system prompt text."""
 
-        return (
-            "你是 Orange Query Rewrite 前置的记忆压缩器。"
-            "请只压缩 MEMORY_TO_COMPRESS 标记内的只读记忆上下文，"
-            "保留对消解当前用户输入指代有帮助的实体、偏好、约束、时间和任务线索。"
-            "不要回答用户问题，不要输出 Markdown，不要添加不存在的事实。"
-            "只输出压缩后的只读记忆上下文。"
-        )
+        return render_query_rewrite_memory_compression_system_prompt().text
 
     def _compression_human_prompt(self, memory_context: str) -> str:
-        """Render the memory compression request payload."""
+        """Return centralized query rewrite compression human prompt text."""
 
-        return "\n\n".join(
-            [
-                _COMPRESSION_MEMORY_START,
-                memory_context,
-                _COMPRESSION_MEMORY_END,
-                "请输出压缩后的只读记忆上下文。",
-            ]
-        )
+        return render_query_rewrite_memory_compression_human_prompt(memory_context).text
 
     def _message_content(self, message: Any) -> str:
         """Extract only text content from a chat model response object."""
@@ -484,7 +503,7 @@ class QueryRewriteNode:
             return ""
         return str(content)
 
-    def _validated_state_update(self, user_input: str, rewritten_query: str) -> dict[str, str]:
+    def _validated_state_update(self, user_input: str, rewritten_query: str) -> dict[str, Any]:
         """Return the model rewrite unless conservative drift checks require fallback."""
 
         if not rewritten_query.strip():
@@ -499,13 +518,21 @@ class QueryRewriteNode:
             return self._state_update(user_input, "low_overlap")
         return self._state_update(rewritten_query, "")
 
-    def _state_update(self, query: str, fallback_reason: str) -> dict[str, str]:
+    def _state_update(self, query: str, fallback_reason: str) -> dict[str, Any]:
         """Return the query rewrite state payload with an explicit fallback reason."""
 
         return {
             QUERY_REWRITE_STATE_KEY: query,
             QUERY_REWRITE_FALLBACK_REASON_STATE_KEY: fallback_reason,
         }
+
+    def _memory_route_mode(self, state: dict[str, Any]) -> str:
+        """Return the upstream memory route mode when the gate has produced one."""
+
+        route = state.get(MEMORY_ROUTE_RESULT_STATE_KEY)
+        if not isinstance(route, dict):
+            return ""
+        return str(route.get("mode", "")).strip()
 
     def _should_fallback_for_low_overlap(self, user_input: str, rewritten_query: str) -> bool:
         """Return whether a rewrite appears unrelated to a non-pronominal input."""
@@ -549,17 +576,38 @@ class QueryRewriteNode:
         )
 
     def _system_prompt(self) -> str:
-        """Return rewrite instructions that forbid unsupported inference."""
+        """Return centralized rewrite system prompt text for legacy callers."""
 
-        return (
-            "你是 Orange 的 Query Rewrite 节点。"
-            "你的唯一任务是改写 CURRENT_USER_INPUT 标记内的当前用户输入，使其更适合后续意图拆分。"
-            "请去除口语化语气词，消除有上下文依据的指代，纠正明显错别字，并让句意更通顺。"
-            "MEMORY_CONTEXT_FOR_REFERENCE_ONLY 标记内的长期记忆和短期记忆"
-            "只能用于消解当前输入中的指代或省略。"
-            "*** 有一种特例需要关注，用户当前输入是对上一轮输入/输出的补充和调整，"
-            "需要额外关注短记忆中最后一轮记忆！！！"
-            "禁止从记忆中选择新主题，禁止把历史问题当作当前问题，禁止改变实体、时间、任务对象或用户意图。"
-            "如果上下文没有足够依据补全指代，必须保留原指代，不要编造事实。"
-            "不要改变用户意图，不要回答问题。只返回改写后的 query 文本，不要返回 Markdown 或解释。"
+        return render_query_rewrite_system_prompt().text
+
+    def _parse_clarification_request(self, rewritten_query: str) -> dict[str, Any] | None:
+        """Return a clarification request encoded as JSON, or None for normal rewrites."""
+
+        try:
+            parsed = json.loads(rewritten_query)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        action = str(parsed.get("action", "")).strip().lower()
+        if action != QUERY_REWRITE_CLARIFY_ACTION:
+            return None
+        return normalize_clarification_request(
+            question=parsed.get("question"),
+            options=parsed.get("options"),
+            source="query_rewrite",
+            reason=str(parsed.get("reason", "clarify")).strip() or "clarify",
         )
+
+    def _clarification_state_update(
+        self,
+        user_input: str,
+        clarification: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Return a clarification update instead of forcing an unsafe rewrite."""
+
+        return {
+            QUERY_REWRITE_STATE_KEY: user_input,
+            QUERY_REWRITE_FALLBACK_REASON_STATE_KEY: "clarify",
+            CLARIFICATION_REQUEST_STATE_KEY: clarification,
+        }

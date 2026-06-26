@@ -1,4 +1,4 @@
 orange_agent
+orange_channel
 orange_common
 orange_gateway
-orange_tui

@@ -1,0 +1,33 @@
+本次变更：收紧 message_context_compose 的短期记忆抑制——纠错输入不再抑制短期历史与经验召回。
+
+背景与动机：
+原实现用单个判定 _is_social_or_correction_input 把“寒暄”和“纠错”合并为一类，命中后同时触发三处抑制：短期历史抑制、长期非稳定记忆降级、经验召回清空。问题在于：纠错类输入（“不对，应该是归并排序”/“不是 Moka，是北森”）恰恰强依赖上一轮上下文——用户在指代、修正刚才的对话。把短期历史和召回一起抑制，等于在用户最需要“记得刚才说了什么”时把记忆抽走，逻辑相反。寒暄不承载话题，抑制历史是对的；纠错抑制历史是错的。两者唯一表面共性是“短”，被过度合并。
+
+设计原则：短期记忆抑制必须更严格控制，默认倾向保留，只有纯寒暄/空输入才抑制短期历史。
+
+主要变更（orange-agent/src/orange_agent/graph/nodes/message_context_compose/message_context_compose_node.py）：
+1. 将 _is_social_or_correction_input 拆分为两个单一职责判定：
+   - _is_social_input：空输入、寒暄词全等、或短句（≤24字）含赞誉/感谢标记。
+   - _is_correction_input：短句（≤40字）含纠正标记（不对/不是/错了/应该是/我说的是 等）。
+   - 保留 _is_social_or_correction_input 作为二者的组合便捷方法。
+2. 三处调用点按新语义重新接线：
+   - 短期历史 _should_include_short_term_history：改用 _is_social_input（纠错保留短期历史，寒暄仍抑制）。
+   - 经验召回 _filtered_intent_memory_recall：改用 _is_social_input（纠错保留召回，寒暄仍清空）。
+   - 长期非稳定记忆降级 _filtered_long_term_memory：保持用组合判定（纠错与寒暄都只留稳定画像，避免旧话题乱入）。
+3. 各判定方法补充 docstring，说明寒暄与纠错的语义差异及各自抑制范围。
+
+净效果：
+- 纠错输入：保留短期历史、保留经验召回、仅降级长期非稳定记忆。
+- 寒暄输入：行为完全不变（短期/长期非稳定/召回三项全抑制）。
+- 未新增配置开关，仅改判定逻辑。renderer 层无需改动（均通过 node 方法间接调用，自动跟随）。
+
+推翻旧设计的说明：
+原有集成测试 test_agent_chat_stream_correction_input_omits_unrelated_short_history 明确断言“纠错时抑制短期历史”，是有意的旧设计。本次有意推翻该决策——纠错应保留相关的上一轮历史。该测试重命名为 test_agent_chat_stream_correction_keeps_short_history_but_drops_unrelated_long_term，并重构断言：短期历史与长期非稳定记忆改用不同的独特词（短期“冒泡排序的实现细节”、长期“长期无关话题ZZZ”），从而能精确区分“短期被保留、长期无关被降级”。同时该测试从旧的 json.loads 断言迁移为自然语言 system 文本断言（适配上一版重构后的默认 natural_language 渲染）。
+
+测试：
+- tests/test_message_context_compose_node.py 共 30 个用例通过，新增 3 个：
+  1. test_is_social_vs_correction_judgments：寒暄命中 social 不命中 correction；纠错命中 correction 不命中 social；长实质输入两者皆否（即使含标记词）。
+  2. test_message_context_compose_keeps_short_history_for_correction_input：纠错保留短期摘要与召回、降级长期非稳定。
+  3. test_message_context_compose_social_input_still_suppresses_all：寒暄仍抑制三项、稳定画像保留。
+- tests/test_agent_service_streaming.py 迁移后的纠错集成测试通过。
+- compose 相关与该集成用例零失败、ruff 干净；既有无关失败（test_memory_compression / test_memory_prediction / 环境相关 test_sandbox_backend 子进程超时 / 其余 streaming 既有失败）与本次变更无关，未新增失败。

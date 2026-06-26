@@ -1,0 +1,33 @@
+# Runtime logs
+log/
+
+# Local workspace
+orange_workspace/
+
+# Local skills
+skill/
+
+# Config: only publish templates
+config/*
+!config/templates/
+!config/templates/**
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python packaging/build metadata
+*.egg-info/
+build/
+dist/
+
+# Test/lint/tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS/editor files
+.DS_Store

@@ -12,9 +12,14 @@ from langchain_openai import ChatOpenAI
 
 from orange_agent.config import AgentConfig, IntentMemoryRecallNodeConfig
 from orange_agent.graph.nodes.intent_split import INTENT_SPLIT_STATE_KEY
+from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 from orange_agent.memory_compression import _build_embeddings
 from orange_agent.memory_prediction import PREDICTION_NOTICE, MilvusMemoryPredictionStore
 from orange_agent.memory_search import MilvusMemorySearchStore
+from orange_agent.prompts.graph_nodes import (
+    render_intent_memory_recall_rank_prompt,
+    render_intent_memory_recall_system_prompt,
+)
 
 logger = logging.getLogger("orange_agent")
 
@@ -46,8 +51,10 @@ class IntentMemoryRecallNode:
         self._prediction_vector_store = prediction_vector_store
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Recall memories for node 5 intents without modifying DeepAgents input."""
+        """Recall memories for node 6 intents without modifying DeepAgents input."""
 
+        if self._memory_route_mode(state) != "full_recall":
+            return {INTENT_MEMORY_RECALL_STATE_KEY: []}
         if not self._config.enabled:
             return {INTENT_MEMORY_RECALL_STATE_KEY: []}
         user_id = str(state.get("user_id", "")).strip()
@@ -56,8 +63,31 @@ class IntentMemoryRecallNode:
         if not user_id or not session_id or not intents:
             return {INTENT_MEMORY_RECALL_STATE_KEY: []}
 
-        recalled: list[dict[str, Any]] = []
-        for intent in intents:
+        semaphore = asyncio.Semaphore(self._config.max_concurrency)
+        recalled = await asyncio.gather(
+            *[
+                self._recall_one_intent(
+                    intent=intent,
+                    user_id=user_id,
+                    session_id=session_id,
+                    semaphore=semaphore,
+                )
+                for intent in intents
+            ]
+        )
+        return {INTENT_MEMORY_RECALL_STATE_KEY: list(recalled)}
+
+    async def _recall_one_intent(
+        self,
+        *,
+        intent: dict[str, Any],
+        user_id: str,
+        session_id: str,
+        semaphore: asyncio.Semaphore,
+    ) -> dict[str, Any]:
+        """Recall, dedupe, rerank, and compact results for one normalized sub-intent."""
+
+        async with semaphore:
             candidates = await self._recall_candidates(
                 intent=intent,
                 user_id=user_id,
@@ -65,14 +95,11 @@ class IntentMemoryRecallNode:
             )
             deduped = self._dedupe_fact_candidates(candidates)
             selected = await self._rank_and_compress(intent=intent, candidates=deduped)
-            recalled.append(
-                {
-                    "sub_intent": intent["sub_intent"],
-                    "intent_type": intent["intent_type"],
-                    "results": [self._result_payload(candidate) for candidate in selected],
-                }
-            )
-        return {INTENT_MEMORY_RECALL_STATE_KEY: recalled}
+            return {
+                "sub_intent": intent["sub_intent"],
+                "intent_type": intent["intent_type"],
+                "results": [self._result_payload(candidate) for candidate in selected],
+            }
 
     def _normalize_intents(self, raw_intents: Any) -> list[dict[str, Any]]:
         """Normalize node 5 output, including the legacy single-key dictionary shape."""
@@ -85,6 +112,15 @@ class IntentMemoryRecallNode:
             if intent:
                 intents.append(intent)
         return intents
+
+    def _memory_route_mode(self, state: dict[str, Any]) -> str:
+        """Return full_recall by default so legacy state keeps existing recall behavior."""
+
+        route = state.get(MEMORY_ROUTE_RESULT_STATE_KEY)
+        if not isinstance(route, dict):
+            return "full_recall"
+        mode = str(route.get("mode", "")).strip()
+        return mode or "full_recall"
 
     def _normalize_intent(self, raw_intent: Any) -> dict[str, Any]:
         """Normalize one sub-intent into sub_intent, keywords, and intent_type fields."""
@@ -148,12 +184,27 @@ class IntentMemoryRecallNode:
     ) -> list[dict[str, Any]]:
         """Run Mongo keyword, Milvus fact, and Milvus prediction recall for one intent."""
 
+        vector = await self._shared_vector_for_intent(intent)
         keyword_results, vector_results, prediction_results = await asyncio.gather(
             self._mongo_keyword_candidates(intent, user_id, session_id),
-            self._milvus_fact_candidates(intent, user_id, session_id),
-            self._milvus_prediction_candidates(intent, user_id, session_id),
+            self._milvus_fact_candidates(intent, user_id, session_id, vector=vector),
+            self._milvus_prediction_candidates(intent, user_id, session_id, vector=vector),
         )
         return [*keyword_results, *vector_results, *prediction_results]
+
+    async def _shared_vector_for_intent(self, intent: dict[str, Any]) -> list[float] | None:
+        """Embed a sub-intent once when fact or prediction vector recall needs it."""
+
+        if not (self._can_vector_search() or self._can_prediction_search()):
+            return None
+        try:
+            return await self._embed_query(intent["sub_intent"])
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "agent.graph.intent_memory_recall.embedding_failed sub_intent=%s",
+                intent.get("sub_intent", ""),
+            )
+            return None
 
     async def _mongo_keyword_candidates(
         self,
@@ -200,13 +251,14 @@ class IntentMemoryRecallNode:
         intent: dict[str, Any],
         user_id: str,
         session_id: str,
+        *,
+        vector: list[float] | None = None,
     ) -> list[dict[str, Any]]:
         """Recall compressed fact memories from Milvus with the sub-intent embedding."""
 
-        if not self._can_vector_search():
+        if not self._can_vector_search() or vector is None:
             return []
         try:
-            vector = await self._embed_query(intent["sub_intent"])
             hits = await asyncio.to_thread(
                 self._get_vector_store().search,
                 vector=vector,
@@ -231,13 +283,14 @@ class IntentMemoryRecallNode:
         intent: dict[str, Any],
         user_id: str,
         session_id: str,
+        *,
+        vector: list[float] | None = None,
     ) -> list[dict[str, Any]]:
         """Recall fact-derived predictions from Milvus with the sub-intent embedding."""
 
-        if not self._can_prediction_search():
+        if not self._can_prediction_search() or vector is None:
             return []
         try:
-            vector = await self._embed_query(intent["sub_intent"])
             hits = await asyncio.to_thread(
                 self._get_prediction_vector_store().search,
                 vector=vector,
@@ -473,6 +526,8 @@ class IntentMemoryRecallNode:
             base_url=self._config.url,
             streaming=False,
             use_responses_api=False,
+            timeout=self._config.timeout_seconds,
+            max_retries=0,
         )
         return self._model
 
@@ -484,40 +539,18 @@ class IntentMemoryRecallNode:
         return prompt[: self._config.context_window]
 
     def _rank_prompt(self, intent: dict[str, Any], candidates: list[dict[str, Any]]) -> str:
-        """Build the strict JSON prompt for selecting compact recall results."""
+        """Return centralized memory recall rank prompt text for legacy callers."""
 
-        payload = {
-            "sub_intent": intent["sub_intent"],
-            "intent_type": intent["intent_type"],
-            "top_k": self._config.top_k,
-            "candidates": [
-                {
-                    "id": candidate["id"],
-                    "text": candidate.get("text", ""),
-                    "kind": candidate.get("kind", "fact"),
-                    "source": candidate.get("source", ""),
-                    "document_id": candidate.get("document_id", ""),
-                    "prediction": candidate.get("prediction", ""),
-                    "rationale": candidate.get("rationale", ""),
-                    "source_fact_summary": candidate.get("source_fact_summary", ""),
-                }
-                for candidate in candidates
-            ],
-        }
-        return (
-            "请根据 sub_intent 选择最相关的记忆候选，按相关性排序，并在不改变事实含义的前提下"
-            "压缩 text。prediction 不是事实，只能保留其预测依据。只返回严格 JSON："
-            '{"results":[{"id":"candidate-id","text":"压缩后的内容"}]}。Payload:\n'
-            f"{json.dumps(payload, ensure_ascii=False)}"
-        )
+        return render_intent_memory_recall_rank_prompt(
+            intent=intent,
+            candidates=candidates,
+            top_k=self._config.top_k,
+        ).text
 
     def _system_prompt(self) -> str:
-        """Return node 6 rerank instructions for strict JSON output."""
+        """Return centralized node 6 rerank system prompt text for legacy callers."""
 
-        return (
-            "你是 Orange 的记忆召回重排节点。你只做相关性筛选、排序和压缩，"
-            "不得新增候选中不存在的信息。"
-        )
+        return render_intent_memory_recall_system_prompt().text
 
     def _parse_rank_response(
         self,

@@ -1,0 +1,45 @@
+本次变更：orange-channel TUI 评审修复（批次 A）+ 三项输入/交互需求。
+
+## 一、批次 A 修复（来自 TUI 评审报告）
+
+1. P2 附件 IO 不再阻塞 event loop（attachments.py）：
+   - 新增 attach_pasted_path_async / prepare_submission_async，用 asyncio.to_thread 把文件 read_bytes + base64 编码移出事件循环。
+   - app.py 的 on_chat_input_file_pasted 改为 async 并 await；submit_current_input 改用 prepare_submission_async。粘贴/发送大附件（最多 10 MiB）不再冻结 UI。
+
+2. P1 流式渲染由 O(n²) 改为增量（app.py）：
+   - 新增实例字段 _agent_text（Rich Text），chat.delta 只把新增 delta append 到该 Text，再 update widget，不再每个 delta 重建整段累积字符串并整体重渲染。
+   - _render_gateway_text 增加 delta 入参；流式循环把原始 delta 透传进来。done/error/取消/清屏/重置等处同步清理 _agent_text。
+
+3. S1 markup 注入修复（app.py）：
+   - gateway 返回的不可信文本统一用 Rich Text 承载（_append_message 对 str 包 Text；thinking/agent 渲染同样用 Text），使内容中的 [red]/[bold] 等 markup 被当作字面量显示，不被解释，避免显示伪造/欺骗。
+
+4. S2 脱敏正则扩展（app.py）：
+   - SECRET_PATTERN 由仅匹配 sk-/tvly- 扩展为覆盖 sk-/tvly-/exa-/xai- 前缀、Bearer token，以及 api_key/access_token/secret/password/authorization 的 key=value 形式（大小写不敏感）。
+
+## 二、输入框与交互需求
+
+5. UX1 输入框高度自适应换行（app.py ChatInput）：
+   - 原 _resize_to_text 只按 \n 计数，长单行软折行不撑高。改为优先用 wrapped_document.height（真实可视行数，含软折行），无宽度时回退 \n 计数；并重写 _on_resize 在宽度变化（重新折行）时重算高度。仍封顶 MAX_TEXT_LINES 行、超出内部滚动。
+   - 新增测试 test_textual_input_grows_for_soft_wrapped_long_line 锁定软折行撑高行为。
+
+6. UX2 换行快捷键（app.py ChatInput，确认+保持）：
+   - 现有实现已绑定 shift+enter / alt+enter / meta+enter / ctrl+j 插入换行，并对 macOS Option+Enter 的裸 \r 编码做了兜底；已有测试覆盖全部这些键。Option+Enter 即 alt+enter / 裸 \r 路径，均生效。本次确认其为推荐的“尽力增强”实现，未改动逻辑。终端能力有限，ctrl+j 为跨终端通用兜底（输入提示行已写明）。
+
+7. UX3 Claude Code 式选择题交互（app.py）：
+   - 新增 ChoicePrompt 可聚焦组件：上下方向键（及 j/k）移动高亮、数字键 1-9 直选并确认、Enter 确认；确认时 post Selected 消息携带所选项文本与 interrupt_id。
+   - gateway chat.ask 且 kind=choice、options 非空时，挂载交互式 ChoicePrompt 替代原“纯文本编号列表 + 手动输入”，期间禁用自由输入框；选定后把所选项作为 reply_to_interrupt_id 回复发送，回显到 transcript，并恢复输入框。
+   - 非 choice 的自由问答 ask 仍走原文本输入路径（_try_mount_choice_prompt 返回 False 回退），保持兼容。
+   - 新增测试：方向键选择并发送、数字键直选发送、自由问答 ask 不挂载选择器。
+
+## 测试
+- tests/test_tui_app.py 全量通过（175 个用例，新增软折行 1 个、选择题相关 3 个）。
+- orange-channel 其余测试与 channel 配置/egress/imports 通过（合计 194）。
+- ruff check orange-channel/ 与 test_tui_app.py 干净。
+
+## 评审中对子代理结论的修正（记录备查）
+- “附件路径穿越=高危”降级为加固项：TUI 是本地客户端，用户粘贴的是自己有权读的本地文件，未跨信任边界，非提权漏洞；仅在剪贴板被本机恶意程序污染时才有意义。本次未改其逻辑。
+- “user_id 可伪造=高危”不计入 TUI 缺陷：客户端自报 user_id 是此类客户端固有形态，认证/会话隔离属 Gateway 职责。
+
+## 未做（评审报告中的批次 B/C，待后续单独立项）
+- 批次 B：日志/身份文件权限 0600、远程强制 wss、_update_status 仅变化时刷新、_terminal_trace_ids 回合结束清理。
+- 批次 C：拆分 app.py（传输/协议/UI 分层）这一治本重构。

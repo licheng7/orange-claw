@@ -1,0 +1,4 @@
+本次变更：
+1. 修复 TUI 的 ChatInput 绑定继承问题，禁止继承 TextArea 运行时绑定，避免 Ctrl+V 的 paste 动作被重新合并回来。
+2. 新增回归测试，校验挂载后的 ChatInput 实际绑定中不包含 ctrl+v -> paste。
+3. 保持现有文本粘贴与单文件路径粘贴逻辑不变。

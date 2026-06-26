@@ -1,0 +1,12 @@
+Agent structure refactor
+
+- Moved the agent HTTP service into the orange_agent.service package.
+- Split service schemas and cancellation bus logic into dedicated modules.
+- Added middleware submodule entry points for execution logging, tool loop guard,
+  dangerous execute review, shell audit, and shell classification.
+- Added experience submodule entry points for models, service, store, and
+  normalization helpers, and updated production imports to use the new paths.
+- Split the large agent service test file into behavior-focused test modules and
+  moved shared fakes/helpers into tests/agent_fakes.py.
+- Updated prompt used_by metadata for the new middleware and experience paths.
+- Verified with pytest and ruff after the refactor.

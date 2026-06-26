@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 
 import pytest
-from orange_tui import user_identity
+from orange_channel.tui import user_identity
 
 
 def _identity_path(tmp_path: Path) -> Path:

@@ -1,0 +1,7 @@
+Gateway architecture refactor:
+- Split the FastAPI app into api/factory.py, api/routes/http.py, and api/websocket modules while keeping orange_gateway.app as a compatibility entrypoint.
+- Split scheduler.py into scheduling constants, coordinator, errors, executor, recurrence, store, utils, and worker modules while keeping the old scheduler import path.
+- Split session_store.py into sessions constants, errors, store, and utils modules while keeping the old session_store import path.
+- Split system_tasks.py into maintenance constants, registry, store, factory, utils, and onboarding normalization executor modules while keeping the old system_tasks import path and monkeypatch-compatible normalize_and_write_onboarding_memory export.
+- Preserved existing HTTP/WebSocket route behavior, scheduler logs, CLI imports, Mongo document semantics, and old public import paths.
+- Verified with gateway, scheduler, session store, heartbeat, agent client, CLI, imports, and ruff checks.

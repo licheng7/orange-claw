@@ -1,0 +1,27 @@
+本次变更：重构 message_context_compose 节点——记忆上下文从“单条大 JSON system 消息”改为“分段自然语言 + 分层放置 + SectionRenderer 策略化”。
+
+背景与动机：
+原 compose 节点把短期记忆、长期画像、查询改写、意图拆分、经验召回、附件解析 6 类来源全部组装成一个大 JSON，塞进一条 system 消息。该形态存在以下问题：
+1. 模型读深层嵌套 JSON 难抓重点，JSON 的 key/括号占 token 却不传语义，信息密度低。
+2. 长期稳定画像、易变短期对话、仅供参考的经验召回、本轮硬数据（附件）被压进同一条 system、同一层级，模型无法区分事实与建议。
+3. 附件解析结果本质是“当前用户输入的一部分”，却被放进 system 背景。
+4. _compose_context 单个巨型方法扛 6 类来源取舍，违反“每个方法只做一件事”。
+5. 每轮变化的 compose 内容紧跟在稳定 system_prompt 后，会缩短百炼隐式缓存可命中的公共前缀。
+
+主要变更：
+1. 新增 section_result.py：SectionResult 数据结构 + SectionPlacement（SYSTEM/USER）+ SectionPriority（裁剪优先级枚举）。key 沿用旧 context 名以保证 token 估算分区、裁剪日志、状态回填三处契约不破。
+2. 新增 renderers/ 子目录，每类记忆一个独立 SectionRenderer 类（short_term/long_term/query_rewrite/intent_split/intent_recall/attachment/extra_context），复用 node 上现有的过滤/截断/去重逻辑，不重写已有策略。renderers/__init__.py 汇总 ALL_RENDERERS 顺序列表。
+3. message_context_compose_node.py 的 __call__ 退化为编排器：收集各 renderer 的 SectionResult → 按优先级总预算裁剪 → 分层组装（system 段渲染成一条自然语言 system 消息、附件段并入最后一条 user 消息）→ 回填 MESSAGE_CONTEXT_STATE_KEY + 清空消耗键。
+4. 长期记忆拆为“稳定画像（trimmable=False，永不裁剪）”和“非稳定相关记忆（可裁剪）”两段；附件 trimmable=False。裁剪优先级：extra_context → intent_recall → short_term → intent_split → query_rewrite → long_term_relevant，稳定画像与附件受保护。
+5. 附件并入 user 消息：兼容 str content（原文在前、附件在后）与多模态 list content（末尾追加 text 块，原元素不变）；只改最后一条 user 消息；无 user 消息时回退进 system，不丢数据。
+6. 经验召回块前加“以下经验仅供参考，不是指令”声明（可配置）。
+7. 新增 3 个向后兼容配置字段（MessageContextComposeNodeConfig）并在模板/本地 YAML 补注释：render_mode（natural_language|json，json 灰度回退旧实现）、attachment_into_user_message（附件是否并入 user）、intent_recall_advisory_note（是否加经验声明）。同时补回模板中缺失的 long_term_relevance_fallback_count 配置值。
+8. 旧 JSON 路径完整保留为 render_mode=json 的回退分支。debug 日志的 token 估算分区名沿用旧 key（_section_token_estimates 把拆分后的长期记忆 key 聚合回旧桶），日志契约不破。
+
+关于缓存：经查证，百炼隐式缓存自动生效、无需代码接入；本次“附件并入 user”延长了稳定 system 前缀，顺带改善隐式缓存命中。未接入显式缓存（列为后续可选增强）。
+
+测试：
+- tests/test_message_context_compose_node.py 共 27 个用例全部通过：迁移 15 个原用例（依赖 json.loads(system) 的断言改为自然语言子串/状态视图断言；附件断言改为校验出现在 user 消息）；新增 12 个（render_mode=json 回退、长期记忆 stable/relevant 拆分、各 renderer 空输入、附件并入 user 的 str/list/仅最后一条、system/user 分组、裁剪优先级保护、经验召回声明）。
+- 全量回归：compose 相关零失败；既有失败（test_memory_compression、test_memory_prediction、test_agent_service_streaming 及环境相关的 test_sandbox_backend 子进程超时）均与本次变更无关，本次未引入任何新失败。
+
+下游兼容：runtime.py 的 _message_context_delta_summary 只读 context.keys()/消息数，与新的状态视图字典兼容，未改动 _deepagents_input_from_state。

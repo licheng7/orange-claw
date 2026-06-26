@@ -1,0 +1,5 @@
+Gateway session mailbox
+
+- Added Redis-backed FIFO session mailbox models, store, lifecycle runner, and HTTP send/receive APIs.
+- Wired mailbox activation/release to Gateway WebSocket session lifecycle and readiness/capability reporting.
+- Added configuration template comments and tests for schema validation, FIFO behavior, API delivery errors, and lifecycle release.

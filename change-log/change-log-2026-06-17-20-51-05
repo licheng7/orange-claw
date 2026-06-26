@@ -1,0 +1,6 @@
+Onboarding identity memory refactor.
+
+- Split Gateway onboarding helpers into an onboarding package with step definitions, reply checks, payload builders, state transitions, and a small orchestration service.
+- Route completed onboarding answers to a dedicated user identity long-term memory document instead of user preferences.
+- Add user_identity to long-term memory loading, context rendering, and memory inspection paths.
+- Preserve existing WebSocket onboarding protocol and leave historical user_preferences onboarding entries untouched.

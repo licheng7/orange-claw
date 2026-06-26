@@ -1,0 +1,41 @@
+"""Constants for server-side conversation orchestration."""
+
+CONVERSATION_STATUS_IDLE = "idle"
+CONVERSATION_STATUS_RUNNING = "running"
+CONVERSATION_STATUS_WAITING_FOR_USER = "waiting_for_user"
+
+MESSAGE_KIND_USER = "user_message"
+MESSAGE_KIND_INTERRUPT_REPLY = "interrupt_reply"
+MESSAGE_KIND_CANCEL_REQUESTED = "cancel_requested"
+
+MESSAGE_STATE_RECEIVED = "received"
+MESSAGE_STATE_QUEUED = "queued"
+MESSAGE_STATE_DISPATCHED = "dispatched"
+MESSAGE_STATE_WAITING_FOR_USER = "waiting_for_user"
+MESSAGE_STATE_COMPLETED = "completed"
+MESSAGE_STATE_FAILED = "failed"
+MESSAGE_STATE_CANCELED = "canceled"
+MESSAGE_STATE_REJECTED = "rejected"
+
+EVENT_AGENT_STARTED = "agent_started"
+EVENT_AGENT_DELTA = "agent_delta"
+EVENT_AGENT_DONE = "agent_done"
+EVENT_AGENT_ERROR = "agent_error"
+EVENT_AGENT_CANCELED = "agent_canceled"
+EVENT_AGENT_ASK = "agent_ask"
+
+INTERRUPT_STATUS_ACTIVE = "active"
+INTERRUPT_STATUS_RESUMED = "resumed"
+INTERRUPT_STATUS_EXPIRED = "expired"
+
+DELIVERY_STATUS_PENDING = "pending"
+DELIVERY_STATUS_PUBLISHED = "published"
+DELIVERY_STATUS_SENT = "sent"
+DELIVERY_STATUS_FAILED = "failed"
+
+ACTION_NONE = "none"
+ACTION_DISPATCH = "dispatch"
+ACTION_QUEUED = "queued"
+ACTION_REJECTED = "rejected"
+ACTION_DUPLICATE = "duplicate"
+ACTION_CANCELED = "canceled"

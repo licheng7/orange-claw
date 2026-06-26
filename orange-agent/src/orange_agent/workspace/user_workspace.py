@@ -36,6 +36,19 @@ class UserWorkspaceManager:
         self._ensure_workspace_path_is_safe(user_workspace)
         return user_workspace.resolve()
 
+    def root_for(self, user_id: object) -> Path:
+        """Return the resolved per-user workspace root without creating subdirectories.
+
+        The returned path is `<workspace_root>/<user_id>` and is suitable for
+        downstream policy checks that should fail closed before any filesystem
+        mutation occurs.
+        """
+
+        safe_user_id = self.validate_user_id(user_id)
+        user_workspace = self.workspace_root / safe_user_id
+        self._ensure_workspace_path_is_safe(user_workspace)
+        return user_workspace.resolve() if user_workspace.exists() else user_workspace
+
     def validate_user_id(self, user_id: object) -> str:
         """Return a safe folder name or raise when the user ID is not allowed."""
 

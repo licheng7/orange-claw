@@ -1,9 +1,0 @@
-2026-06-03 21:39:39,196 INFO orange_gateway Starting Orange Gateway on 127.0.0.1:8080 with agent URL http://127.0.0.1:8081
-2026-06-03 21:40:08,704 INFO orange_gateway gateway.input.websocket type=chat.message session_id=default keys=['content', 'session_id', 'source', 'type', 'user_id']
-2026-06-03 21:40:08,704 INFO orange_gateway gateway.input.chat_message session_id=default source=tui chars=4 preview='兄弟你好'
-2026-06-03 21:40:08,704 INFO orange_gateway gateway.output.websocket type=chat.started session_id=default keys=['session_id', 'type']
-2026-06-03 21:40:23,270 INFO orange_gateway gateway.input.agent_event event=delta session_id=default keys=['content', 'session_id']
-2026-06-03 21:40:23,271 INFO orange_gateway gateway.output.websocket type=chat.delta session_id=default keys=['content', 'session_id', 'type']
-2026-06-03 21:40:24,411 INFO orange_gateway gateway.input.agent_event event=done session_id=default keys=['session_id']
-2026-06-03 21:40:24,411 INFO orange_gateway gateway.output.websocket type=chat.done session_id=default keys=['session_id', 'type']
-2026-06-03 21:49:08,100 INFO orange_gateway gateway.websocket.disconnect session_id=default

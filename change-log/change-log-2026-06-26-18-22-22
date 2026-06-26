@@ -1,0 +1,29 @@
+本次变更：渠道抽象层统一改造 Phase A + B（低风险、可独立上线的两步）。A 把 TUI WebSocket 出站事件统一经 WebSocketChannelAdapter 渲染，B 让定时任务完成通知同时到达 WebSocket(TUI) 与 langchain-web SSE(Web UI)。未做 Phase C（大重构，单独立项）。
+
+背景与动机：
+此前评审确认渠道层债务在于“两条独立接入路径”——TUI 走 `/v1/ws` 专用 handler（手写 dict、直接 send_json），Web UI 走 channel 抽象（adapter+broker+egress），导致能力漂移：onboarding 只在 TUI、定时任务通知只到 WebSocket。本次按方案先落地 A、B 两步，二者风险最低、立刻见效，且为后续 Phase C（抽取 SessionConnection + ChannelSessionService）打基础。
+
+主要变更：
+
+1. 【Phase A：TUI 出站事件归一】
+   - channel/adapters.py：新增 `WEBSOCKET_EVENT_TYPE_BY_SIGNAL`（canonical 信号类型 → `chat.*` 线类型映射）与 `WebSocketChannelAdapter.render_event(signal_type, *, trace_id, session_id, payload=None)`，集中化此前散落在 handler 各处的 `{type,trace_id,session_id,**payload}` 信封与映射；未知信号类型抛 ValueError。
+   - api/websocket/handler.py：模块级 `_WS_ADAPTER = WebSocketChannelAdapter()`；同步 agent 流式循环与异常分支里的所有手写出站 dict（chat.started/delta/done/canceled/ask/trace/reasoning/error/queued）改为 `_WS_ADAPTER.render_event(...)`，**输出线格式与字段逐字节不变**，TUI 客户端零改动。审计副作用（_complete/_cancel/_fail/_mark_input_*）原样保留。
+   - 价值：chat.* 线格式现集中在 adapter 一处，Phase C 抽取 service 时可直接复用；canonical 信号词表成为出站事件的统一来源。
+
+2. 【Phase B：定时任务通知双传输投递】
+   - scheduler_notifications.py：`dispatch_scheduler_notification` 新增可选 `channel_event_broker` 与 `langchain_web_channel` 参数；在原有 `connection_manager.send_to_session`（WebSocket，渠道无关）基础上，若提供 broker 则再 `broker.publish` 一条渲染后的 langchain-web SSE 事件。新增 `build_channel_notification_event(payload, *, channel)`：产出含顶层 channel/tenant_id/user_id/session_id（broker 过滤所需）与 `{event,type,payload}`（SSE 客户端解析所需）的事件，tenant_id 取 user_id 以匹配 Web UI 默认订阅。
+   - 多实例正确性：每个 Gateway 实例各自跑 Redis 通知监听器，broker 虽为进程内，但持有 SSE 订阅的实例会在本地 publish 并投递——与 WebSocket 现有的“按实例 send_to_session”一致，无需引入 Kafka egress 依赖，且 Kafka 开/关部署都成立。
+   - api/factory.py：监听器接线把 broker（仅当 `config.langchain_web.enabled`）与 `channel_name` 传入 dispatch。
+   - web_ui/static/app.js：SSE_EVENTS 增加 `scheduled_task.completed`；handleGatewayEvent 增加该 case，渲染为系统消息“⏰ 定时任务完成：<content>”。
+   - 效果：定时任务完成现同时送达在线的 TUI（WebSocket）与 Web UI（SSE），补上方案里 Web UI 缺口之一。
+
+测试：
+- tests/test_langchain_web_channel.py：新增 render_event 线格式逐字段断言（delta/done/queue.position_changed）与未知信号 ValueError。
+- tests/test_gateway.py：新增 dispatch 同时投递 WebSocket + broker 的用例（断言 ws 收原始 payload、SSE 订阅收到带正确 channel/tenant/session 的渲染事件）；原有 dispatch 用例不变（broker 默认 None 向后兼容）。
+- node --check 校验 app.js 语法通过。
+- 结果：gateway/channel/cli/web_ui 相关 124 passed；广回归（gateway/channel/websocket/tui/conversation/scheduler/cli/agent_service_cancel）532 passed；ruff 改动文件全部通过。
+
+未做（后续，单独立项）：
+- Phase C：抽取传输无关的 `SessionConnection` + `ChannelSessionService`，把 779 行 ws handler 的 hello/onboarding/命令/执行/断线逻辑收敛为唯一一份（大重构，建议 worktree 隔离 + 充分回归）。
+- Phase D：Web UI 接入统一 service，复用 OnboardingService 获得 onboarding；可选新增 `/v1/channels/<name>/ws` 双向传输端点。
+- 说明：B 仅打通“定时任务通知→SSE”，onboarding→SSE 仍属 C/D 范畴（需上行握手，langchain-web 当前无 onboarding 端点）。

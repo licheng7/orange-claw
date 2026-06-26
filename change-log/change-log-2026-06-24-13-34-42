@@ -1,0 +1,4 @@
+Gateway scheduler routing update:
+- Route scheduled-task execution through Gateway channel ingress instead of direct Agent calls.
+- Add scheduler worker gateway URL configuration and source channel persistence for scheduled tasks.
+- Propagate runtime source metadata so agent-created scheduled tasks can be replayed through the original channel.

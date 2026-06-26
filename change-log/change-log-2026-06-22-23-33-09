@@ -1,0 +1,11 @@
+变更时间：2026-06-22 23:33:09
+
+变更内容：
+- 将发布配置模板从单一 `orange-claw.yaml` 拆分为 `orange-agent.yaml` 和 `orange-gateway.yaml`，以支持 Agent 与 Gateway 分开部署。
+- 将原 `graph-config.yaml` 的 Agent graph `nodes` 配置合并进 `orange-agent.yaml`，Agent 默认 graph 配置不再回退旧 `graph-config.yaml`。
+- Gateway 配置独立为 `orange-gateway.yaml`，并保留 TUI 客户端连接配置，TUI 默认从 Gateway 配置读取 `tui` 小节。
+- 更新 Agent/Gateway/TUI 默认配置发现、共享 logging 配置发现、CLI help 文案和 README 配置说明。
+- 删除旧 `config/templates/orange-claw.yaml` 与 `config/templates/graph-config.yaml` 模板。
+
+验证：
+- `python -m pytest tests/test_agent_config.py tests/test_gateway_config.py tests/test_tui_app.py tests/test_graph_config.py tests/test_logging.py tests/test_cli.py -q` 通过，432 passed。

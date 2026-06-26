@@ -1,0 +1,16 @@
+# 日志配置。
+logging:
+  # 日志文件输出目录，相对项目根目录解析。
+  log_dir: "log"
+
+enabled: true
+host: "ui.example.invalid"
+port: 3000
+gateway_url: "http://gateway.example.invalid:8080"
+default_tenant_id: "default"
+default_user_id: "default"
+default_session_id: "default"
+# 是否让浏览器自动生成并持久化 device-<hex> 用户 ID（存 localStorage，跨刷新/会话复用，
+# 格式与 TUI 一致）。true：忽略 default_user_id，前端自动生成；false：使用 default_user_id。
+auto_generate_user_id: true
+page_title: "Orange Claw Web UI"

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import UTC, datetime
 from typing import Any
 
 from orange_agent.config import AgentConfig
-from orange_agent.experience_memory import _escape_filter_value, _normalize_search_results
+from orange_agent.experience.normalization import (
+    _escape_filter_value,
+    _normalize_search_results,
+)
 from orange_agent.long_term_memory import (
     RECENT_INTERESTS_KEY,
     USER_PREFERENCES_KEY,
@@ -21,6 +23,7 @@ from orange_agent.memory_compression import (
     _invoke_json,
     _new_milvus_int64_id,
 )
+from orange_agent.prompts.memory import render_memory_prediction_prompt
 
 logger = logging.getLogger("orange_agent")
 
@@ -296,32 +299,9 @@ def _prediction_context(long_term: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
 
 def _prediction_prompt(fact: dict[str, Any], context: dict[str, Any], limit: int) -> str:
-    """Build the strict JSON prompt for cautious fact-derived predictions."""
+    """Return centralized cautious prediction prompt text for legacy callers."""
 
-    payload = {
-        "max_predictions": limit,
-        "fact": {
-            "document_id": fact.get("document_id", ""),
-            "topic": fact.get("topic", ""),
-            "title": fact.get("title", ""),
-            "keywords": fact.get("keywords", []),
-            "summary": fact.get("summary", ""),
-            "session_id": fact.get("session_id", ""),
-            "user_id": fact.get("user_id", ""),
-        },
-        "long_term_memory": context,
-    }
-    return (
-        "Return strict JSON only. Generate 0 to "
-        f"{limit} cautious predictions that may help future retrieval. 宁缺毋滥: return an "
-        "empty predictions list unless a prediction is low-risk, reasonable, and directly "
-        "supported by the provided factual memory plus user_preferences or recent_interests. "
-        "Predictions are not facts; never phrase a prediction as confirmed truth, never invent "
-        "private or sensitive attributes, and do not make medical, legal, financial, safety, "
-        "or identity inferences. Each item must include prediction and rationale. Response "
-        'shape: {"predictions":[{"prediction":"...","rationale":"..."}]}. Payload:\n'
-        f"{json.dumps(payload, ensure_ascii=False)}"
-    )
+    return render_memory_prediction_prompt(fact=fact, context=context, limit=limit).text
 
 
 def _prediction_vector_text(prediction: dict[str, str], fact: dict[str, Any]) -> str:

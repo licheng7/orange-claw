@@ -1,0 +1,32 @@
+本次变更：Gateway 修复批次 - 阶段1（第一梯队：S1/S3/S4/D4）。
+
+来源：gateway 评审报告第一梯队，最高优先、最可能酿生产事故的修复。
+
+## S1：Agent SSE 超时 + 超时即 cancel
+问题：gateway 消费 Agent SSE 时 httpx timeout=None（无读超时），Agent 卡住则 stream 永久 hang；且 gateway 超时/断连只关本端连接，不通知 Agent，Agent 继续烧 token。
+修复：
+- config.py 新增 GatewayConfig.agent_stream_read_timeout_seconds（默认 960s，比 Agent 内部 response_timeout 900s 略长做兜底），模板与本地 YAML 加中文注释。
+- agent_client.py stream_agent_events 新增 read_timeout 参数，构造空闲读超时（替代 timeout=None）；新增 _stream_timeout helper。
+- 为零侵入测试 fake，超时通过 functools.partial 在装配处绑定到真实 streamer：factory.create_app 与 conversation worker 构造时，若 streamer 是真实 stream_agent_events 则 partial 绑定 read_timeout，注入的 fake 原样透传，所有调用点保持 (agent_url, payload) 形态。
+- 超时即 cancel（两条消费路径）：
+  - WebSocket：handler 的 stream 异常分支新增 _cancel_agent_after_stream_failure，best-effort 调 agent_canceler 通知 Agent 停（仅在 chat_turn_accepted 时，避免早期校验错误时 agent_payload 未定义）。
+  - Kafka worker：_execute_command 异常分支新增 _cancel_agent_after_stream_failure（复用已有 _agent_canceler/_agent_cancel_payload，best-effort 不抛）。
+- 多节点前提（部署须知）：跨 Agent 节点 cancel 依赖 agent.cancel_bus.enabled=true + Redis（默认 false）。不开则多节点下 cancel 可能打到非执行副本而失效。代码不强依赖。
+
+## S3：lease 续租失败立即停止 execution
+问题：_renew_lease_until_stopped 续租失败仅 warning，execution 继续；若另一 worker 已抢占 lease，会两 worker 并发改同一 Mongo 状态。
+修复：续租返回 False 时，cancel 本回合 execution task（self._active_tasks[message_id]），触发既有 CancelledError → 审计 canceled 路径，并停止续租循环。
+
+## S4：execution task 异常不再静默吞
+问题：_execute_command 仅捕获 (AgentStreamError, RuntimeError, ValueError)，其它异常（KeyError、Kafka/Mongo 错误等）逃逸到 done_callback 仅记日志，消息卡 running 直到 recovery 扫描才动。
+修复：将该 except 收窄子句改为 except Exception（CancelledError 仍由前一分支处理、不被吞），任何执行失败都发 EVENT_AGENT_ERROR + 落审计 terminal error，不再静默挂起。移除不再使用的 AgentStreamError import。
+
+## D4：合并重复 RedisConfig
+问题：SchedulerNotificationRedisConfig 在 config.py（password: SecretStr）与 scheduler_config.py（password: str）重复定义且类型不一致；消费方 scheduler_notifications.py / scheduling/store.py 均调用 .password.get_secret_value()，故 SecretStr 才正确，str 版本是潜在 bug。
+修复：scheduler_config.py 删除本地 SchedulerNotificationRedisConfig 与 SchedulerNotificationConfig，改从 config.py import 规范定义（SecretStr）。两 worker 入口加载验证通过。
+
+## 测试
+- 新增 tests/test_gateway.py::test_websocket_stream_failure_cancels_agent_run（S1：流失败触发 cancel）。
+- 新增 tests/test_conversation_worker.py::test_lease_renew_failure_cancels_execution_task（S3）。
+- 新增 tests/test_conversation_worker.py::test_execution_unexpected_exception_emits_error_not_silent_hang（S4：KeyError 也产出 chat.error）。
+- 阶段1相关测试集 220 passed，ruff orange-gateway/ 干净。

@@ -1,0 +1,46 @@
+本次变更：续处理上下文组装审查的剩余两项（N2 跨片段去重、N3 query_rewrite 重复渲染优化）。
+
+背景：
+承接 change-log-2026-06-25-20-39-50 的上下文组装审查，本次实现先前仅记录、未处理的两个后续项。
+
+N2：意图召回结果跨片段去重
+- 问题：同一事实可能同时出现在 short_term_memory_summary、user_long_term_memory 与
+  intent_memory_recall 三块中，组装层不做跨块去重，导致同一信息以不同来源标签重复注入。
+- 修复（message_context_compose_node.py）：
+  - `_compose_context` 在过滤召回结果后，新增调用
+    `_dedupe_recall_against_context(recall, short_term_summary, long_term_memory)`。
+  - 新增 `_dedupe_recall_against_context`：移除 results 中其叶子文本已出现在短期摘要或
+    长期记忆中的项；某召回条目的 results 被全部去重后整条丢弃；仅靠 sub_intent 命中
+    （无 per-result 文本）的条目保持不变。
+  - 新增 `_normalized_context_texts` / `_collect_normalized_texts` / `_result_text_seen`
+    / `_normalized_text`：递归收集上下文块的归一化（去空白、小写）叶子文本指纹用于比较。
+  - 新增常量 `_DEDUP_MIN_FINGERPRINT_CHARS = 4`：指纹长度下限，避免短枚举/标签
+    （如 "fact"、姓名等）造成误删实质召回文本。
+  - 去重仅作用于召回片段，不改动权威的短期/长期记忆块。
+
+N3：query_rewrite 预算估算重复渲染优化
+- 问题：`_kept_old_short_turns` 贪心裁剪循环对每个旧轮调用 `_fits_prompt`，每次都
+  `render_query_rewrite_prompt` 整模板渲染，旧轮多时为 O(n) 次全量渲染。
+- 修复（query_rewrite_node.py）：
+  - 新增 `_prompt_length`：利用 scaffold 把 memory_context 原样嵌入的特性，按
+    user_input 计算一次“固定开销”（用占位符测得模板长度）并缓存，之后只用
+    `开销 + len(memory_section)` 估算长度，结果与实际渲染长度逐字符相等。
+  - `_fits_prompt` 与 `_bounded_compressed_memory` 改用 `_prompt_length`，去除循环内
+    重复整模板渲染，行为（裁剪结果）保持不变。
+  - 构造函数新增 `_prompt_overhead_input` / `_prompt_overhead_chars` 缓存字段；
+    user_input 变化时自动失效重算。
+
+测试覆盖：
+- tests/test_message_context_compose_node.py：
+  - 新增「召回结果命中长期记忆即去重」「召回 results 全部重复则整条丢弃」用例；
+  - 原全字段组装用例的召回 fact 文本改为与长期记忆不重叠，避免被 N2 去重，保持验证
+    所有 section 共存的初衷。
+- tests/test_query_rewrite_node.py：
+  - 新增参数化用例验证 `_prompt_length` 与实际 `_prompt_scaffold` 渲染长度逐字符相等；
+  - 新增用例验证 user_input 切换时缓存开销自动重算。
+
+验证：
+- python -m pytest 针对受影响文件全部通过（compose 16、query_rewrite 21、相关 graph/
+  service/attachment 56 例）；ruff check 受影响文件全部通过。
+- 仓库快照中与本次无关的预存在失败（长驻后台 worker 轮询、deno 沙箱、中英文 prompt
+  断言不匹配等）保持不变，非本次引入。

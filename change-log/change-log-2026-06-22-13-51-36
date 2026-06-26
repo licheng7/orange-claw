@@ -1,0 +1,8 @@
+生产稳定性整改：
+
+1. 将 pyproject.toml 从手写 packages 列表改为 setuptools 自动发现，避免新增子包后发布包漏模块。
+2. 收敛 Agent successful turn 记忆副作用语义：memory.post_turn_jobs.enabled=true 时只创建 durable turn/jobs，失败或关闭时才走本地进程内 fallback。
+3. 从默认 durable post-turn job 列表移除 no-op memory_prediction 标记任务，并保留 legacy executor 兼容已存在的旧任务。
+4. 为 durable post-turn job store 增加 queue_stats 诊断能力，暴露 pending/retrying/running/succeeded/dead_letter 数量和最老待处理年龄。
+5. 为 Gateway conversation worker 增加 max_actor_count 和 actor_queue_size 容量边界，超限时明确发送 chat.error 拒绝新入站消息。
+6. 更新配置模板注释与聚焦测试，覆盖包发现、durable post-turn 开关语义、job 统计和 conversation actor 容量拒绝。
