@@ -1,12 +1,11 @@
-"""Mandatory system-constraint source loaded during long-term memory loading.
+"""Mandatory system-constraint source for the user resident memory node.
 
 The repository file ``config/ORANGE-AGENT.md`` (pointed to by ``agent.memory.source_path``)
 holds system-level behavior constraints — reply style, workspace permission/escape
 guards, scheduled-task rules, output language, and the security rule that the model must
 never reveal its underlying model. These constraints must reach the model on every turn
-as the highest-priority instruction, so they are loaded here (in the long-term memory
-loading package) and injected by the always-run message-context composer rather than left
-to any route-gated node.
+as the highest-priority instruction, so the user resident memory node loads them before
+the route gate and the always-run message-context composer injects them.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ def _candidate_paths(source_path: str) -> list[Path]:
     raw = Path(source_path)
     if raw.is_absolute():
         return [raw]
-    # parents: [0]=long_term_memory_load [1]=nodes [2]=graph [3]=orange_agent
+    # parents: [0]=user_resident_memory [1]=nodes [2]=graph [3]=orange_agent
     # [4]=src [5]=orange-agent [6]=repo root
     repo_root = Path(__file__).resolve().parents[6]
     candidates = [repo_root / raw]

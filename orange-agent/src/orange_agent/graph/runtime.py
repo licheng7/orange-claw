@@ -47,7 +47,6 @@ from orange_agent.graph.nodes.intent_memory_recall import IntentMemoryRecallNode
 from orange_agent.graph.nodes.intent_split import IntentSplitNode
 from orange_agent.graph.nodes.long_term_memory_load import (
     LongTermMemoryLoadNode,
-    load_system_constraint_text,
 )
 from orange_agent.graph.nodes.memory_route_gate import (
     MEMORY_ROUTE_RESULT_STATE_KEY,
@@ -62,6 +61,9 @@ from orange_agent.graph.nodes.query_rewrite import (
     QueryRewriteNode,
 )
 from orange_agent.graph.nodes.short_term_memory_load import ShortTermMemoryLoadNode
+from orange_agent.graph.nodes.user_resident_memory import (
+    UserResidentMemoryNode,
+)
 
 logger = logging.getLogger("orange_agent")
 
@@ -69,6 +71,7 @@ GRAPH_NODE_START_EVENT_NAME = "orange_graph_node_start"
 GRAPH_NODE_START_KIND = "graph_node_start"
 GRAPH_NODE_START_MESSAGES = {
     "compliance_review": "正在进行输入合规性校验",
+    "user_resident_memory": "正在加载用户常驻记忆",
     "attachment_parse": "正在解析附件内容",
     "short_term_memory_load": "正在提取短期记忆",
     "long_term_memory_load": "正在组装用户长期记忆",
@@ -100,6 +103,7 @@ class OrangeGraphState(TypedDict, total=False):
     session_id: str
     compliance_allowed: bool
     blocked_response: str
+    system_constraints: str
     attachment_parse_result: list[dict[str, Any]]
     attachment_parse_complete: bool
     short_term_memory: dict[str, Any]
@@ -137,6 +141,7 @@ class OrangeGraphRuntime:
         graph: Any,
         deepagents_runtime: Any,
         compliance_node: ComplianceReviewNode,
+        user_resident_memory_node: UserResidentMemoryNode,
         attachment_parse_node: AttachmentParseNode,
         short_term_memory_load_node: ShortTermMemoryLoadNode,
         long_term_memory_load_node: LongTermMemoryLoadNode,
@@ -154,6 +159,7 @@ class OrangeGraphRuntime:
         self.graph = graph
         self.deepagents_runtime = deepagents_runtime
         self.compliance_node = compliance_node
+        self.user_resident_memory_node = user_resident_memory_node
         self.attachment_parse_node = attachment_parse_node
         self.short_term_memory_load_node = short_term_memory_load_node
         self.long_term_memory_load_node = long_term_memory_load_node
@@ -293,6 +299,15 @@ class OrangeGraphRuntime:
                 yield event
             return
 
+        yield _graph_node_start_event("user_resident_memory")
+        resident_update = await _execute_graph_node(
+            "user_resident_memory",
+            self.user_resident_memory_node,
+            graph_state,
+            node_configs.user_resident_memory,
+        )
+        graph_state.update(resident_update)
+
         yield _graph_node_start_event("memory_route_gate")
         route_update = await _execute_graph_node(
             "memory_route_gate",
@@ -390,7 +405,7 @@ def _route_after_compliance(state: OrangeGraphState) -> str:
     """Select the next graph node after compliance review."""
 
     if state.get("compliance_allowed", True):
-        return "memory_route_gate"
+        return "user_resident_memory"
     return "blocked_response"
 
 
@@ -445,10 +460,11 @@ def _route_execution_nodes(state: OrangeGraphState) -> list[str]:
             ]
         )
     elif route_mode == "fast_path":
-        # fast_path intentionally skips every memory-flow node; only an attachment
-        # (already appended above when present) needs parsing. Kept explicit so the
-        # skip is a visible rule with its own test anchor, not an accidental fallthrough.
-        pass
+        # fast_path skips the expensive recall nodes (long_term, query_rewrite,
+        # intent_split, intent_memory_recall) but still loads short-term memory: recent
+        # turns are near-free (tens of ms) and indispensable for in-session context such
+        # as a name the user just assigned, so dropping them silently breaks continuity.
+        nodes.append("short_term_memory_load")
     elif route_mode == "clarify":
         nodes = []
     state["_skipped_graph_nodes"] = [
@@ -1315,16 +1331,13 @@ def build_orange_graph_runtime(
         "message_context_compose",
         MessageContextComposeNodeConfig(),
     )
-    # Load the mandatory system constraints (config/ORANGE-AGENT.md) once at build time
-    # so the always-run composer can inject them on every turn, independent of route.
-    system_constraint_text = (
-        load_system_constraint_text(agent_config.memory.source_path)
-        if agent_config is not None
-        else ""
-    )
     message_context_compose_node = MessageContextComposeNode(
         message_context_compose_config,
-        system_constraints=system_constraint_text,
+    )
+    # User resident memory node loads the mandatory system constraints
+    # (config/ORANGE-AGENT.md) every turn before the route gate, into graph state.
+    user_resident_memory_node = UserResidentMemoryNode(
+        agent_config.memory.source_path if agent_config is not None else ""
     )
     deepagents_config = getattr(
         graph_config.nodes,
@@ -1356,6 +1369,14 @@ def build_orange_graph_runtime(
             "compliance_review",
             compliance_node,
             graph_config.nodes.compliance_review,
+        ),
+    )
+    graph.add_node(
+        "user_resident_memory",
+        _wrap_graph_node(
+            "user_resident_memory",
+            user_resident_memory_node,
+            graph_config.nodes.user_resident_memory,
         ),
     )
     graph.add_node(
@@ -1443,10 +1464,11 @@ def build_orange_graph_runtime(
         "compliance_review",
         _route_after_compliance,
         {
-            "memory_route_gate": "memory_route_gate",
+            "user_resident_memory": "user_resident_memory",
             "blocked_response": "blocked_response",
         },
     )
+    graph.add_edge("user_resident_memory", "memory_route_gate")
     graph.add_conditional_edges(
         "memory_route_gate",
         _route_after_memory_gate,
@@ -1526,6 +1548,7 @@ def build_orange_graph_runtime(
         graph=compiled_graph,
         deepagents_runtime=deepagents_runtime,
         compliance_node=compliance_node,
+        user_resident_memory_node=user_resident_memory_node,
         attachment_parse_node=attachment_parse_node,
         short_term_memory_load_node=short_term_memory_load_node,
         long_term_memory_load_node=long_term_memory_load_node,

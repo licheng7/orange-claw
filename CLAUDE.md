@@ -71,16 +71,16 @@ TUI/Web UI/channel → **Gateway** (validates user/session/attachments, writes a
 
 ### Agent outer graph
 
-Built in `orange_agent/graph/runtime.py::build_orange_graph_runtime` (nodes live under `orange_agent/graph/nodes/<node>/`). `compliance_review` runs first, then `memory_route_gate` classifies a route mode and decides which optional memory-flow nodes execute (and in what order) via conditional edges:
+Built in `orange_agent/graph/runtime.py::build_orange_graph_runtime` (nodes live under `orange_agent/graph/nodes/<node>/`). `compliance_review` runs first, then `user_resident_memory` loads always-resident user memory (the mandatory `config/ORANGE-AGENT.md` system constraints, via `agent.memory.source_path`) into graph state, then `memory_route_gate` classifies a route mode and decides which optional memory-flow nodes execute (and in what order) via conditional edges:
 
 ```
-compliance_review → memory_route_gate
+compliance_review → user_resident_memory → memory_route_gate
   → [ attachment_parse → short_term_memory_load → long_term_memory_load
       → query_rewrite → intent_split → intent_memory_recall ]
   → message_context_compose → deepagents → END
 ```
 
-The bracketed nodes are conditional on the route mode (see `_route_execution_nodes`): `full_recall` runs them all; `rewrite_only` runs only `short_term_memory_load` + `query_rewrite`; `fast_path` skips the memory nodes; `clarify` skips all and may branch to `clarification_interrupt`. **`attachment_parse` runs only when the turn carries an attachment** (it is always included in `full_recall`, and added to other modes only if an attachment is present) — note this means `memory_route_gate` runs *before* `attachment_parse`, not after.
+`user_resident_memory` runs **unconditionally before the route gate** (no LLM, cached file read) so the mandatory constraints reach every turn regardless of route mode; `message_context_compose` injects them as the highest-priority system message (read from the `system_constraints` state key, never trimmed). The bracketed nodes are conditional on the route mode (see `_route_execution_nodes`): `full_recall` runs them all; `rewrite_only` runs only `short_term_memory_load` + `query_rewrite`; `fast_path` runs only `short_term_memory_load` (recent-turn context is near-free and indispensable) and skips the expensive recall nodes (`long_term_memory_load`, `query_rewrite`, `intent_split`, `intent_memory_recall`); `clarify` skips all and may branch to `clarification_interrupt`. **`attachment_parse` runs only when the turn carries an attachment** (it is always included in `full_recall`, and added to other modes only if an attachment is present) — note this means `memory_route_gate` runs *before* `attachment_parse`, not after.
 
 `compliance_review` can branch to `blocked_response`; clarification can branch to `clarification_interrupt`. **Disabled/skipped nodes return empty/fallback results but the graph topology stays stable** — keep this invariant when editing nodes. `build_agent` in `agent.py` assembles the chat model, tools, middleware, and SubAgents, then hands off to the graph runtime.
 

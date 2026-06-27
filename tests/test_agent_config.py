@@ -90,7 +90,7 @@ api_keys:
     assert config.model == "fake-model"
     assert config.reasoning_effort is None
     assert config.expose_thinking
-    assert not config.expose_reasoning
+    assert config.expose_reasoning
     assert not config.memory.enabled
     assert not config.memory.experience.enabled
     assert config.memory.experience.extraction_history_turns == 5
@@ -1229,7 +1229,7 @@ def test_default_config_documents_expose_thinking() -> None:
 
     assert "expose_thinking: true" in text
     assert "不会暴露模型原始思考过程" in text
-    assert "expose_reasoning: false" in text
+    assert "expose_reasoning: true" in text
 
 
 def test_default_config_documents_deepagents_event_debug() -> None:

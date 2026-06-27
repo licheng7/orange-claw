@@ -1032,11 +1032,21 @@ def test_agent_chat_stream_emits_tool_trace_and_records_tool_calls() -> None:
     events = _sse_events(response.text)
     assert (
         "trace",
-        {"session_id": "abc", "kind": "tool_start", "message": "正在调用工具: lookup"},
+        {
+            "session_id": "abc",
+            "kind": "tool_start",
+            "message": "正在调用工具: lookup",
+            "group": "tool:tool-run-1",
+        },
     ) in events
     assert (
         "trace",
-        {"session_id": "abc", "kind": "tool_end", "message": "工具完成: lookup"},
+        {
+            "session_id": "abc",
+            "kind": "tool_end",
+            "message": "工具完成: lookup",
+            "group": "tool:tool-run-1",
+        },
     ) in events
     assert {"session_id": "abc", "content": "Hel"} in _event_payloads(response.text, "delta")
     assert {"session_id": "abc", "content": "lo"} in _event_payloads(response.text, "delta")
@@ -1052,6 +1062,42 @@ def test_agent_chat_stream_emits_tool_trace_and_records_tool_calls() -> None:
         }
     ]
 
+
+def test_agent_chat_stream_emits_heartbeat_trace_for_active_step_during_idle() -> None:
+    """Idle waits emit a heartbeat trace decorating the active step with elapsed time.
+
+    A tool starts, then the runtime stalls. With a sub-stall heartbeat interval a
+    keep-alive trace fires under the tool's group so the client refreshes that line
+    in place (showing 已等待 seconds) instead of appearing frozen.
+    """
+
+    agent = _agent(
+        HangingAfterToolStartRuntime(),
+        runtime={
+            "first_token_timeout_seconds": 1.0,
+            "response_timeout_seconds": 2.0,
+            "deepagents_wait_debug_interval_seconds": 0.01,
+        },
+    )
+    client = TestClient(create_app(agent=agent))
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
+    )
+
+    assert response.status_code == 200
+    heartbeats = [
+        payload
+        for payload in _event_payloads(response.text, "trace")
+        if payload.get("kind") == "heartbeat"
+    ]
+    assert heartbeats, "expected at least one heartbeat trace during the idle stall"
+    # Heartbeat reuses the active tool step's group and appends elapsed seconds.
+    assert all(payload.get("group") == "tool:tool-run-1" for payload in heartbeats)
+    assert any("已等待" in str(payload.get("message", "")) for payload in heartbeats)
+    # The stalled answer still streams once the runtime resumes.
+    assert {"session_id": "abc", "content": "late"} in _event_payloads(response.text, "delta")
 
 
 def test_agent_chat_stream_emits_safe_memory_search_trace_without_delta_leak() -> None:
@@ -1076,6 +1122,7 @@ def test_agent_chat_stream_emits_safe_memory_search_trace_without_delta_leak() -
             "session_id": "abc",
             "kind": "tool_start",
             "message": "正在检索历史记忆...",
+            "group": "tool:memory-run-1",
         },
     ) in events
     assert (
@@ -1084,6 +1131,7 @@ def test_agent_chat_stream_emits_safe_memory_search_trace_without_delta_leak() -
             "session_id": "abc",
             "kind": "tool_end",
             "message": "历史记忆检索完成，找到 2 条相关记忆",
+            "group": "tool:memory-run-1",
         },
     ) in events
     assert {"session_id": "abc", "content": "done"} in _event_payloads(
@@ -1125,6 +1173,7 @@ def test_agent_chat_stream_emits_safe_memory_manager_trace_without_delta_leak() 
             "session_id": "abc",
             "kind": "tool_start",
             "message": "正在查看长期记忆...",
+            "group": "tool:memory-manager-run-1",
         },
     ) in events
     assert (
@@ -1133,6 +1182,7 @@ def test_agent_chat_stream_emits_safe_memory_manager_trace_without_delta_leak() 
             "session_id": "abc",
             "kind": "tool_end",
             "message": "长期记忆查看完成，返回 3 条记忆",
+            "group": "tool:memory-manager-run-1",
         },
     ) in events
     delta_text = "".join(
@@ -1708,8 +1758,13 @@ def test_agent_chat_stream_correction_keeps_short_history_but_drops_unrelated_lo
 
 
 
-def test_agent_chat_stream_suppresses_graph_node_start_traces() -> None:
-    """Internal outer-graph node-start steps are not surfaced as user-facing traces."""
+def test_agent_chat_stream_surfaces_graph_node_start_traces() -> None:
+    """Outer-graph node-start steps are surfaced as user-facing traces.
+
+    Regression: these were previously suppressed, leaving slow pre-deepagents
+    stages (e.g. memory_route_gate) silent. They now stream under the shared
+    ``graph_node`` group so the client collapses them onto one updating line.
+    """
 
     deepagents_runtime = RecordingRuntime()
     queue = ContextQueue()
@@ -1736,8 +1791,16 @@ def test_agent_chat_stream_suppresses_graph_node_start_traces() -> None:
     )
 
     assert response.status_code == 200
-    trace_kinds = {payload.get("kind") for payload in _event_payloads(response.text, "trace")}
-    assert "graph_node_start" not in trace_kinds
+    trace_payloads = _event_payloads(response.text, "trace")
+    trace_kinds = {payload.get("kind") for payload in trace_payloads}
+    assert "graph_node_start" in trace_kinds
+    # All node-start traces share the collapsing group key.
+    node_groups = {
+        payload.get("group")
+        for payload in trace_payloads
+        if payload.get("kind") == "graph_node_start"
+    }
+    assert node_groups == {"graph_node"}
     assert {"session_id": "abc", "content": "ok"} in _event_payloads(response.text, "delta")
     assert deepagents_runtime.inputs[0]["input"]["messages"][-1] == {
         "role": "user",
@@ -1776,6 +1839,7 @@ def test_agent_chat_stream_logs_graph_node_lifecycle_by_default(
     messages = [record.getMessage() for record in caplog.records]
     expected_nodes = [
         "compliance_review",
+        "user_resident_memory",
         "memory_route_gate",
         "attachment_parse",
         "short_term_memory_load",
@@ -1839,6 +1903,7 @@ def test_agent_chat_stream_logs_graph_node_lifecycle_when_debug_enabled(
     messages = [record.getMessage() for record in caplog.records]
     expected_nodes = [
         "compliance_review",
+        "user_resident_memory",
         "memory_route_gate",
         "attachment_parse",
         "short_term_memory_load",
@@ -2351,9 +2416,9 @@ def test_agent_chat_stream_blocks_disallowed_input_before_deepagents() -> None:
         "delta",
     )
     assert {"session_id": "abc"} in _event_payloads(response.text, "done")
-    # Internal graph node-start steps (compliance/blocked_response) are no longer
-    # surfaced as user-facing traces; only the blocked answer reaches the client.
-    assert _trace_messages(response.text) == []
+    # Graph node-start steps (compliance / blocked_response) are surfaced as
+    # user-facing traces so the blocked path is not silent.
+    assert _trace_messages(response.text) == ["正在进行输入合规性校验", "正在生成合规拦截回复"]
     assert deepagents_runtime.inputs == []
     assert short_term_node.calls == []
     assert query_rewrite_node.calls == []

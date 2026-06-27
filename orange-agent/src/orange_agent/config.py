@@ -189,6 +189,7 @@ class ExperienceMemoryConfig(BaseModel):
     similarity_threshold: float = Field(default=0.78, ge=0, le=1)
     retry_max_lessons: int = Field(default=3, ge=1)
     retry_max_lesson_tokens: int = Field(default=20_000, ge=1)
+    tool_failure_injection_enabled: bool = False
 
     @field_validator("collection")
     @classmethod
@@ -878,6 +879,16 @@ class NodeExecutionGuardConfig(BaseModel):
     retry_attempts: int = Field(default=1, ge=0)
 
 
+class UserResidentMemoryNodeConfig(NodeExecutionGuardConfig):
+    """User resident memory node settings.
+
+    Runs unconditionally after compliance review and before the route gate to load the
+    mandatory system constraints (config/ORANGE-AGENT.md) into graph state every turn.
+    """
+
+    enabled: bool = True
+
+
 class ComplianceReviewNodeConfig(NodeExecutionGuardConfig):
     """LLM-backed compliance review node settings for user input routing."""
 
@@ -1114,7 +1125,8 @@ class MemoryRouteGateNodeConfig(NodeExecutionGuardConfig):
     api_key: SecretStr | None = None
     context_window: int = Field(default=4096, gt=0)
     model_timeout_seconds: float = Field(default=30.0, gt=0)
-    clarify_on_low_confidence: bool = True
+    model_max_retries: int = Field(default=1, ge=0)
+    low_confidence_fast_path: bool = True
     min_route_confidence: float = Field(default=0.35, ge=0.0, le=1.0)
 
     @field_validator("deep_reasoning_mode", mode="before")
@@ -1282,6 +1294,9 @@ class GraphNodesConfig(BaseModel):
     compliance_review: ComplianceReviewNodeConfig = Field(
         default_factory=ComplianceReviewNodeConfig
     )
+    user_resident_memory: UserResidentMemoryNodeConfig = Field(
+        default_factory=UserResidentMemoryNodeConfig
+    )
     attachment_parse: AttachmentParseNodeConfig = Field(default_factory=AttachmentParseNodeConfig)
     short_term_memory_load: ShortTermMemoryLoadNodeConfig = Field(
         default_factory=ShortTermMemoryLoadNodeConfig
@@ -1345,11 +1360,11 @@ class AgentConfig(BaseModel):
         description="Expose sanitized planning and progress trace events, not raw reasoning.",
     )
     expose_reasoning: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Stream the model's native reasoning_content as chat.reasoning events. "
-            "Independent of expose_thinking (sanitized progress); default False keeps "
-            "raw reasoning hidden."
+            "Independent of expose_thinking (sanitized progress); default True exposes "
+            "the model's raw reasoning to channels."
         ),
     )
     memory: AgentMemoryConfig = Field(default_factory=AgentMemoryConfig)
@@ -1482,6 +1497,7 @@ def load_agent_config(
 
     for field_name in (
         "expose_thinking",
+        "expose_reasoning",
         "memory",
         "checkpoint",
         "runtime",

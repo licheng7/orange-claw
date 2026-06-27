@@ -131,7 +131,7 @@ agent:
   memory:
     # 是否启用长期记忆与相关记忆持久化能力。
     enabled: true
-    # 系统级强制约束文件路径，默认使用仓库内本地文件 config/ORANGE-AGENT.md（不是 /memories/... 虚拟路径）。该文件在长记忆加载模块中被读取（带缓存），并由始终运行的 message_context_compose 节点在每一轮对话最前面注入为最高优先级"系统级强制约束"system 消息，不受 route 模式（fast_path/full_recall 等）、memory.enabled 或上下文裁剪影响；相对路径支持 config/ → config/templates/ 回退。文件缺失或为空时只记 WARNING 不阻断（该轮约束为空）。
+    # 系统级强制约束文件路径，默认使用仓库内本地文件 config/ORANGE-AGENT.md（不是 /memories/... 虚拟路径）。由【用户常驻记忆节点 user_resident_memory】（compliance_review 之后、memory_route_gate 之前，无条件每轮执行）读取（带缓存）写入图状态，再由始终运行的 message_context_compose 节点在每一轮对话最前面注入为最高优先级"系统级强制约束"system 消息，不受 route 模式（fast_path/full_recall 等）、memory.enabled 或上下文裁剪影响；相对路径支持 config/ → config/templates/ 回退。文件缺失或为空时只记 WARNING 不阻断（该轮约束为空）。
     source_path: "config/ORANGE-AGENT.md"
     # 记忆命名空间前缀，用于隔离不同 agent 的记忆数据。
     namespace_prefix: "orange-agent"
@@ -139,10 +139,10 @@ agent:
     short_term:
       # 是否启用短期记忆队列。 
       enabled: true
-      # 最近对话轮次保留数量，超过后进入待压缩队列；最小值为 1。
-      recent_turn_limit: 10
-      # 待压缩队列最多保留的轮次数量。
-      pending_compression_limit: 10
+      # 最近对话轮次保留数量，超过后进入待压缩队列；最小值为 1。短期记忆加载时按本上限读取 recent_turns。
+      recent_turn_limit: 5
+      # 待压缩队列最多保留的轮次数量。短期记忆加载时按本上限读取 pending_turns，达到该值即触发压缩。
+      pending_compression_limit: 5
       # 单条对话轮次写入 Redis 前的近似 token 上限，最小值为 1；超过后会先压缩工具输出，再尝试 LLM 整轮摘要，失败时确定性截断并标记。
       single_turn_token_limit: 5000
       # 工具输出写入短期记忆前的最大保留行数，最小值为 1；超过后保留前 floor(X/2) 行和后 ceil(X/2) 行，中间插入 "[... ...]"；也用于入队前超大 turn 的工具输出再压缩。
@@ -181,6 +181,12 @@ agent:
       retry_max_lessons: 3
       # 失败重试上下文中单条经验教训渲染后的近似 token 上限，最小值为 1；存在超长经验时会额外调用 LLM 做强相关筛选与压缩，压缩失败时丢弃超长经验。
       retry_max_lesson_tokens: 20000
+      # 是否启用“运行内工具失败”的经验注入 middleware（ToolFailureExperienceMiddleware）。
+      # true 时：当某次工具调用返回 error 状态的 ToolMessage（被 LangChain 回灌给模型、不冒泡为整轮异常）时，
+      # 在 awrap_tool_call 中确定性召回相似历史经验并追加为指引，使模型可在本轮内自我纠正。
+      # 这与 service 层 except 的整轮重试兜底互补、覆盖不相交的错误类别。需 enabled 与 milvus.enabled 同时为 true 才生效。
+      # false（默认）：完全不挂载该 middleware，工具失败结果原样返回，行为与历史一致。
+      tool_failure_injection_enabled: false
     # 当前 session 的结构化近期 profile 记忆配置，按 user_id + session_id 独立保存兴趣、爱好、近期活动和目标。
     recent_profile:
       # 是否启用近期 profile 抽取与 MongoDB 写入；true 表示每个成功回合后异步抽取，false 表示不抽取也不在上下文中加载；不能为空或 null。
@@ -428,6 +434,14 @@ nodes:
     sensitive_words: []
     # 节点1因敏感词或 LLM 审核不通过而阻断时返回给用户的文案；不能为空或 null。
     blocked_response: "orange无法回复这个问题"
+  # 节点1.5：用户常驻记忆节点，位于合规审核之后、记忆路由门控之前，无条件每轮执行；负责把 agent.memory.source_path 指向的 config/ORANGE-AGENT.md 系统级强制约束读入图状态，供 message_context_compose 每轮注入。本节点不调用 LLM，仅做带缓存的文件读取。
+  user_resident_memory:
+    # 是否启用节点1.5；true 表示每轮加载常驻约束并写入图状态，false 表示跳过加载（该轮约束为空，等价于不注入）；不能为空或 null。
+    enabled: true
+    # 节点1.5单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试。
+    timeout_seconds: 120
+    # 节点1.5失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
+    retry_attempts: 1
   # 节点2：附件解析节点，位于合规审核之后、短期记忆加载之前；合规阻断时不会读取或解析附件内容。
   attachment_parse:
     # 是否启用节点2；true 表示解析已落盘的上传附件并写入 attachment_parse_result，false 表示跳过解析且不修改附件解析状态；不能为空或 null。
@@ -506,9 +520,9 @@ nodes:
     model_timeout_seconds: 30
     # 节点5分类模型 HTTP 调用自身的重试次数（传入 OpenAI 客户端 max_retries）；必须大于等于 0，0 表示一次失败即放弃并回退确定性规则降级，1（默认）表示失败后再试一次以缓解偶发 ReadTimeout 抖动。区别于上方 retry_attempts（整节点外层守卫的重试）。
     model_max_retries: 1
-    # 节点5是否在模型分类置信度不足时改为追问澄清；true 表示模型给出 mode 但 confidence 低于 min_route_confidence 时升级为 clarify（中断并向用户追问）；false 表示忽略置信度、按模型给的 mode 执行。模型调用失败/输出非法 JSON 仍走确定性规则降级，不受此开关影响。
-    clarify_on_low_confidence: true
-    # 节点5触发低置信追问的置信度阈值，取值 0.0-1.0；仅在 clarify_on_low_confidence 为 true 时生效；模型返回的非 clarify mode 其 confidence 低于该值时升级为 clarify。设为 0 表示永不因低置信追问（等同关闭）。
+    # 节点5当模型分类置信度不足时是否退到 fast_path；true 表示模型给出非 clarify mode 但 confidence 低于 min_route_confidence 时降级为 fast_path（fast_path 仍会加载短期记忆，必要时身份护栏可再上调），不打断用户；false 表示忽略置信度、按模型给的 mode 执行。注意：低“路由置信度”只代表分类器拿不准走哪个记忆 mode，不等于用户意图有歧义，故不应据此追问用户。模型显式返回 mode=clarify（输入本身有歧义）仍会追问，不受此开关影响；模型调用失败/输出非法 JSON 仍走确定性规则降级。
+    low_confidence_fast_path: true
+    # 节点5判定低置信的置信度阈值，取值 0.0-1.0；仅在 low_confidence_fast_path 为 true 时生效；模型返回的非 clarify mode 其 confidence 低于该值时降级为 fast_path。设为 0 表示永不因低置信降级（等同关闭）。
     min_route_confidence: 0.35
   # 节点6：Query Rewrite 节点，位于记忆路由判断之后、意图拆分之前；结果只写入 LangGraph State，不改变后续节点输入。
   query_rewrite:

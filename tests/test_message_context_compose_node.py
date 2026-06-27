@@ -28,6 +28,7 @@ from orange_agent.graph.nodes.message_context_compose.renderers import (
 )
 from orange_agent.graph.nodes.query_rewrite import QUERY_REWRITE_STATE_KEY
 from orange_agent.graph.nodes.short_term_memory_load import SHORT_TERM_MEMORY_STATE_KEY
+from orange_agent.graph.nodes.user_resident_memory import SYSTEM_CONSTRAINTS_STATE_KEY
 
 
 def _system_text(messages: list) -> str:
@@ -914,11 +915,17 @@ async def test_message_context_compose_injects_mandatory_constraints_every_turn(
 
     node = MessageContextComposeNode(
         MessageContextComposeNodeConfig(render_mode="natural_language"),
-        system_constraints=_CONSTRAINTS,
     )
     messages = [{"role": "user", "content": "你好"}]
 
-    result = await node({"messages": messages, "user_id": "u", "session_id": "s"})
+    result = await node(
+        {
+            "messages": messages,
+            "user_id": "u",
+            "session_id": "s",
+            SYSTEM_CONSTRAINTS_STATE_KEY: _CONSTRAINTS,
+        }
+    )
 
     out = result["messages"]
     assert out[0]["role"] == "system"
@@ -933,12 +940,12 @@ async def test_message_context_compose_constraints_lead_before_background_block(
 
     node = MessageContextComposeNode(
         MessageContextComposeNodeConfig(render_mode="natural_language"),
-        system_constraints=_CONSTRAINTS,
     )
     state = {
         "messages": [{"role": "user", "content": "继续"}],
         "user_id": "u",
         "session_id": "s",
+        SYSTEM_CONSTRAINTS_STATE_KEY: _CONSTRAINTS,
         USER_LONG_TERM_MEMORY_STATE_KEY: {
             "user_identity": [{"assistant_name": "小橘子", "user_name": "李雷"}],
             "user_preferences": [{"text": "concise"}],
@@ -961,11 +968,12 @@ async def test_message_context_compose_injects_constraints_in_json_mode() -> Non
 
     node = MessageContextComposeNode(
         MessageContextComposeNodeConfig(render_mode="json"),
-        system_constraints=_CONSTRAINTS,
     )
     messages = [{"role": "user", "content": "hello"}]
 
-    out = (await node({"messages": messages}))["messages"]
+    out = (await node({"messages": messages, SYSTEM_CONSTRAINTS_STATE_KEY: _CONSTRAINTS}))[
+        "messages"
+    ]
 
     assert out[0]["role"] == "system"
     assert out[0]["content"].startswith("# 系统级强制约束")

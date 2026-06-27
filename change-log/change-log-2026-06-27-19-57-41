@@ -1,0 +1,46 @@
+# 变更记录 2026-06-27-19-57-41
+
+## 背景
+
+`config/ORANGE-AGENT.md`（系统级强制约束）此前有两个加载时机，都不理想：
+- 图构建时 `runtime.py` 读一次传给 compose 构造函数（藏在 build 里）；
+- `config.py::_load_system_constraints` 读进 `AgentConfig.system_constraints` 字段——但全仓库无人消费该字段，是被外部 churn 复活的死代码 + 多余文件读。
+
+用户要求：在 LangGraph 上新增**【用户常驻记忆节点 user_resident_memory】**，放在 `compliance_review` 之后、`memory_route_gate` 之前（无条件每轮执行），由该节点加载 ORANGE-AGENT.md，取代上面两个加载点。
+
+目标拓扑：`compliance_review → user_resident_memory → memory_route_gate → …`
+
+## 改动
+
+### 1. 新节点 `graph/nodes/user_resident_memory/`
+- `user_resident_memory_node.py`：`UserResidentMemoryNode(source_path)`，`__call__` 返回 `{system_constraints: <text>}`（无 LLM，带缓存的文件读）。`SYSTEM_CONSTRAINTS_STATE_KEY = "system_constraints"`。
+- `system_constraint.py`：loader/render 从 `long_term_memory_load` 包**迁移**到此（行为不变：缓存、config/→templates/ 回退、缺失只 WARNING）。`long_term_memory_load` 包删除旧 `system_constraint.py` 及其导出。
+
+### 2. 拓扑 `graph/runtime.py`
+- `OrangeGraphState` 加 `system_constraints` 键；`GRAPH_NODE_START_MESSAGES` 加 `user_resident_memory: "正在加载用户常驻记忆"`。
+- 构造 `UserResidentMemoryNode(agent_config.memory.source_path)`，接入 `OrangeGraphRuntime`。
+- **StateGraph**：新增 `add_node("user_resident_memory")`；`_route_after_compliance` 由 `memory_route_gate` 改返回 `user_resident_memory`；新增 `add_edge("user_resident_memory","memory_route_gate")`。
+- **`_stream_graph`**：compliance 通过后、route gate 前插入 user_resident_memory 执行。
+- 删除 build-time 的 `load_system_constraint_text(...)` 读取。
+
+### 3. 注入读状态 `message_context_compose_node.py`
+- 删除构造参数 `system_constraints`，改为每轮从 `state[system_constraints]` 读（`_state_constraints`）；`_with_mandatory_constraints(messages, constraints)`、`_assemble_messages` / `_messages_with_context` 增参。`system_constraints` 加入 `_CONSUMED_CONTEXT_KEYS`。
+
+### 4. 配置 `config.py` + 模板
+- 新增 `UserResidentMemoryNodeConfig(NodeExecutionGuardConfig)`（`enabled=True`）+ `GraphNodesConfig.user_resident_memory`。
+- **清理死代码 Loader A**：删除 `_load_system_constraints`、`AgentConfig.system_constraints` 字段、`load_agent_config` 的 populate，以及随之孤立的 `import logging`/`logger`。
+- 模板 yaml：`source_path` 注释改为"由 user_resident_memory 节点加载"，并在 `nodes:` 下新增 `user_resident_memory` 配置块及注释（按硬规则）。
+
+### 5. CLAUDE.md
+- 外层图拓扑图更新，加入 `user_resident_memory`。
+
+## 测试
+- 新增 `tests/test_user_resident_memory_node.py`：加载仓库文件 / 绝对路径 / 缺失告警空 / 空路径。
+- `test_message_context_compose_node.py`：3 个约束注入测试改为从 state 注入。
+- `test_agent_service_streaming.py`：两个 graph node lifecycle 测试的 `expected_nodes` 加入 `user_resident_memory`。
+- `test_agent_config.py`：`expose_reasoning` 断言对齐为 true（用户既定，外部 churn 曾回退）。
+- `pytest tests/test_user_resident_memory_node.py tests/test_message_context_compose_node.py tests/test_agent_config.py tests/test_memory_store.py`：189 passed。streaming 全量余 13 失败均为本机无 Redis/Mongo 的既有环境性失败（已核对非本次引入，lifecycle 两处已修）。
+- `ruff` 改动文件通过；`orange-agent --config config/orange-agent.yaml --check` 通过；端到端实测 fast_path 式轮次仍把约束作为首条 system 消息注入。
+
+## 未纳入本提交
+- `tests/test_graph_config.py`（`clarify_on_low_confidence → low_confidence_fast_path`）：外部写入者对 memory_route_gate 的在途改动，非本次内容。
