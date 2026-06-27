@@ -165,6 +165,42 @@ def test_short_term_memory_queue_reads_recent_snapshot() -> None:
     ]
 
 
+def test_short_term_memory_queue_refreshes_ttl_on_recent_snapshot_read() -> None:
+    """Reading the recent snapshot refreshes the TTL of the list and its turn payloads."""
+
+    redis = FakeRedisList()
+    queue = _queue(redis)
+    queue.append_turn(_turn("user-1", "session-1", 1))
+    recent_key = queue._recent_key("user-1", "session-1")
+    turn_key = queue._turn_key("user-1", "session-1", "turn-1")
+    # Simulate TTLs having decayed since write, then read.
+    redis.expirations[recent_key] = 5
+    redis.expirations[turn_key] = 5
+
+    queue.recent_snapshot("user-1", "session-1")
+
+    assert redis.expirations[recent_key] == 60
+    assert redis.expirations[turn_key] == 60
+
+
+def test_short_term_memory_queue_read_does_not_refresh_ttl_when_disabled() -> None:
+    """With TTL disabled (None), reading a snapshot performs no expiry writes."""
+
+    redis = FakeRedisList()
+    queue = ShortTermMemoryQueue(
+        redis,
+        key_prefix="test:memory",
+        recent_turn_limit=2,
+        pending_compression_limit=2,
+        ttl_seconds=None,
+    )
+    queue.append_turn(_turn("user-1", "session-1", 1))
+
+    queue.recent_snapshot("user-1", "session-1")
+
+    assert redis.expirations == {}
+
+
 def test_short_term_memory_queue_skips_missing_or_malformed_turn_payloads() -> None:
     redis = FakeRedisList()
     queue = _queue(redis)

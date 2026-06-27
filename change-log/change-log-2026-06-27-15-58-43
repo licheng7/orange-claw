@@ -1,0 +1,25 @@
+# 变更记录 2026-06-27-15-58-43
+
+## 背景
+
+对 `short_term_memory_load` 节点做代码 review 后，修复两处真实可改进项（其余 flagged 项经核对测试套件确认是有意为之的设计，不改）。用户决策：A（部分失败整体回退 Mongo）保持不变；B（读取时刷新 TTL）按建议实现。
+
+## 改动
+
+### 1. `short_term_memory_load_node.py` —— 失败可观测性 + queue 缺失兜底
+- `__call__` 改用 `asyncio.gather(..., return_exceptions=True)`，新增 `_failed_snapshot_sources`：对每个失败的快照源（pending/recent）单独记 `redis_snapshot_failed source=... exc_info=<原异常>`（旧实现只笼统记一条 `redis_load_failed`，无法区分哪路失败）。非 `Exception` 的 `BaseException`（如 `CancelledError`）重新抛出，保留取消语义。
+- **行为契约不变**：任一 Redis 快照失败仍整体回退 Mongo recent 快照（pending 置空）——与既有测试一致（A 不变）。
+- 新增 `short_term_queue is None` 分支：未接 Redis 队列时直接走 Mongo recent 兜底，不再静默返回空。
+
+### 2. `short_term_memory.py` —— 读取时刷新 TTL（B）
+- 新增 `_refresh_ttl(list_key, turn_keys)`：`recent_snapshot` / `pending_snapshot` 读取时刷新 list key 及其 turn payload key 的 TTL，使短期记忆过期从"写入后 N 天"变为"最后访问后 N 天"，活跃会话不会聊到一半被淘汰。
+- 优先用 Redis pipeline 一次往返完成；客户端无 `pipeline` 时回退逐键 `expire`（兼容测试 fake）。TTL 关闭（None）时为 no-op；对已过期/缺失 key 的 expire 是无害 no-op。
+
+## 测试
+- `tests/test_short_term_memory_load_node.py` 新增：`uses_mongo_when_queue_absent`（queue=None 走 Mongo）、`logs_failed_source_on_redis_error`（按源记录失败）。原 6 个契约测试保持通过。
+- `tests/test_short_term_memory.py` 新增：`refreshes_ttl_on_recent_snapshot_read`（读后 TTL 刷新回满）、`read_does_not_refresh_ttl_when_disabled`（TTL=None 不写 expire）。
+- `python -m pytest tests/test_short_term_memory.py tests/test_short_term_memory_load_node.py`：28 passed。
+- `ruff` 改动文件全部通过。
+
+## 未纳入本提交
+- 短期记忆 `recent_turn_limit` / `pending_compression_limit` 改 5（上一任务）：live 配置 gitignored；模板改动连同 expose_reasoning/source_path 等其他 concern 一起，未并入本提交以保持聚焦。

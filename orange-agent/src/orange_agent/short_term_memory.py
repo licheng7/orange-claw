@@ -153,9 +153,15 @@ class ShortTermMemoryQueue:
         return await asyncio.to_thread(self.append_turn, turn)
 
     def pending_snapshot(self, user_id: str, session_id: str) -> list[ShortTermTurnPayload]:
-        """Return pending-compression turns by resolving their Redis content keys."""
+        """Return pending-compression turns by resolving their Redis content keys.
 
-        keys = self._client.lrange(self._pending_key(user_id, session_id), 0, -1)
+        Reading also refreshes the TTL of the pending list and its turn payloads so an
+        actively-used session does not expire mid-conversation.
+        """
+
+        list_key = self._pending_key(user_id, session_id)
+        keys = self._client.lrange(list_key, 0, -1)
+        self._refresh_ttl(list_key, keys)
         return self._turn_payloads_for_keys(keys)
 
     async def apending_snapshot(self, user_id: str, session_id: str) -> list[ShortTermTurnPayload]:
@@ -164,9 +170,15 @@ class ShortTermMemoryQueue:
         return await asyncio.to_thread(self.pending_snapshot, user_id, session_id)
 
     def recent_snapshot(self, user_id: str, session_id: str) -> list[ShortTermTurnPayload]:
-        """Return recent turns by resolving their Redis content keys."""
+        """Return recent turns by resolving their Redis content keys.
 
-        keys = self._client.lrange(self._recent_key(user_id, session_id), 0, -1)
+        Reading also refreshes the TTL of the recent list and its turn payloads so an
+        actively-used session does not expire mid-conversation.
+        """
+
+        list_key = self._recent_key(user_id, session_id)
+        keys = self._client.lrange(list_key, 0, -1)
+        self._refresh_ttl(list_key, keys)
         return self._turn_payloads_for_keys(keys)
 
     async def arecent_snapshot(self, user_id: str, session_id: str) -> list[ShortTermTurnPayload]:
@@ -242,6 +254,29 @@ class ShortTermMemoryQueue:
         """Apply the configured TTL to a queue or cache key when enabled."""
 
         if self._ttl_seconds is not None:
+            self._client.expire(key, self._ttl_seconds)
+
+    def _refresh_ttl(self, list_key: str, turn_keys: list[Any]) -> None:
+        """Refresh the TTL of a queue list and its turn payloads on read.
+
+        Makes short-term memory expiry track time-since-last-access instead of
+        time-since-write, so an actively-used session is not dropped mid-conversation.
+        No-op when TTL is disabled. Uses a single pipeline round trip when the client
+        supports it, falling back to per-key expiry otherwise. Expiring a missing/expired
+        key is a harmless no-op.
+        """
+
+        if self._ttl_seconds is None:
+            return
+        keys = [list_key, *[str(turn_key) for turn_key in turn_keys]]
+        pipeline_factory = getattr(self._client, "pipeline", None)
+        if callable(pipeline_factory):
+            pipe = pipeline_factory(transaction=False)
+            for key in keys:
+                pipe.expire(key, self._ttl_seconds)
+            pipe.execute()
+            return
+        for key in keys:
             self._client.expire(key, self._ttl_seconds)
 
 

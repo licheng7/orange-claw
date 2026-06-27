@@ -37,34 +37,69 @@ class ShortTermMemoryLoadNode:
         self._memory_store = memory_store
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Return a state update containing pending and recent turn sections."""
+        """Return a state update containing pending and recent turn sections.
 
-        empty = self._empty_result()
+        Reads the Redis pending/recent snapshots in parallel. Any snapshot failure is
+        treated as an unreliable Redis connection and degrades to the durable Mongo
+        recent-turn snapshot (pending compression is Redis-only, so it stays empty).
+        When no Redis queue is wired at all, Mongo is used directly.
+        """
+
         if not self._config.enabled:
-            return empty
+            return self._empty_result()
         user_id = self._state_text(state, "user_id")
         session_id = self._state_text(state, "session_id")
         if not user_id or not session_id:
-            return empty
+            return self._empty_result()
 
-        try:
-            pending_turns, recent_turns = await asyncio.gather(
-                self._load_pending_turns(user_id, session_id),
-                self._load_recent_turns(user_id, session_id),
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "agent.graph.short_term_memory_load.redis_load_failed session_id=%s user_id=%s",
-                session_id,
-                user_id,
-            )
+        if self._short_term_queue is None:
+            # No Redis queue wired: fall back to the durable Mongo recent snapshot
+            # instead of silently returning empty short-term memory.
+            return await self._mongo_fallback_result(user_id, session_id)
+
+        pending_result, recent_result = await asyncio.gather(
+            self._load_pending_turns(user_id, session_id),
+            self._load_recent_turns(user_id, session_id),
+            return_exceptions=True,
+        )
+        failed_sources = self._failed_snapshot_sources(pending_result, recent_result)
+        if failed_sources:
+            for source, exc in failed_sources:
+                logger.error(
+                    "agent.graph.short_term_memory_load.redis_snapshot_failed "
+                    "source=%s session_id=%s user_id=%s",
+                    source,
+                    session_id,
+                    user_id,
+                    exc_info=exc,
+                )
             return await self._mongo_fallback_result(user_id, session_id)
         return {
             SHORT_TERM_MEMORY_STATE_KEY: {
-                "pending_turns": pending_turns,
-                "recent_turns": recent_turns,
+                "pending_turns": pending_result,
+                "recent_turns": recent_result,
             }
         }
+
+    def _failed_snapshot_sources(
+        self,
+        pending_result: Any,
+        recent_result: Any,
+    ) -> list[tuple[str, Exception]]:
+        """Return (source, exception) pairs for failed snapshots.
+
+        Non-``Exception`` ``BaseException`` results (e.g. ``CancelledError``) are
+        re-raised so cancellation/interrupt semantics are preserved rather than being
+        swallowed into a Mongo fallback.
+        """
+
+        failures: list[tuple[str, Exception]] = []
+        for source, result in (("pending", pending_result), ("recent", recent_result)):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
+                failures.append((source, result))
+        return failures
 
     async def _load_pending_turns(self, user_id: str, session_id: str) -> list[dict[str, Any]]:
         """Load pending compression turns from Redis short-term memory."""

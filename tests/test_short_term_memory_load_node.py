@@ -258,3 +258,50 @@ async def test_short_term_memory_load_returns_empty_when_mongo_fallback_fails() 
         "recent_turns": [],
     }
     assert store.short_term_calls == [("user-1", "abc", 20)]
+
+
+@pytest.mark.asyncio
+async def test_short_term_memory_load_uses_mongo_when_queue_absent() -> None:
+    """With no Redis queue wired, recent turns come from the durable Mongo snapshot."""
+
+    fallback_turns = [{"turn_id": "mongo-1", "user_message": "fallback user"}]
+    store = FakeMemoryStore(short_term_turns=fallback_turns)
+    node = ShortTermMemoryLoadNode(
+        ShortTermMemoryLoadNodeConfig(enabled=True),
+        short_term_config=ShortTermMemoryConfig(recent_turn_limit=4),
+        short_term_queue=None,
+        memory_store=store,
+    )
+
+    result = await node({"user_id": "user-1", "session_id": "abc"})
+
+    assert result[SHORT_TERM_MEMORY_STATE_KEY] == {
+        "pending_turns": [],
+        "recent_turns": fallback_turns,
+    }
+    # Mongo recent snapshot is consulted with the configured recent-turn limit.
+    assert store.short_term_calls == [("user-1", "abc", 4)]
+
+
+@pytest.mark.asyncio
+async def test_short_term_memory_load_logs_failed_source_on_redis_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed Redis snapshot is logged with the specific source that failed."""
+
+    queue = FakeShortTermQueue(pending=[{"turn_id": "pending-1"}], fail_recent=True)
+    store = FakeMemoryStore(short_term_turns=[{"turn_id": "mongo-1"}])
+    node = ShortTermMemoryLoadNode(
+        ShortTermMemoryLoadNodeConfig(enabled=True),
+        short_term_config=ShortTermMemoryConfig(),
+        short_term_queue=queue,
+        memory_store=store,
+    )
+
+    with caplog.at_level("ERROR", logger="orange_agent"):
+        await node({"user_id": "user-1", "session_id": "abc"})
+
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "redis_snapshot_failed" in messages
+    assert "source=recent" in messages
+    assert "source=pending" not in messages
