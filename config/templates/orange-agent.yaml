@@ -37,8 +37,8 @@ api_keys:
 agent:
   # 是否向外暴露可公开的计划、进度和工具状态事件；true 会发送 sanitized trace，false 不发送；不会暴露模型原始思考过程或工具输入输出。
   expose_thinking: true
-  # 是否把模型原生 reasoning_content 作为 chat.reasoning 事件流式下发给 channel（真实思考过程）；true 下发，false（默认）不下发。与 expose_thinking 相互独立：expose_thinking 控制净化后的计划/进度 trace，expose_reasoning 控制模型未净化的原始推理流。仅百炼 enable_thinking 模型会产生 reasoning_content。
-  expose_reasoning: false
+  # 是否把模型原生 reasoning_content 作为 chat.reasoning 事件流式下发给 channel（真实思考过程）；true 下发，false 不下发，默认 true。与 expose_thinking 相互独立：expose_thinking 控制净化后的计划/进度 trace，expose_reasoning 控制模型未净化的原始推理流。仅百炼 enable_thinking 模型会产生 reasoning_content。
+  expose_reasoning: true
   # 文档读写工具配置，用于在当前 user_id 对应的 agent.sandbox.workspace_dir/<user_id>/ 内读取、解析、生成和编辑 PDF、Word、Excel、Markdown 与文本文件；即使 sandbox.enabled 为 false，也只允许访问该用户 workspace。
   documents:
     # 是否向 DeepAgents 注册 read_document、write_document、edit_document；false 表示不注册文档工具。
@@ -131,7 +131,7 @@ agent:
   memory:
     # 是否启用长期记忆与相关记忆持久化能力。
     enabled: true
-    # 记忆源文件路径，使用仓库内本地文件 config/ORANGE-AGENT.md，不是 /memories/... 虚拟路径。
+    # 系统级强制约束文件路径，默认使用仓库内本地文件 config/ORANGE-AGENT.md（不是 /memories/... 虚拟路径）。该文件在长记忆加载模块中被读取（带缓存），并由始终运行的 message_context_compose 节点在每一轮对话最前面注入为最高优先级"系统级强制约束"system 消息，不受 route 模式（fast_path/full_recall 等）、memory.enabled 或上下文裁剪影响；相对路径支持 config/ → config/templates/ 回退。文件缺失或为空时只记 WARNING 不阻断（该轮约束为空）。
     source_path: "config/ORANGE-AGENT.md"
     # 记忆命名空间前缀，用于隔离不同 agent 的记忆数据。
     namespace_prefix: "orange-agent"
@@ -504,6 +504,8 @@ nodes:
     context_window: 50000
     # 节点5单次分类模型调用的超时时间，单位秒；必须大于 0。区别于上方 timeout_seconds（整节点外层守卫）：本节点每个对话轮次都会运行，此值直接限界分类 HTTP 调用本身，避免模型卡死拖慢所有请求入口。超时后回退为确定性规则降级。
     model_timeout_seconds: 30
+    # 节点5分类模型 HTTP 调用自身的重试次数（传入 OpenAI 客户端 max_retries）；必须大于等于 0，0 表示一次失败即放弃并回退确定性规则降级，1（默认）表示失败后再试一次以缓解偶发 ReadTimeout 抖动。区别于上方 retry_attempts（整节点外层守卫的重试）。
+    model_max_retries: 1
     # 节点5是否在模型分类置信度不足时改为追问澄清；true 表示模型给出 mode 但 confidence 低于 min_route_confidence 时升级为 clarify（中断并向用户追问）；false 表示忽略置信度、按模型给的 mode 执行。模型调用失败/输出非法 JSON 仍走确定性规则降级，不受此开关影响。
     clarify_on_low_confidence: true
     # 节点5触发低置信追问的置信度阈值，取值 0.0-1.0；仅在 clarify_on_low_confidence 为 true 时生效；模型返回的非 clarify mode 其 confidence 低于该值时升级为 clarify。设为 0 表示永不因低置信追问（等同关闭）。

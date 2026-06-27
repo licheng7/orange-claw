@@ -45,7 +45,10 @@ from orange_agent.graph.nodes.compliance_review import (
 )
 from orange_agent.graph.nodes.intent_memory_recall import IntentMemoryRecallNode
 from orange_agent.graph.nodes.intent_split import IntentSplitNode
-from orange_agent.graph.nodes.long_term_memory_load import LongTermMemoryLoadNode
+from orange_agent.graph.nodes.long_term_memory_load import (
+    LongTermMemoryLoadNode,
+    load_system_constraint_text,
+)
 from orange_agent.graph.nodes.memory_route_gate import (
     MEMORY_ROUTE_RESULT_STATE_KEY,
     MemoryRouteGateNode,
@@ -1312,7 +1315,17 @@ def build_orange_graph_runtime(
         "message_context_compose",
         MessageContextComposeNodeConfig(),
     )
-    message_context_compose_node = MessageContextComposeNode(message_context_compose_config)
+    # Load the mandatory system constraints (config/ORANGE-AGENT.md) once at build time
+    # so the always-run composer can inject them on every turn, independent of route.
+    system_constraint_text = (
+        load_system_constraint_text(agent_config.memory.source_path)
+        if agent_config is not None
+        else ""
+    )
+    message_context_compose_node = MessageContextComposeNode(
+        message_context_compose_config,
+        system_constraints=system_constraint_text,
+    )
     deepagents_config = getattr(
         graph_config.nodes,
         "deepagents",

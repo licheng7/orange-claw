@@ -14,7 +14,10 @@ from orange_agent.graph.nodes.attachment_parse import (
 )
 from orange_agent.graph.nodes.intent_memory_recall import INTENT_MEMORY_RECALL_STATE_KEY
 from orange_agent.graph.nodes.intent_split import INTENT_SPLIT_STATE_KEY
-from orange_agent.graph.nodes.long_term_memory_load import USER_LONG_TERM_MEMORY_STATE_KEY
+from orange_agent.graph.nodes.long_term_memory_load import (
+    USER_LONG_TERM_MEMORY_STATE_KEY,
+    render_system_constraint_message,
+)
 from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 from orange_agent.graph.nodes.message_context_compose.renderers import (
     ALL_RENDERERS,
@@ -106,10 +109,21 @@ _CONSUMED_CONTEXT_KEYS = (
 class MessageContextComposeNode:
     """Inject graph-produced context as one JSON system message before user messages."""
 
-    def __init__(self, config: MessageContextComposeNodeConfig) -> None:
-        """Store node configuration for deterministic context composition."""
+    def __init__(
+        self,
+        config: MessageContextComposeNodeConfig,
+        *,
+        system_constraints: str = "",
+    ) -> None:
+        """Store node config and the mandatory constraint text injected every turn.
+
+        ``system_constraints`` (loaded from ``config/ORANGE-AGENT.md`` during long-term
+        memory loading) is prepended as a highest-priority system message on every turn,
+        independent of route mode, memory toggles, or context budget trimming.
+        """
 
         self._config = config
+        self._system_constraints = (system_constraints or "").strip()
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
         """Return messages with composed context while logging the input used for assembly."""
@@ -289,11 +303,24 @@ class MessageContextComposeNode:
                     messages[user_index], appended
                 )
         if not system_sections:
-            return messages
-        return [
+            return self._with_mandatory_constraints(messages)
+        composed = [
             {"role": "system", "content": self._render_system_block(system_sections)},
             *messages,
         ]
+        return self._with_mandatory_constraints(composed)
+
+    def _with_mandatory_constraints(self, messages: list[Any]) -> list[Any]:
+        """Prepend the mandatory system-constraint message when one is configured.
+
+        Runs on every turn regardless of route mode or other context, and bypasses the
+        section budget so the constraints are never trimmed. No-op when empty.
+        """
+
+        constraint_message = render_system_constraint_message(self._system_constraints)
+        if constraint_message is None:
+            return messages
+        return [constraint_message, *messages]
 
     def _render_system_block(self, system_sections: list[SectionResult]) -> str:
         """Render the system background block as a single natural-language string."""
@@ -458,14 +485,15 @@ class MessageContextComposeNode:
 
         messages = list(raw_messages) if isinstance(raw_messages, list) else []
         if not context:
-            return messages
-        return [
+            return self._with_mandatory_constraints(messages)
+        composed = [
             {
                 "role": "system",
                 "content": json.dumps(context, ensure_ascii=False),
             },
             *messages,
         ]
+        return self._with_mandatory_constraints(composed)
 
     def _add_if_non_empty(self, context: dict[str, Any], key: str, value: Any) -> None:
         """Add one context section only when it contains meaningful content."""

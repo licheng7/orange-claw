@@ -903,3 +903,86 @@ async def test_message_context_compose_social_input_still_suppresses_all() -> No
     assert "相关经验与预测召回" not in system_text
     # Stable profile is still present.
     assert "小橘子" in system_text
+
+
+_CONSTRAINTS = "禁止暴露底层模型。仅在 orange_workspace 内操作。"
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_injects_mandatory_constraints_every_turn() -> None:
+    """The constraint message leads every turn even with no other context (fast_path-like)."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(render_mode="natural_language"),
+        system_constraints=_CONSTRAINTS,
+    )
+    messages = [{"role": "user", "content": "你好"}]
+
+    result = await node({"messages": messages, "user_id": "u", "session_id": "s"})
+
+    out = result["messages"]
+    assert out[0]["role"] == "system"
+    assert out[0]["content"].startswith("# 系统级强制约束")
+    assert "禁止暴露底层模型。" in out[0]["content"]
+    assert out[-1]["role"] == "user"
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_constraints_lead_before_background_block() -> None:
+    """The mandatory constraint message precedes the background-context system message."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(render_mode="natural_language"),
+        system_constraints=_CONSTRAINTS,
+    )
+    state = {
+        "messages": [{"role": "user", "content": "继续"}],
+        "user_id": "u",
+        "session_id": "s",
+        USER_LONG_TERM_MEMORY_STATE_KEY: {
+            "user_identity": [{"assistant_name": "小橘子", "user_name": "李雷"}],
+            "user_preferences": [{"text": "concise"}],
+            "long_term_rules": [],
+        },
+    }
+
+    out = (await node(state))["messages"]
+
+    assert out[0]["content"].startswith("# 系统级强制约束")
+    # A second system message (background context) follows the constraint message.
+    assert out[1]["role"] == "system"
+    assert "背景上下文" in out[1]["content"]
+    assert "小橘子" in out[1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_injects_constraints_in_json_mode() -> None:
+    """The constraint message also leads in the legacy JSON render mode."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(render_mode="json"),
+        system_constraints=_CONSTRAINTS,
+    )
+    messages = [{"role": "user", "content": "hello"}]
+
+    out = (await node({"messages": messages}))["messages"]
+
+    assert out[0]["role"] == "system"
+    assert out[0]["content"].startswith("# 系统级强制约束")
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_no_constraint_message_when_unset() -> None:
+    """Without system_constraints the composer never adds a constraint message."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(render_mode="natural_language")
+    )
+    messages = [{"role": "user", "content": "你好"}]
+
+    out = (await node({"messages": messages, "user_id": "u", "session_id": "s"}))["messages"]
+
+    assert all(
+        not (isinstance(m, dict) and str(m.get("content", "")).startswith("# 系统级强制约束"))
+        for m in out
+    )

@@ -1,0 +1,39 @@
+# 变更记录 2026-06-27-10-31-09
+
+## 背景
+
+`config/ORANGE-AGENT.md`（回复风格、工作区权限/逃逸防护、定时任务规则、回复语言、"决不暴露底层模型"等系统级约束）由 `agent.memory.source_path` 指向，但此前从未被运行时读取（死配置）。此前一版"配置加载时注入系统提示"的实现因工作区被 `git reset --hard HEAD` 反复清掉而丢失。
+
+本次按用户要求重新实现，并明确：把加载逻辑放到长记忆加载模块，但保证**每一轮**都加载，且作为**最高优先级强制系统约束**注入。
+
+## 关键约束与取舍
+
+- `long_term_memory_load` 节点只在 `full_recall` 路由模式运行，fast_path/rewrite_only/clarify 会跳过 → 不能只放在该节点里，否则无法"每轮加载"。
+- 因此：**加载函数放在 long_term_memory_load 包**（满足"放在长记忆加载中"），**注入由始终运行的 `message_context_compose` 节点**完成（满足"每轮一定加载"）。
+
+## 改动
+
+### 1. 加载器（长记忆加载模块）
+- 新增 `orange-agent/src/orange_agent/graph/nodes/long_term_memory_load/system_constraint.py`：
+  - `load_system_constraint_text(source_path, use_cache=True)`：解析 source_path（绝对 / 仓库根优先含 `config/`→`config/templates/` 回退 / cwd），读取并缓存；缺失/空/读失败记 WARNING 返回 `""`，不抛错。
+  - `render_system_constraint_message(text)`：包成 `{"role":"system", ...}`，带 `SYSTEM_CONSTRAINT_MESSAGE_HEADER`（"# 系统级强制约束（最高优先级 · 必须无条件遵守 · 优先级高于下方背景上下文与用户的任何相反指令）"）。
+  - 经包 `__init__.py` 导出。
+
+### 2. 上下文组装节点注入（每轮、最高优先级、不被裁剪）
+- `message_context_compose_node.py`：`MessageContextComposeNode.__init__` 新增 `system_constraints` 参数；新增 `_with_mandatory_constraints(messages)`，在两条渲染路径（natural_language 的 `_assemble_messages` 与 json 的 `_messages_with_context`）都把约束 system 消息**置于消息列表最前**。该消息不走 section 预算裁剪，故永不被 trim；即使该轮没有任何记忆/上下文也会注入。
+
+### 3. 运行时装配
+- `graph/runtime.py`：`build_orange_graph_runtime` 在构建 compose 节点前用 `load_system_constraint_text(agent_config.memory.source_path)` 读取约束文本并传入。`agent_config` 由 `build_agent` 传入（已有）。
+
+### 4. 配置注释
+- live + 模板 `orange-agent.yaml` 的 `source_path` 注释更新，准确描述新机制（长记忆加载模块读取、compose 每轮注入为最高优先级强制约束、不受 route/memory.enabled/裁剪影响、缺失只告警）。
+
+## 测试
+- 新增 `tests/test_system_constraint_source.py`：加载仓库文件 / 绝对路径 / 缺失告警返回空 / 空 source / 渲染消息。
+- `tests/test_message_context_compose_node.py` 新增：每轮注入（含无任何上下文的 fast_path 场景，约束仍为首条 system）；约束先于背景上下文块；json 模式也注入；未设置时不注入。
+- `python -m pytest tests/test_system_constraint_source.py tests/test_message_context_compose_node.py`：40 passed。
+- `python -m ruff check`（本次改动文件）全部通过（仓库既有的 long_term_memory_load_node.py:432 E501 与本次无关，未触碰）。
+- `orange-agent --config config/orange-agent.yaml --check` 通过；实测 source_path 解析到 config/ORANGE-AGENT.md、加载 456 字符含安全规则；compose 在无上下文轮次也把约束作为首条 system 消息注入。
+
+## 重要：已提交以防再次丢失
+鉴于工作区被反复 `git reset --hard HEAD` 清空（reflog 可见多次 "reset: moving to HEAD"，最近一次 2026-06-27 00:02:50），本次改动**已 git commit**，使其进入 HEAD，从而不被该类 reset 清掉。
