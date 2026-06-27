@@ -733,3 +733,90 @@ async def test_long_term_memory_load_uses_batch_document_read_when_available() -
     # Exactly one batched read covering every managed document key, no per-key get.
     assert len(store.batch_calls) == 1
     assert store.gets == []
+
+
+class _ReflectionStore(FakeMemoryStore):
+    """Store fake that also serves stabilized reflection candidates from Mongo."""
+
+    def __init__(self, reflection_candidates=None, **kwargs) -> None:  # noqa: ANN001, ANN003
+        super().__init__(**kwargs)
+        self.reflection_candidates = reflection_candidates or []
+        self.reflection_calls = []
+
+    def recent_reflection_candidates(self, *, user_id, issue_type, limit):  # noqa: ANN001, ANN201
+        self.reflection_calls.append((user_id, issue_type, limit))
+        return self.reflection_candidates[:limit]
+
+
+@pytest.mark.asyncio
+async def test_long_term_memory_load_surfaces_reflection_only_memory() -> None:
+    """Reflection candidates alone still reach long_term_rules (R2 fix).
+
+    Without any documents/profile/compressed/experience, the node previously treated the
+    source as empty and dropped reflection rules entirely.
+    """
+
+    store = _ReflectionStore(
+        reflection_candidates=[
+            {
+                "evidence": "工具失败后先收窄重试范围。",
+                "issue_type": "tool_failure",
+                "support_count": 3,
+                "updated_at": "2026-06-02",
+            }
+        ]
+    )
+    model = FakeMemoryOrganizerModel()
+    node = LongTermMemoryLoadNode(
+        LongTermMemoryLoadNodeConfig(enabled=True),
+        memory_store=store,
+        agent_config=_agent_config(),
+        experience_vector_store=FakeExperienceLessonStore(),
+        model=model,
+    )
+
+    result = await node({"user_id": "user-1", "session_id": "abc", "messages": []})
+
+    rules = result[USER_LONG_TERM_MEMORY_STATE_KEY]["long_term_rules"]
+    assert [rule["text"] for rule in rules] == ["工具失败后先收窄重试范围。"]
+    assert rules[0]["source"] == "reflection"
+    # Deterministic path only: no organizable documents/profile, so the LLM is not called.
+    assert model.calls == []
+
+
+@pytest.mark.asyncio
+async def test_long_term_memory_load_keeps_reflection_rules_on_organize_path() -> None:
+    """Reflection rules survive the LLM-organize path (R1 fix).
+
+    The organizer never receives reflection candidates, so its output cannot contain
+    them; they must be re-applied after organize instead of being silently dropped.
+    """
+
+    store = _ReflectionStore(
+        reflection_candidates=[
+            {
+                "evidence": "失败后先收窄重试。",
+                "issue_type": "tool_failure",
+                "support_count": 2,
+                "updated_at": "2026-06-02",
+            }
+        ],
+        # A profile row with no label is unmappable, which triggers LLM organize.
+        profile_items=[{"category": "rules", "details": "Organizer-only row"}],
+    )
+    model = FakeMemoryOrganizerModel()
+    node = LongTermMemoryLoadNode(
+        _configured_node_config(),
+        memory_store=store,
+        agent_config=_agent_config(),
+        experience_vector_store=FakeExperienceLessonStore(),
+        model=model,
+    )
+
+    result = await node({"user_id": "user-1", "session_id": "abc", "messages": []})
+
+    texts = [rule["text"] for rule in result[USER_LONG_TERM_MEMORY_STATE_KEY]["long_term_rules"]]
+    assert model.calls  # the organize path actually ran
+    # Both the organizer's rule and the deterministic reflection rule are present.
+    assert "Always use pytest for this repo." in texts
+    assert "失败后先收窄重试。" in texts

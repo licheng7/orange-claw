@@ -1,0 +1,25 @@
+# 变更记录 2026-06-27-17-53-20
+
+## 背景
+
+对 `long_term_memory_load` 节点二次 review（上一轮已修部分源失败隔离 + 文档批量读，commit 05c0d12），本轮深查 LLM 整理路径与最近新增的反思规则（reflection → long_term_rules）接线，发现并修复两处真实 bug。两者根因一致：反思/`long_term_rules` 是被加进 `_assemble_deterministic_memory`，但没同步接到 `_has_source_memory`、整理后的 restore 出口。
+
+## 修复
+
+### R1〔中〕LLM 整理路径会丢掉反思规则
+- 数据流断裂：`_organizer_source`（喂 LLM 的输入）只含 documents + recent_profile_items，**不含 reflection_candidates** → LLM 看不到反思规则；整理后 `__call__` 只 restore `_PASSTHROUGH_SECTIONS`（compressed/experience），**不 restore long_term_rules** → 一旦触发整理，确定性已装好的反思规则被静默丢弃。
+- 修复：整理后把 `self._reflection_rules(source.get("reflection_candidates"))` 重新并入 `organized["long_term_rules"]`。反思规则属确定性数据、LLM 从未收到，不会重复。
+
+### R2〔低-中〕只有反思规则时整段长期记忆被判空
+- `_has_source_memory` / `_has_organizable_source_memory` 完全不看 `reflection_candidates` → 若反思是唯一来源，`__call__` 提前 return 空，反思规则永不进上下文（连确定性路径都进不去）。
+- 修复：`_has_source_memory` 的"有内容"判断加入 `reflection_candidates`。此时 `_has_organizable_source_memory` 仍为 False → 不触发 LLM，走确定性路径返回反思规则。
+
+### 顺带
+- 修掉本文件一处既有 E501（`_reflection_rules` 取 text 的长行换行）。
+
+## 测试
+- 新增 `surfaces_reflection_only_memory`（R2：仅反思候选也能进 long_term_rules、不调 LLM）、`keeps_reflection_rules_on_organize_path`（R1：整理路径下 LLM 规则与反思规则并存）。新增 `_ReflectionStore` fake 提供 `recent_reflection_candidates`（现有 FakeMemoryStore 不支持，正是 R1/R2 未被发现的原因）。
+- `python -m pytest tests/test_long_term_memory_load_node.py`：15 passed；改动文件 `ruff` 通过。
+
+## 已知遗留（非本次引入）
+- `test_long_term_memory_load_assembles_mongo_memories_without_llm` 仍失败：profile/preference 条目字段漂移，属外部写入者对该测试文件的在途改动，已多次确认改动前即失败，未触碰。

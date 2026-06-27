@@ -125,6 +125,13 @@ class LongTermMemoryLoadNode:
             return {USER_LONG_TERM_MEMORY_STATE_KEY: deterministic_memory}
         for section in _PASSTHROUGH_SECTIONS:
             organized[section] = deterministic_memory[section]
+        # Reflection-derived rules are never sent to the organizer model, so the LLM
+        # output cannot contain them. Re-apply them here so the organize path does not
+        # silently drop durable reflection rules that the deterministic path keeps.
+        organized["long_term_rules"] = [
+            *organized.get("long_term_rules", []),
+            *self._reflection_rules(source.get("reflection_candidates")),
+        ]
         return {USER_LONG_TERM_MEMORY_STATE_KEY: organized}
 
     async def _load_source_memory(
@@ -325,7 +332,11 @@ class LongTermMemoryLoadNode:
     def _has_source_memory(self, source: dict[str, Any]) -> bool:
         """Return whether loaded Mongo memory contains anything worth organizing."""
 
-        if source.get("compressed_memories") or source.get("experience_lessons"):
+        if (
+            source.get("compressed_memories")
+            or source.get("experience_lessons")
+            or source.get("reflection_candidates")
+        ):
             return True
         return self._has_organizable_source_memory(source)
 
@@ -472,7 +483,10 @@ class LongTermMemoryLoadNode:
         for raw_item in raw_items:
             if not isinstance(raw_item, dict):
                 continue
-            text = str(raw_item.get("evidence", "")).strip() or str(raw_item.get("text", "")).strip()
+            text = (
+                str(raw_item.get("evidence", "")).strip()
+                or str(raw_item.get("text", "")).strip()
+            )
             if not text:
                 continue
             rules.append(
