@@ -164,6 +164,31 @@ class MongoMemoryStore(BaseStore):
         )
         return _document_to_item(document) if document else None
 
+    def get_documents_by_keys(
+        self,
+        namespace: tuple[str, ...],
+        keys: list[str],
+    ) -> dict[str, Item | None]:
+        """Return managed long-term documents for many keys in a single query.
+
+        Issues one ``$in`` MongoDB read instead of one ``find_one`` per key, used by the
+        long-term memory load node to avoid a fan-out of round trips. Missing keys map to
+        ``None``. An empty ``keys`` list short-circuits without touching MongoDB.
+        """
+
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+        cursor = self._long_term_collection.find(
+            {"namespace_text": _namespace_text(namespace), "key": {"$in": unique_keys}}
+        )
+        items_by_key = {
+            document["key"]: _document_to_item(document)
+            for document in cursor
+            if isinstance(document, dict) and document.get("key") in set(unique_keys)
+        }
+        return {key: items_by_key.get(key) for key in unique_keys}
+
     def _put(self, op: PutOp) -> None:
         namespace_text = _namespace_text(op.namespace)
         if op.value is None:

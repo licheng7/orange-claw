@@ -1,0 +1,30 @@
+# 变更记录 2026-06-27-17-30-24
+
+## 背景
+
+对 `long_term_memory_load` 节点做 code review 后修复两处真实问题（其余 flagged 项经核对确认为非问题或低价值，未改）。
+
+## 改动
+
+### 1.〔中〕`long_term_memory_load_node.py` —— 部分源失败隔离
+- 旧实现 `_load_source_memory` 用 `asyncio.gather(...)`（无 `return_exceptions`）。其中 `_load_long_term_documents` 与 `_load_recent_profile_items` **没有各自的 try/except**（另外 3 个源有），所以这两个源任一抛异常 → 整个 gather 抛 → `__call__` 兜底返回**全空** → 该轮用户身份/偏好/规则/兴趣/压缩记忆/经验教训**全部丢失**。与"experience 失败仅丢 experience"（有测试背书）的行为不对称，是疏漏。
+- 改为 `asyncio.gather(..., return_exceptions=True)` + 逐源处理：失败的源退化为各自空默认（documents→{}，其余→[]）并按源记 `source_load_failed source=...` 日志；非 `Exception` 的 `BaseException`（如 `CancelledError`）重新抛出，保留取消语义。一个源抖动不再波及其它源。
+
+### 2.〔性能〕文档读改为单次批量查询
+- `_load_long_term_documents` 旧实现对 5 个 `/memories/*.json` key 各发一次 `to_thread(store.get)` = 5 次 Mongo `find_one`（并行但占 5 个线程/连接）。
+- 新增 `MongoMemoryStore.get_documents_by_keys(namespace, keys)`：一次 `$in` 查询取回所有 key（缺失 key 映射为 None，空 keys 短路不查库）。
+- 节点改为：store 暴露 `get_documents_by_keys` 时走单次批量读；否则回退原并行逐键读（任何无该方法的 store/fake 仍可用）。真实 Mongo 由 5 次往返降为 1 次。
+
+## 未改（经核对为非问题/低价值）
+- **惰性客户端初始化加锁**：`_get_model` / `_get_experience_vector_store` 均在事件循环线程内同步初始化（None 检查与赋值之间无 `await`），asyncio 下原子，无竞态——不加无谓的锁。
+- **整理 LLM 无 JSON 修复**：解析失败已优雅回退确定性结果，仅浪费一次调用，低优先。
+- **反思候选写死 `issue_type="tool_failure"`**：语义限制，非 bug。
+
+## 测试
+- `tests/test_long_term_memory_load_node.py` 新增：`isolates_document_failure_from_other_sources`（文档读失败仍保留 compressed_memories）、`uses_batch_document_read_when_available`（有批量接口时一次读取、不走逐键 get）。
+- `tests/test_memory_store.py`：为 `FakeCollection._matches` 增加 `$in` 支持（更贴近 pymongo）；新增 `get_documents_by_keys` 的批量+命名空间隔离、空 keys 短路两个单测。
+- `python -m pytest tests/test_memory_store.py tests/test_long_term_memory_load_node.py`：34 passed。
+- 改动文件 `ruff` 通过。
+
+## 已知遗留（非本次引入）
+- `test_long_term_memory_load_assembles_mongo_memories_without_llm` 失败：profile/preference 条目字段漂移（实际多出 `semantic_key/status/first_seen_at/...`，测试期望旧字段）。已用 `git stash` 还原本次改动复测确认**在改动前即失败**，属外部写入者对该测试文件的在途改动，非本次引入，未触碰。

@@ -15,6 +15,7 @@ from orange_agent.experience.store import MilvusExperienceLessonStore
 from orange_agent.long_term_memory import (
     EXPLICIT_MEMORIES_KEY,
     LONG_TERM_MEMORY_KEYS,
+    LONG_TERM_RULES_KEY,
     RECENT_INTERESTS_KEY,
     USER_IDENTITY_KEY,
     USER_PREFERENCES_KEY,
@@ -44,7 +45,12 @@ _SECTION_BY_KEY = {
     USER_PREFERENCES_KEY: "user_preferences",
     RECENT_INTERESTS_KEY: "recent_interests",
     EXPLICIT_MEMORIES_KEY: "explicit_memories",
+    LONG_TERM_RULES_KEY: "long_term_rules",
 }
+# Keys read for context assembly. Extends the updater-managed LONG_TERM_MEMORY_KEYS with
+# the reflection-owned long_term_rules document so stabilized rules reach the context;
+# the shared tuple stays untouched to avoid disturbing the write path / memory_inspect.
+_LOAD_DOCUMENT_KEYS = (*LONG_TERM_MEMORY_KEYS, LONG_TERM_RULES_KEY)
 _OUTPUT_SECTIONS = tuple(EMPTY_USER_LONG_TERM_MEMORY)
 _PASSTHROUGH_SECTIONS = ("compressed_memories", "experience_lessons")
 
@@ -126,44 +132,81 @@ class LongTermMemoryLoadNode:
         user_id: str,
         session_id: str,
     ) -> dict[str, Any]:
-        """Load Mongo sources used by long-term context injection."""
+        """Load Mongo/Milvus sources used by long-term context injection.
 
-        (
-            long_term_documents,
-            recent_profile_items,
-            reflection_candidates,
-            compressed_memories,
-            experience_lessons,
-        ) = await asyncio.gather(
-            self._load_long_term_documents(user_id),
-            self._load_recent_profile_items(user_id, session_id),
-            self._load_recent_reflection_candidates(user_id),
-            self._load_recent_compressed_memories(user_id, session_id),
-            self._load_recent_experience_lessons(user_id, session_id),
+        Sources load concurrently and fail independently: a transient error in one
+        source (e.g. a Milvus blip or a single bad document) degrades only that source
+        to its empty default instead of discarding every loaded memory for the turn.
+        Non-``Exception`` ``BaseException`` (e.g. ``CancelledError``) is re-raised so
+        cancellation semantics are preserved.
+        """
+
+        sources: tuple[tuple[str, Any, Any], ...] = (
+            ("long_term_documents", self._load_long_term_documents(user_id), {}),
+            ("recent_profile_items", self._load_recent_profile_items(user_id, session_id), []),
+            ("reflection_candidates", self._load_recent_reflection_candidates(user_id), []),
+            (
+                "compressed_memories",
+                self._load_recent_compressed_memories(user_id, session_id),
+                [],
+            ),
+            (
+                "experience_lessons",
+                self._load_recent_experience_lessons(user_id, session_id),
+                [],
+            ),
         )
-        return {
-            "user_id": user_id,
-            "session_id": session_id,
-            "long_term_documents": long_term_documents,
-            "recent_profile_items": recent_profile_items,
-            "reflection_candidates": reflection_candidates,
-            "compressed_memories": compressed_memories,
-            "experience_lessons": experience_lessons,
-        }
+        results = await asyncio.gather(
+            *(coro for _, coro, _ in sources),
+            return_exceptions=True,
+        )
+        source: dict[str, Any] = {"user_id": user_id, "session_id": session_id}
+        for (name, _, default), result in zip(sources, results, strict=True):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
+                logger.warning(
+                    "agent.graph.long_term_memory_load.source_load_failed "
+                    "source=%s session_id=%s user_id=%s",
+                    name,
+                    session_id,
+                    user_id,
+                    exc_info=result,
+                )
+                source[name] = default
+            else:
+                source[name] = result
+        return source
 
     async def _load_long_term_documents(self, user_id: str) -> dict[str, dict[str, Any]]:
-        """Read all managed long-term memory keys for the current user."""
+        """Read all managed long-term memory keys plus the reflection rules document.
+
+        Uses a single batched store read when the store exposes ``get_documents_by_keys``
+        (one MongoDB query for every key), otherwise falls back to concurrent per-key
+        reads so any store/fake without the batch method keeps working.
+        """
 
         namespace = user_memory_namespace(self._namespace_prefix, user_id)
+        batch_get = getattr(self._memory_store, "get_documents_by_keys", None)
+        if callable(batch_get):
+            items_by_key = await asyncio.to_thread(
+                batch_get, namespace, list(_LOAD_DOCUMENT_KEYS)
+            )
+            return {
+                _SECTION_BY_KEY[key]: _document_from_store_item(
+                    items_by_key.get(key), _SECTION_BY_KEY[key]
+                )
+                for key in _LOAD_DOCUMENT_KEYS
+            }
         items = await asyncio.gather(
             *[
                 asyncio.to_thread(self._memory_store.get, namespace, key)
-                for key in LONG_TERM_MEMORY_KEYS
+                for key in _LOAD_DOCUMENT_KEYS
             ]
         )
         documents = {
             _SECTION_BY_KEY[key]: _document_from_store_item(item, _SECTION_BY_KEY[key])
-            for key, item in zip(LONG_TERM_MEMORY_KEYS, items, strict=True)
+            for key, item in zip(_LOAD_DOCUMENT_KEYS, items, strict=True)
         }
         return documents
 
@@ -464,6 +507,7 @@ class LongTermMemoryLoadNode:
                 "user_preferences",
                 "recent_interested_topics",
                 "explicit_memories",
+                "long_term_rules",
             )
         )
 
@@ -478,6 +522,7 @@ class LongTermMemoryLoadNode:
             "user_preferences",
             "recent_interests",
             "explicit_memories",
+            "long_term_rules",
         }
         for section, document in documents.items():
             if section in known_sections or not isinstance(document, dict):

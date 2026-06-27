@@ -10,6 +10,7 @@ from orange_agent.graph.nodes.long_term_memory_load import (
 )
 from orange_agent.long_term_memory import (
     EXPLICIT_MEMORIES_KEY,
+    LONG_TERM_RULES_KEY,
     RECENT_INTERESTS_KEY,
     USER_IDENTITY_KEY,
     USER_PREFERENCES_KEY,
@@ -580,3 +581,155 @@ def _agent_config(**overrides) -> AgentConfig:  # noqa: ANN003
     }
     base.update(overrides)
     return AgentConfig(**base)
+
+
+@pytest.mark.asyncio
+async def test_long_term_memory_load_includes_stabilized_long_term_rules() -> None:
+    """Stabilized reflection rules must reach the long_term_rules context section.
+
+    Regression: reflection._stabilize persists rules to LONG_TERM_RULES_KEY, but the
+    load node only iterated LONG_TERM_MEMORY_KEYS (which excludes that document), so
+    durable rules never reached the assembled context.
+    """
+
+    namespace = ("orange-agent", "user-1", "filesystem")
+    store = FakeMemoryStore(
+        filesystem={
+            (namespace, LONG_TERM_RULES_KEY): {
+                "content": json.dumps(
+                    {
+                        "version": 1,
+                        "type": "long_term_rules",
+                        "entries": [
+                            {
+                                "id": "tool_failure",
+                                "text": "工具失败后先收窄重试范围，再记录失败原因和可复现条件。",
+                                "category": "reflection_rule",
+                                "status": "stable",
+                            }
+                        ],
+                    }
+                ),
+                "encoding": "utf-8",
+                "kind": "long_term_memory",
+            },
+        },
+    )
+    model = FakeMemoryOrganizerModel()
+    node = LongTermMemoryLoadNode(
+        LongTermMemoryLoadNodeConfig(enabled=True),
+        memory_store=store,
+        model=model,
+    )
+
+    result = await node({"user_id": "user-1", "session_id": "abc", "messages": []})
+
+    memory = result[USER_LONG_TERM_MEMORY_STATE_KEY]
+    # The reflection rule reaches the context section. Entry passes through
+    # _normalize_entries, which augments it with semantic_key/timestamps, so assert on the
+    # stable identifying fields rather than exact equality.
+    assert len(memory["long_term_rules"]) == 1
+    rule = memory["long_term_rules"][0]
+    assert rule["id"] == "tool_failure"
+    assert rule["text"] == "工具失败后先收窄重试范围，再记录失败原因和可复现条件。"
+    assert rule["category"] == "reflection_rule"
+    assert rule["status"] == "stable"
+    # Deterministic assembly only: a configured-but-unused organizer model is never called.
+    assert model.calls == []
+    assert (namespace, LONG_TERM_RULES_KEY) in store.gets
+
+
+class _DocumentsFailingStore(FakeMemoryStore):
+    """Store whose managed-document reads fail, to test per-source isolation."""
+
+    def get(self, namespace, key):  # noqa: ANN001
+        raise RuntimeError("documents unavailable")
+
+    def get_documents_by_keys(self, namespace, keys):  # noqa: ANN001
+        raise RuntimeError("documents unavailable")
+
+
+class _BatchDocumentStore(FakeMemoryStore):
+    """Store exposing a single-query batch document read."""
+
+    def __init__(self, documents_by_key=None, **kwargs) -> None:  # noqa: ANN001, ANN003
+        super().__init__(**kwargs)
+        self.documents_by_key = documents_by_key or {}
+        self.batch_calls = []
+
+    def get_documents_by_keys(self, namespace, keys):  # noqa: ANN001
+        self.batch_calls.append((namespace, tuple(keys)))
+        return {
+            key: (
+                SimpleNamespace(value=self.documents_by_key[key])
+                if key in self.documents_by_key
+                else None
+            )
+            for key in keys
+        }
+
+    def get(self, namespace, key):  # noqa: ANN001
+        raise AssertionError("per-key get must not run when batch read is available")
+
+
+@pytest.mark.asyncio
+async def test_long_term_memory_load_isolates_document_failure_from_other_sources() -> None:
+    """A managed-document read failure degrades only that source, not all memory."""
+
+    memories = [{"summary": "Compressed context.", "raw_turn_ids": ["turn-1"]}]
+    store = _DocumentsFailingStore(compressed_memories=memories)
+    node = LongTermMemoryLoadNode(
+        LongTermMemoryLoadNodeConfig(enabled=True),
+        memory_store=store,
+        agent_config=_agent_config(),
+        experience_vector_store=FakeExperienceLessonStore(),
+        model=FakeMemoryOrganizerModel(),
+    )
+
+    result = await node({"user_id": "user-1", "session_id": "abc", "messages": []})
+
+    memory = result[USER_LONG_TERM_MEMORY_STATE_KEY]
+    # Compressed memories still load even though the document read raised.
+    assert memory["compressed_memories"] == memories
+    assert memory["user_preferences"] == []
+    assert memory["user_identity"] == []
+
+
+@pytest.mark.asyncio
+async def test_long_term_memory_load_uses_batch_document_read_when_available() -> None:
+    """When the store offers a batch read, documents load in one call (no per-key get)."""
+
+    namespace = ("orange-agent", "user-1", "filesystem")
+    preferences_doc = {
+        "content": json.dumps(
+            {
+                "version": 1,
+                "type": "user_preferences",
+                "entries": [{"id": "pref-1", "text": "User prefers concise answers."}],
+            }
+        ),
+        "encoding": "utf-8",
+        "kind": "long_term_memory",
+    }
+    store = _BatchDocumentStore(
+        documents_by_key={(namespace, USER_PREFERENCES_KEY): None}  # placeholder, replaced below
+    )
+    # Key the batch payload by the bare key (the node passes keys, not (namespace, key)).
+    store.documents_by_key = {USER_PREFERENCES_KEY: preferences_doc}
+    node = LongTermMemoryLoadNode(
+        LongTermMemoryLoadNodeConfig(enabled=True),
+        memory_store=store,
+        agent_config=_agent_config(),
+        experience_vector_store=FakeExperienceLessonStore(),
+        model=FakeMemoryOrganizerModel(),
+    )
+
+    result = await node({"user_id": "user-1", "session_id": "abc", "messages": []})
+
+    memory = result[USER_LONG_TERM_MEMORY_STATE_KEY]
+    assert [entry["text"] for entry in memory["user_preferences"]] == [
+        "User prefers concise answers."
+    ]
+    # Exactly one batched read covering every managed document key, no per-key get.
+    assert len(store.batch_calls) == 1
+    assert store.gets == []

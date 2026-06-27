@@ -127,6 +127,41 @@ def test_mongo_memory_store_put_get_search_delete_isolates_namespaces() -> None:
     assert store.get(user_2, "/memories/AGENTS.md") is not None
 
 
+def test_mongo_memory_store_get_documents_by_keys_batches_and_isolates_namespace() -> None:
+    store = MongoMemoryStore(FakeCollection())
+    user_1 = user_memory_namespace("orange-agent", "user-1")
+    user_2 = user_memory_namespace("orange-agent", "user-2")
+    store.put(user_1, "/memories/user_preferences.json", {"content": "prefs", "kind": "memory"})
+    store.put(user_1, "/memories/user_identity.json", {"content": "identity", "kind": "memory"})
+    store.put(user_2, "/memories/user_preferences.json", {"content": "other", "kind": "memory"})
+
+    result = store.get_documents_by_keys(
+        user_1,
+        [
+            "/memories/user_preferences.json",
+            "/memories/user_identity.json",
+            "/memories/missing.json",
+        ],
+    )
+
+    assert result["/memories/user_preferences.json"].value["content"] == "prefs"
+    assert result["/memories/user_identity.json"].value["content"] == "identity"
+    assert result["/memories/missing.json"] is None
+    # Only the requested keys are returned, and the other user's doc never leaks in.
+    assert set(result) == {
+        "/memories/user_preferences.json",
+        "/memories/user_identity.json",
+        "/memories/missing.json",
+    }
+
+
+def test_mongo_memory_store_get_documents_by_keys_empty_keys_skips_query() -> None:
+    store = MongoMemoryStore(FakeCollection())
+    namespace = user_memory_namespace("orange-agent", "user-1")
+
+    assert store.get_documents_by_keys(namespace, []) == {}
+
+
 def test_mongo_memory_store_async_methods() -> None:
     async def run() -> None:
         store = MongoMemoryStore(FakeCollection())
@@ -804,6 +839,13 @@ def _matches(document: dict[str, Any], query: dict[str, Any]) -> bool:
             else:
                 text = str(actual)
             if not re.search(expected["$regex"], text, flags=flags):
+                return False
+        elif isinstance(expected, dict) and "$in" in expected:
+            candidates = expected["$in"]
+            if isinstance(actual, list):
+                if not any(item in candidates for item in actual):
+                    return False
+            elif actual not in candidates:
                 return False
         elif actual != expected:
             return False
