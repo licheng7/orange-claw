@@ -1,0 +1,43 @@
+# 变更记录 2026-06-28-08-25-26
+
+## 背景
+
+主 Agent 是 `qwen3.7-max`（纯文本），调研网址时 web 抽取工具只返回页面文字、**丢弃所有图片**，所以网页里的流程图/架构图读不到。多模态能力（`qwen3.7-plus` via bailian_multimodal）此前只服务于"上传附件"流程（本地文件→base64），不支持远程图片 URL，也没有可被 Agent 调用的工具。
+
+本次新增"网页图片读取"能力：让纯文本主模型在调研网址时也能读懂页面流程图。用户已确认：**读图先直传 URL、失败再下载 base64**；**两步 Agent 驱动工具**。
+
+## 改动
+
+### 1. 新增 SSRF 防护抓取 `web_fetch.py`
+- `is_safe_public_url`（仅 http/https，解析主机 IP，屏蔽 loopback/private/link-local/reserved，防 SSRF）、`fetch_text`（取 HTML，限超时/重定向/字节）、`fetch_image_data_url`（取图片→base64 data URL，带 Referer 过简单防盗链，校验 content-type 为 image/*）。
+
+### 2. 新增多模态描述 `multimodal/image_describe.py`
+- `describe_image(image_url, prompt, model, url, api_key, ..., prefer_url_passthrough=True)`：先把远程图片 URL 直传给 OpenAI 兼容多模态模型；失败→经 `fetch_image_data_url` 下载为 base64 再重试；两路都失败抛 `ImageDescribeError`。复用 attachment 节点的 vision 调用形态。
+- `prompts/attachment.py` 新增 `render_web_image_describe_prompt(focus)`：要求把流程图/架构图按"节点→连线→分支→步骤"结构化转述并提取图中文字。
+
+### 3. 新增两个工具（一类一文件）
+- `tools/web_image_extractor.py::PageImageExtractorTool` → 工具 `extract_page_images(url)`：抓页面 HTML，用 bs4 解析 `<img>`/`<picture>`/lazy-load/srcset，相对路径转绝对、去重、上限、附 alt + figcaption 上下文，返回 JSON 列表。
+- `tools/web_image_reader.py::WebImageReaderTool` → 工具 `read_image(image_url, focus)`：调 `describe_image` 返回结构化文字描述，失败返回安全错误文案。
+
+### 4. 配置 + 注册 + 提示
+- `config.py` 新增 `WebImageReaderConfig`（enabled/model/url/api_key/上限/超时/`prefer_url_passthrough` + `is_configured()`），挂到 `AgentWebConfig.image_reader`。
+- `agent.py` 新增 `_append_web_image_tools`：在 `_build_tools` 里 web 启用时注册——`extract_page_images` 始终注册（只抓 HTML 无需模型）；`read_image` 仅在多模态模型配齐时注册（否则告警跳过）。与 provider 无关，bailian/tavily 都生效。
+- `prompts/agent.py` 的 web 路由新增图片读取指引：含流程图且文字不足时先 `extract_page_images` 再对相关图 `read_image`，不读装饰图，并说明只支持静态 `<img>`。
+- 模板 + live yaml 在 `agent.web` 下新增 `image_reader` 配置块及逐字段注释。
+
+## 已知限制
+- 只覆盖静态 `<img>`/`<picture>`/srcset；JS 动态渲染图、内联 `<svg>` 抓不到（需无头浏览器，列为后续）。
+- 防盗链/需鉴权图：下载回退带 Referer 能救一部分，非全部。
+- 每次 `read_image` ≈ 一次多模态调用（较慢/贵），靠 Agent 自己挑图控制量。
+
+## 端到端流程
+`web_search`/`web_extractor`（文字）→ 发现流程图 → `extract_page_images(url)`（列图）→ 选相关图 `read_image(url, focus)`（读懂）→ 综合作答。
+
+## 测试
+- 新增 `tests/test_web_image_tools.py`（15 个）：SSRF 守卫（非 http/内网/公网）、describe_image 直传成功 + base64 回退 + 双失败、extract_page_images 解析/相对转绝对/去重/上限/抓取失败、read_image 成功/失败/空 URL、工具注册三态门控。
+- `python -m pytest tests/test_web_image_tools.py`：15 passed；`tests/test_agent_config.py tests/test_prompts.py tests/test_graph_config.py` 188 passed（无回归）。
+- `ruff` 改动文件全过；`orange-agent --config config/orange-agent.yaml --check` 通过，image_reader 从 live 配置读取 configured=True。
+
+## 未纳入
+- live `config/orange-agent.yaml`（gitignored）也加了 image_reader 块，仅本机运行用，不进 git。
+- `tests/test_graph_config.py` 改动是外部写入者的（memory_route_gate 字段改名），非本次内容。

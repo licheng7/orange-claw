@@ -26,13 +26,14 @@ from orange_agent.memory_inspect import (
 )
 from orange_agent.memory_search import MEMORY_SEARCH_TOOL_NAME, MemorySearchTool
 from orange_agent.memory_store import MongoMemoryStore
-from orange_agent.reflection import ReflectionMemory
 from orange_agent.middleware.dangerous_execute import DangerousExecuteApprovalMiddleware
 from orange_agent.middleware.execution_logging import ExecutionLoggingMiddleware
+from orange_agent.middleware.experience_retry import ToolFailureExperienceMiddleware
 from orange_agent.middleware.tool_loop_guard import ToolLoopGuardMiddleware
 from orange_agent.prompts.agent import render_agent_system_prompt
 from orange_agent.recent_profile_memory import RecentProfileMemoryUpdater
 from orange_agent.redis_checkpoint import PlainRedisCheckpointSaver
+from orange_agent.reflection import ReflectionMemory
 from orange_agent.sandbox import OrangeSandboxBackend
 from orange_agent.scheduled_task_tools import build_scheduled_task_tools
 from orange_agent.short_term_memory import ShortTermMemoryQueue
@@ -410,6 +411,40 @@ def _user_sandbox_backend_factory(
     return backend_for_runtime
 
 
+def _append_web_image_tools(tools: list[Any], image_reader: Any) -> None:
+    """Register the web image tools (extract_page_images + read_image) when enabled.
+
+    ``extract_page_images`` only fetches HTML and is registered whenever image reading is
+    enabled. ``read_image`` needs the multimodal model endpoint, so it is registered only
+    when ``image_reader`` is fully configured; otherwise a warning notes it is unavailable.
+    """
+
+    if not getattr(image_reader, "enabled", False):
+        return
+    from orange_agent.tools.web_image_extractor import PageImageExtractorTool
+    from orange_agent.tools.web_image_reader import WebImageReaderTool
+
+    tools.append(
+        PageImageExtractorTool(
+            max_images_per_page=image_reader.max_images_per_page,
+            fetch_timeout_seconds=image_reader.fetch_timeout_seconds,
+        ).as_tool()
+    )
+    if not image_reader.is_configured():
+        logger.warning("agent.web.image_reader.read_image_unavailable_unconfigured")
+        return
+    tools.append(
+        WebImageReaderTool(
+            model=image_reader.model,
+            url=image_reader.url,
+            api_key=image_reader.api_key.get_secret_value() if image_reader.api_key else "",
+            timeout_seconds=image_reader.fetch_timeout_seconds,
+            max_image_bytes=image_reader.max_image_bytes,
+            prefer_url_passthrough=image_reader.prefer_url_passthrough,
+        ).as_tool()
+    )
+
+
 def _build_tools(
     config: AgentConfig,
     *,
@@ -447,6 +482,7 @@ def _build_tools(
     tools.append({"type": "code_interpreter"})
     if not config.web.enabled:
         return tools
+    _append_web_image_tools(tools, config.web.image_reader)
     if config.web.provider == "bailian":
         tools.append({"type": "web_search"})
         tools.append({"type": "web_extractor"})
@@ -673,7 +709,34 @@ def _build_middleware(
     ]
     if config.interpreter.enabled:
         middleware.append(_build_code_interpreter_middleware(config.interpreter, tools))
+    experience_retry_middleware = _build_experience_retry_middleware(config)
+    if experience_retry_middleware is not None:
+        middleware.append(experience_retry_middleware)
     return middleware
+
+
+def _build_experience_retry_middleware(
+    config: AgentConfig,
+) -> ToolFailureExperienceMiddleware | None:
+    """Build the tool-failure experience middleware when the feature is fully enabled.
+
+    Returns ``None`` (so nothing is appended) unless experience memory, Milvus, and the
+    ``tool_failure_injection_enabled`` opt-in are all on. The experience memory is built
+    lazily from config alone — it shares ``ExperienceLessonMemory.from_agent`` semantics
+    without needing the not-yet-built agent handle.
+    """
+
+    experience_config = config.memory.experience
+    if not experience_config.tool_failure_injection_enabled:
+        return None
+    if not experience_config.enabled or not config.milvus.enabled:
+        return None
+    experience_memory = ExperienceLessonMemory(config=config, lazy_dependencies=True)
+    return ToolFailureExperienceMiddleware(
+        enabled=True,
+        experience_memory=experience_memory,
+        max_lessons=experience_config.retry_max_lessons,
+    )
 
 
 def _config_secret_values(config: AgentConfig) -> list[str]:

@@ -59,3 +59,35 @@ def render_multimodal_attachment_parse_prompt() -> PromptSpec:
             "如果是文档，请总结结构、主要事实和可引用的文本。"
         ),
     )
+
+
+def render_web_image_describe_prompt(focus: str = "") -> PromptSpec:
+    """渲染网页图片（尤其流程图/架构图/图表）的多模态描述提示。
+
+    ``focus`` 注入用户当前的调研目标，让模型只提取与之相关的图中信息。
+    """
+
+    focus_line = (
+        f"\n用户当前关注：{focus.strip()}。请优先提取与之相关的信息。" if focus.strip() else ""
+    )
+    return PromptSpec(
+        id="web.image_describe",
+        version="1.0",
+        kind=PromptKind.ATTACHMENT,
+        used_by="orange_agent.multimodal.image_describe.describe_image",
+        purpose="Describe a web image (especially flowcharts/diagrams) as structured text.",
+        output_contract=(
+            "Plain text. For flowcharts/diagrams: structured description of nodes, edges, "
+            "branches and ordered steps. No invented facts."
+        ),
+        text=(
+            "请阅读这张来自网页的图片，并用文字完整转述其信息。"
+            "如果它是流程图、架构图、时序图或图表，请按"
+            "“节点/步骤 → 连线/箭头方向 → 分支与条件 → 整体逻辑顺序”结构化描述其流程，"
+            "并提取图中所有可见文字、标签和数值。"
+            "如果只是装饰性图片或图标，请直接说明“无有效信息”。"
+            "不要编造图中不存在的内容；不确定处请标注。"
+            f"{focus_line}"
+        ),
+    )
+

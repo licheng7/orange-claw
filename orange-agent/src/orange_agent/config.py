@@ -662,12 +662,40 @@ class AgentMilvusConfig(BaseModel):
         return value
 
 
+class WebImageReaderConfig(BaseModel):
+    """Multimodal web-image reading tool settings (extract_page_images + read_image)."""
+
+    enabled: bool = True
+    model: str = "qwen3.7-plus"
+    url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    api_key: SecretStr | None = None
+    max_images_per_page: int = Field(default=20, ge=1)
+    fetch_timeout_seconds: float = Field(default=15.0, gt=0)
+    max_image_bytes: int = Field(default=10 * 1024 * 1024, ge=1)
+    prefer_url_passthrough: bool = True
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _empty_api_key_to_none(cls, value: object) -> object:
+        """Treat an empty image-reader API key as unconfigured."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    def is_configured(self) -> bool:
+        """Return whether the multimodal model endpoint is fully configured."""
+
+        return bool(self.model and self.url and self.api_key)
+
+
 class AgentWebConfig(BaseModel):
     """Web research tool settings for Bailian built-ins or Tavily integrations."""
 
     enabled: bool = False
     provider: Literal["bailian", "tavily"] = "bailian"
     tavily_api_key: SecretStr | None = None
+    image_reader: WebImageReaderConfig = Field(default_factory=WebImageReaderConfig)
     search_max_results: int = Field(default=5, ge=1)
     search_topic: Literal["general", "news", "finance"] = "general"
     extract_depth: Literal["basic", "advanced"] = "basic"

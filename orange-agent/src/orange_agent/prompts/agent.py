@@ -88,6 +88,16 @@ def render_agent_system_prompt(config: AgentConfig) -> PromptSpec:
             "- 一旦搜索或抽取返回了可用证据，就基于这些证据总结并回答，不要为了确认反复搜索。\n"
             "- 不要为了求稳反复搜索/抽取。通常最多一次搜索加一次抽取，除非用户明确要求深入研究。"
         )
+    if config.web.enabled and config.web.image_reader.enabled:
+        web_rules += (
+            "\n\n网页图片/流程图读取：\n"
+            "- 当调研的网页含流程图、架构图、时序图、图表等图片，且仅靠文字抽取不足以理解时，"
+            "先调用 extract_page_images(url) 列出页面图片（含 alt 和邻近说明）。\n"
+            "- 再对其中与当前问题相关的图调用 read_image(image_url, focus=...)，把图中流程/结构/"
+            "文字转成文字，然后并入回答。focus 写清你想从该图了解什么。\n"
+            "- 不要对装饰性小图、图标、头像、广告位调用 read_image；按相关性挑选，控制调用次数。\n"
+            "- 只能读取静态 <img> 图片；JS 动态渲染的图或内联 SVG 可能列不出来，遇到时如实说明。"
+        )
     scheduled_task_rules = ""
     if config.scheduled_tasks.enabled:
         scheduled_task_rules = (

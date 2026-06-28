@@ -127,6 +127,24 @@ agent:
     exa_api_key: ""
     # Exa 语义搜索返回结果数量，最小值为 1；不能为空或 null。
     exa_max_results: 5
+    # 网页图片/流程图读取工具配置（与 provider 无关，bailian/tavily 都生效）。注册 extract_page_images（列出页面 <img> 图片）与 read_image（用多模态模型把单张图转成文字），让纯文本主模型也能读懂网页里的流程图/架构图/图表。
+    image_reader:
+      # 是否启用图片读取工具；true 注册工具，false 不注册；不能为空或 null。
+      enabled: true
+      # 多模态模型名称；为空时 read_image 不注册（仅注册 extract_page_images）。建议用多模态模型，如 qwen3.7-plus。
+      model: "qwen3.7-plus"
+      # 多模态模型 OpenAI 兼容 base URL；为空时 read_image 不注册。
+      url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      # 多模态模型 API key；为空字符串或 null 时 read_image 不注册（extract_page_images 仍可用）。
+      api_key: "<REDACTED_API_KEY>"
+      # extract_page_images 单页最多返回的图片数量，最小值为 1；超过后截断。
+      max_images_per_page: 20
+      # 抓取网页 HTML / 下载图片的 HTTP 超时时间，单位秒；必须大于 0。
+      fetch_timeout_seconds: 15
+      # 下载单张图片回退为 base64 时的最大字节数，最小值为 1；超过则该图读取失败。
+      max_image_bytes: 10485760
+      # 是否优先把图片远程 URL 直接传给多模态模型；true 先直传、失败再下载 base64；false 总是先下载再内联。
+      prefer_url_passthrough: true
   # Agent 记忆系统配置。
   memory:
     # 是否启用长期记忆与相关记忆持久化能力。
