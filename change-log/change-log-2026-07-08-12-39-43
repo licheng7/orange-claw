@@ -1,0 +1,8 @@
+本次变更：
+
+1. 将 Agent 回复相关度审核模型的单次 LLM 评估调用超时时间从 10 秒调整为 60 秒。
+
+影响范围：
+
+1. 配置项位置：config/orange-agent.yaml 中的 graph.nodes.response_relevance_review.review_timeout_seconds。
+2. 审核模型单次调用等待时间变长；在 review_retry_attempts=1 的当前配置下，审核模型最坏等待时间约为 60 秒 x 2 次。

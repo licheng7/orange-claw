@@ -1,0 +1,4 @@
+本次变更：
+- 新增会话 mailbox 目标解析服务和内部解析接口，支持按 session_id、user_id、user_name 解析唯一投递目标。
+- 新增 DeepAgents 工具 send_session_mailbox_message，复用现有 session mailbox 投递接口，并加入目标选择与发送确认。
+- 更新工具注册、系统提示、配置注释和相关测试，补充同名多候选、冲突参数、确认发送等回归覆盖。

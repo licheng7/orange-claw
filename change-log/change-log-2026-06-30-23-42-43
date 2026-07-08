@@ -1,0 +1,3 @@
+将 Gateway 配置模板中的 Kafka 主机地址从占位域名更新为 10.88.7.104。
+
+确认当前运行配置 config/orange-gateway.yaml 的 Kafka 主机地址已经是 10.88.7.104，无需额外修改。

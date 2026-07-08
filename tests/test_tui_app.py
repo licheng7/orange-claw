@@ -6,6 +6,7 @@ from io import StringIO
 import pytest
 from orange_channel.tui.app import (
     CLEAR_SCREEN,
+    FREEFORM_ASK_OPTION,
     HELP_TEXT,
     REMOTE_GATEWAY_COMMANDS,
     SLASH_COMMANDS,
@@ -47,6 +48,7 @@ from orange_channel.tui.config import (
     load_tui_config,
 )
 from orange_channel.tui.welcome import WELCOME_MESSAGES
+from orange_common.attachments import MAX_ATTACHMENT_BYTES
 from textual import events
 from textual.widgets import Footer, ListView, Static
 
@@ -324,6 +326,33 @@ def test_chat_attachment_manager_prepares_file_uri_payload(tmp_path) -> None:  #
     assert attachment.filename == "note.txt"
     assert attachment.content_base64 == "aGVsbG8="
     assert is_single_local_file_paste(path.as_uri())
+
+
+def test_chat_attachment_manager_prepares_html_payload(tmp_path) -> None:  # noqa: ANN001
+    """Verify local HTML files follow the shared attachment upload contract."""
+
+    path = tmp_path / "page.html"
+    path.write_text("<h1>hi</h1>", encoding="utf-8")
+    manager = ChatAttachmentManager()
+
+    attachment = manager.attach_pasted_path(str(path))
+
+    assert attachment.filename == "page.html"
+    assert attachment.mime_type == "text/html"
+    assert attachment.size_bytes == 11
+    assert attachment.content_base64 == "PGgxPmhpPC9oMT4="
+
+
+def test_chat_attachment_manager_rejects_file_over_upload_limit(tmp_path) -> None:  # noqa: ANN001
+    """Reject local files larger than the shared raw attachment byte limit."""
+
+    path = tmp_path / "large.txt"
+    path.write_bytes(b"x" * (MAX_ATTACHMENT_BYTES + 1))
+    manager = ChatAttachmentManager()
+    limit_mib = MAX_ATTACHMENT_BYTES // (1024 * 1024)
+
+    with pytest.raises(AttachmentError, match=f"附件不能超过 {limit_mib} MiB"):
+        manager.attach_pasted_path(str(path))
 
 
 def test_chat_attachment_manager_extracts_mixed_input_path_and_question(tmp_path) -> None:  # noqa: ANN001
@@ -679,6 +708,7 @@ def test_help_command_prints_available_commands() -> None:
     assert "/clear" in output.getvalue()
     assert "/status" in output.getvalue()
     assert "/keys" in output.getvalue()
+    assert "/attach" in output.getvalue()
     assert "/cancel" not in output.getvalue()
     assert "/new-session" in output.getvalue()
     assert "/exit" in output.getvalue()
@@ -692,6 +722,7 @@ def test_help_text_is_built_from_shared_command_definitions() -> None:
         "/clear",
         "/status",
         "/keys",
+        "/attach",
         "/cancel",
         "/new-session",
         "/exit",
@@ -712,8 +743,19 @@ def test_new_session_is_marked_as_remote_command() -> None:
     [
         (
             "/",
-            ["/help", "/clear", "/status", "/keys", "/cancel", "/new-session", "/exit", "/quit"],
+            [
+                "/help",
+                "/clear",
+                "/status",
+                "/keys",
+                "/attach",
+                "/cancel",
+                "/new-session",
+                "/exit",
+                "/quit",
+            ],
         ),
+        ("/a", ["/attach"]),
         ("/s", ["/status"]),
         ("/k", ["/keys"]),
         ("/c", ["/clear", "/cancel"]),
@@ -879,6 +921,24 @@ def test_stream_chat_response_prints_gateway_error() -> None:
     )
 
 
+def test_stream_chat_response_prints_notice_message() -> None:
+    websocket = FakeWebSocket(
+        [
+            {
+                "type": "chat.notice",
+                "session_id": "default",
+                "trace_id": "oc-trace-1",
+                "message": "回答已完成，无需取消。",
+            },
+        ]
+    )
+    output = StringIO()
+
+    asyncio.run(stream_chat_response(websocket, output))
+
+    assert output.getvalue() == "orange> 回答已完成，无需取消。\n"
+
+
 def test_stream_chat_response_prints_canceled_message() -> None:
     websocket = FakeWebSocket(
         [
@@ -984,6 +1044,25 @@ def test_stream_chat_response_ignores_waiting_trace_heartbeat() -> None:
     assert output.getvalue() == "orange> hello\n"
 
 
+def test_stream_chat_response_keeps_running_after_scheduled_task_completion() -> None:
+    """Verify out-of-band scheduler notifications do not terminate a streaming turn."""
+
+    websocket = FakeWebSocket(
+        [
+            {"type": "chat.started", "session_id": "default"},
+            {"type": "chat.delta", "session_id": "default", "content": "hello"},
+            {"type": "scheduled_task.completed", "content": "该喝水啦"},
+            {"type": "chat.delta", "session_id": "default", "content": " world"},
+            {"type": "chat.done", "session_id": "default"},
+        ]
+    )
+    output = StringIO()
+
+    asyncio.run(stream_chat_response(websocket, output))
+
+    assert output.getvalue() == "orange> hello\norange> 该喝水啦\norange>  world\n"
+
+
 def test_stream_chat_response_prints_question_ask_event() -> None:
     websocket = FakeWebSocket(
         [
@@ -1052,29 +1131,41 @@ def test_format_gateway_event_appends_streaming_agent_content() -> None:
     assert interrupt_id is None
 
 
-def test_format_gateway_event_displays_queue_events() -> None:
-    """Verify server-side queue events render as visible status lines."""
+def test_format_gateway_event_ignores_initial_queue_ack() -> None:
+    """Verify queue acknowledgements do not render in the transcript."""
     text, agent_content, agent_active, interrupt_id = format_gateway_event(
         {
             "type": "chat.queued",
             "session_id": "default",
             "trace_id": "trace-1",
-            "queue_position": 2,
+            "queue_position": 0,
         },
         agent_content="",
         agent_active=False,
     )
 
-    assert text == "queue> 已排队，当前位置 2"
+    assert text is None
     assert agent_content == ""
     assert agent_active is False
     assert interrupt_id is None
-    assert format_queue_event(
+    assert format_queue_event({"type": "chat.dequeued"}) is None
+
+
+def test_format_gateway_event_ignores_queue_updates() -> None:
+    """Verify queue position updates remain internal and transcript-silent."""
+    text, agent_content, agent_active, interrupt_id = format_gateway_event(
         {
             "type": "queue.position_changed",
-            "items": [{"trace_id": "trace-1", "queue_position": 1}],
-        }
-    ) == "queue> trace-1:1"
+            "items": [{"trace_id": "trace-1", "queue_position": 2}],
+        },
+        agent_content="",
+        agent_active=False,
+    )
+
+    assert text is None
+    assert agent_content == ""
+    assert agent_active is False
+    assert interrupt_id is None
 
 
 def test_format_gateway_event_shows_progress_text_after_started() -> None:
@@ -1132,6 +1223,31 @@ def test_format_gateway_event_shows_planning_trace_without_changing_agent_conten
     )
 
     assert text == "progress> 1. Inspect files"
+    assert agent_content == "hello"
+    assert agent_active
+    assert interrupt_id is None
+
+
+def test_format_gateway_event_shows_plan_update_todos() -> None:
+    text, agent_content, agent_active, interrupt_id = format_gateway_event(
+        {
+            "type": "chat.trace",
+            "kind": "plan_update",
+            "message": "执行计划更新：进行中：Inspect files",
+            "todos": [
+                {"content": "Inspect files", "status": "in_progress"},
+                {"content": "Patch tests", "status": "pending"},
+            ],
+        },
+        agent_content="hello",
+        agent_active=True,
+    )
+
+    assert text == (
+        "progress> 执行计划更新：进行中：Inspect files\n"
+        "plan> [in_progress] Inspect files\n"
+        "plan> [pending] Patch tests"
+    )
     assert agent_content == "hello"
     assert agent_active
     assert interrupt_id is None
@@ -1207,6 +1323,23 @@ def test_format_gateway_event_displays_error_trace_id() -> None:
     assert interrupt_id is None
 
 
+def test_format_gateway_event_displays_notice_without_error_style() -> None:
+    text, agent_content, agent_active, interrupt_id = format_gateway_event(
+        {
+            "type": "chat.notice",
+            "message": "回答已完成，无需取消。",
+            "trace_id": "oc-trace-1",
+        },
+        agent_content="hello",
+        agent_active=True,
+    )
+
+    assert text == "orange> 回答已完成，无需取消。"
+    assert agent_content == ""
+    assert not agent_active
+    assert interrupt_id is None
+
+
 def test_format_gateway_event_displays_scheduled_task_completion() -> None:
     text, agent_content, agent_active, interrupt_id = format_gateway_event(
         {"type": "scheduled_task.completed", "content": "该喝水啦"},
@@ -1215,6 +1348,21 @@ def test_format_gateway_event_displays_scheduled_task_completion() -> None:
     )
 
     assert text == "orange> 该喝水啦"
+    assert agent_content == ""
+    assert not agent_active
+    assert interrupt_id is None
+
+
+def test_format_gateway_event_ignores_empty_scheduled_task_completion() -> None:
+    """Verify empty scheduler completion notifications do not render blank output."""
+
+    text, agent_content, agent_active, interrupt_id = format_gateway_event(
+        {"type": "scheduled_task.completed", "content": ""},
+        agent_content="partial",
+        agent_active=True,
+    )
+
+    assert text is None
     assert agent_content == ""
     assert not agent_active
     assert interrupt_id is None
@@ -1268,7 +1416,7 @@ def test_terminal_repl_exits_cleanly_on_keyboard_interrupt() -> None:
 
 
 def test_tui_app_run_suppresses_keyboard_interrupt_traceback(monkeypatch, capsys) -> None:  # noqa: ANN001
-    def fake_textual_run(self) -> None:  # noqa: ANN001
+    def fake_textual_run(self, **kwargs) -> None:  # noqa: ANN001, ANN003
         raise KeyboardInterrupt
 
     monkeypatch.setattr("textual.app.App.run", fake_textual_run)
@@ -1276,6 +1424,21 @@ def test_tui_app_run_suppresses_keyboard_interrupt_traceback(monkeypatch, capsys
     OrangeTuiApp().run()
 
     assert capsys.readouterr().out == "\n"
+
+
+def test_tui_app_run_disables_textual_mouse_reporting(monkeypatch) -> None:  # noqa: ANN001
+    """Verify Textual is started without terminal mouse reporting by default."""
+
+    run_kwargs: dict[str, object] = {}
+
+    def fake_textual_run(self, **kwargs) -> None:  # noqa: ANN001, ANN003
+        run_kwargs.update(kwargs)
+
+    monkeypatch.setattr("textual.app.App.run", fake_textual_run)
+
+    OrangeTuiApp().run()
+
+    assert run_kwargs["mouse"] is False
 
 
 def test_textual_app_disables_default_palette_and_footer() -> None:
@@ -1323,6 +1486,7 @@ def test_textual_suggestions_show_and_filter_commands() -> None:
                 "/clear",
                 "/status",
                 "/keys",
+                "/attach",
                 "/cancel",
                 "/new-session",
                 "/exit",
@@ -1573,8 +1737,8 @@ def test_textual_paste_event_inserts_text_once() -> None:
     asyncio.run(run_test())
 
 
-def test_textual_paste_event_attaches_single_local_file_path(tmp_path) -> None:  # noqa: ANN001
-    """Verify single local file path paste is attached and not inserted as text."""
+def test_textual_paste_event_inserts_single_local_file_path(tmp_path) -> None:  # noqa: ANN001
+    """Verify local file path paste remains editable text until the user submits."""
 
     path = tmp_path / "note.txt"
     path.write_text("hello", encoding="utf-8")
@@ -1589,6 +1753,63 @@ def test_textual_paste_event_attaches_single_local_file_path(tmp_path) -> None: 
             await chat_input._on_message(events.Paste(str(path)))
             await pilot.pause()
 
+            assert chat_input.text == str(path)
+            assert app._attachments.payloads() == []
+
+    asyncio.run(run_test())
+
+
+def test_textual_submit_extracts_dragged_path_attachment(tmp_path) -> None:  # noqa: ANN001
+    """Verify path text inserted by terminal drag sends as an attachment on submit."""
+
+    path = tmp_path / "note.txt"
+    path.write_text("hello", encoding="utf-8")
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            chat_input = app.query_one("#input", ChatInput)
+            chat_input.load_text(str(path))
+            await app.submit_current_input()
+
+            payload = json.loads(websocket.sent[0])
+            assert payload["content"] == "请解析附件内容。"
+            assert payload["attachments"] == [
+                {
+                    "filename": "note.txt",
+                    "mime_type": "text/plain",
+                    "size_bytes": 5,
+                    "content_base64": "aGVsbG8=",
+                }
+            ]
+            assert chat_input.text == ""
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert "[附件: note.txt]" in transcript_text
+            assert str(path) not in transcript_text
+
+    asyncio.run(run_test())
+
+
+def test_textual_attach_command_adds_pending_attachment(tmp_path) -> None:  # noqa: ANN001
+    """Verify /attach provides a stable TUI attachment path entry point."""
+
+    path = tmp_path / "note.txt"
+    path.write_text("hello", encoding="utf-8")
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            chat_input = app.query_one("#input", ChatInput)
+            chat_input.load_text(f"/attach '{path}'")
+            await app.submit_current_input()
+
+            assert websocket.sent == []
             assert chat_input.text == ""
             assert app._attachments.payloads() == [
                 {
@@ -1598,6 +1819,57 @@ def test_textual_paste_event_attaches_single_local_file_path(tmp_path) -> None: 
                     "content_base64": "aGVsbG8=",
                 }
             ]
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert "附件已添加: note.txt" in transcript_text
+            assert "附件: note.txt (5 B)" in str(
+                app.query_one("#attachment-status", Static).content
+            )
+
+    asyncio.run(run_test())
+
+
+def test_textual_attach_command_attachment_is_sent_with_next_message(tmp_path) -> None:  # noqa: ANN001
+    """Verify a /attach file is uploaded with the next normal chat message."""
+
+    path = tmp_path / "note.txt"
+    path.write_text("hello", encoding="utf-8")
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            chat_input = app.query_one("#input", ChatInput)
+            chat_input.load_text(f"/attach {path}")
+            await app.submit_current_input()
+            chat_input.load_text("总结附件")
+            await app.submit_current_input()
+
+            payload = json.loads(websocket.sent[0])
+            assert payload["content"] == "总结附件"
+            assert payload["attachments"][0]["filename"] == "note.txt"
+            assert app._attachments.payloads() == []
+
+    asyncio.run(run_test())
+
+
+def test_textual_attach_command_requires_path() -> None:
+    """Verify /attach without a path gives a local usage error."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            chat_input = app.query_one("#input", ChatInput)
+            chat_input.load_text("/attach")
+            await app.submit_current_input()
+
+            assert websocket.sent == []
+            transcript_text = "\n".join(str(widget.content) for widget in app.query(Static))
+            assert "error> 用法：/attach <本地文件路径或 file:// URI>" in transcript_text
 
     asyncio.run(run_test())
 
@@ -1910,6 +2182,38 @@ def test_textual_gateway_events_update_session_and_clear_cancel_state() -> None:
     asyncio.run(run_test())
 
 
+def test_textual_notice_clears_cancel_pending_without_error_message() -> None:
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            app._chat_pending = True
+            app._cancel_pending = True
+            app._active_chat_session_id = "session-1"
+            app._render_gateway_text(
+                "chat.notice",
+                "orange> 回答已完成，无需取消。",
+            )
+
+            assert not app._chat_pending
+            assert not app._cancel_pending
+            assert app._active_chat_session_id is None
+            assert any(
+                str(widget.content) == "orange> 回答已完成，无需取消。"
+                and widget.has_class("system-message")
+                for widget in app.query(Static)
+            )
+            assert not any(
+                str(widget.content) == "orange> 回答已完成，无需取消。"
+                and widget.has_class("error-message")
+                for widget in app.query(Static)
+            )
+
+    asyncio.run(run_test())
+
+
 def test_textual_shift_enter_adds_newline_in_input() -> None:
     async def run_test() -> None:
         websocket = HoldingWebSocket()
@@ -2178,6 +2482,7 @@ def test_textual_input_hint_shows_shortcuts_below_input() -> None:
             hint_text = str(input_hint.content)
 
             assert "Ctrl+J" in hint_text
+            assert "粘贴路径发送或 /attach <path>" in hint_text
             assert "Esc" in hint_text
             assert "/cancel" in hint_text
             assert input_hint.parent is input_row.parent
@@ -2586,6 +2891,42 @@ def test_textual_completed_turn_divider_stays_after_completed_orange_message() -
     asyncio.run(run_test())
 
 
+def test_textual_scheduled_task_completion_preserves_active_chat_stream() -> None:
+    """Verify scheduler notifications do not clear the in-flight assistant response."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test():
+            app._render_gateway_text("chat.started", "orange> ")
+            app._render_gateway_text(
+                "chat.delta",
+                "orange> hello",
+                delta="hello",
+            )
+            app._render_gateway_text(
+                "scheduled_task.completed",
+                "orange> 该喝水啦",
+            )
+            app._render_gateway_text(
+                "chat.delta",
+                "orange> hello world",
+                delta=" world",
+            )
+            app._render_gateway_text("chat.done", "orange> hello world")
+
+            transcript_items = [str(widget.content) for widget in app.query(Static)]
+
+            assert "orange> hello world" in transcript_items
+            assert "orange> 该喝水啦" in transcript_items
+            assert app._agent_message is None
+            assert app._thinking_message is None
+
+    asyncio.run(run_test())
+
+
 def test_textual_keeps_only_last_five_completed_chat_turns() -> None:
     """Six completed ordinary chat turns leave only turns two through six visible."""
 
@@ -2732,8 +3073,6 @@ def test_textual_trace_updates_status_and_thinking_message() -> None:
 
         async with app.run_test():
             app._render_gateway_text("chat.started", "orange> ")
-            app._render_gateway_text("chat.delta", "orange> hello")
-            app._agent_content = "hello"
             app._render_gateway_text("chat.trace", "progress> 正在调用工具: lookup")
 
             status = str(app.query_one("#status", Static).content)
@@ -2742,12 +3081,14 @@ def test_textual_trace_updates_status_and_thinking_message() -> None:
             assert "正在调用工具: lookup" in status
             assert "progress> 正在调用工具: lookup" in transcript_items
             assert "orange> 正在调用工具: lookup" not in transcript_items
-            assert app._agent_content == "hello"
+            assert app._agent_content == ""
 
     asyncio.run(run_test())
 
 
 def test_textual_memory_search_trace_updates_single_thinking_message() -> None:
+    """Progress trace events overwrite one row instead of stacking transcript widgets."""
+
     async def run_test() -> None:
         websocket = HoldingWebSocket()
         connector = FakeConnector(websocket)
@@ -2766,22 +3107,49 @@ def test_textual_memory_search_trace_updates_single_thinking_message() -> None:
 
             # Status bar still shows only the latest trace line.
             assert "历史记忆检索完成，找到 2 条相关记忆" in status
-            # The fused thinking row accumulates both progress entries in one widget.
-            fused = next(
-                (item for item in transcript_items if "正在检索历史记忆..." in item),
-                "",
-            )
-            assert "正在检索历史记忆..." in fused
-            assert "历史记忆检索完成，找到 2 条相关记忆" in fused
-            assert all(
-                not item.startswith("orange> 历史记忆") for item in transcript_items
-            )
+            assert "progress> 正在检索历史记忆..." not in transcript_items
+            assert "progress> 历史记忆检索完成，找到 2 条相关记忆" in transcript_items
+            assert transcript_items.count("progress> 历史记忆检索完成，找到 2 条相关记忆") == 1
+
+    asyncio.run(run_test())
+
+
+def test_textual_plan_update_trace_renders_todo_lines() -> None:
+    """Plan update traces render the DeepAgents todo snapshot in the thinking row."""
+
+    async def run_test() -> None:
+        websocket = HoldingWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+        payload = {
+            "type": "chat.trace",
+            "kind": "plan_update",
+            "message": "执行计划更新：进行中：Inspect files",
+            "group": "plan",
+            "todos": [
+                {"content": "Inspect files", "status": "in_progress"},
+                {"content": "Patch tests", "status": "pending"},
+            ],
+        }
+
+        async with app.run_test():
+            app._render_gateway_text("chat.started", "orange> ")
+            text = format_trace_progress(payload)
+            assert text is not None
+            app._render_gateway_text("chat.trace", text, payload=payload)
+
+            status = str(app.query_one("#status", Static).content)
+            transcript_items = [str(widget.content) for widget in app.query(Static)]
+
+            assert "执行计划更新：进行中：Inspect files" in status
+            assert any("plan> [in_progress] Inspect files" in item for item in transcript_items)
+            assert any("plan> [pending] Patch tests" in item for item in transcript_items)
 
     asyncio.run(run_test())
 
 
 def test_textual_multiple_traces_fuse_into_single_thinking_message() -> None:
-    """Repeated public traces stay latest in status and accumulate in one thinking row."""
+    """Repeated public traces overwrite the same single thinking row."""
 
     async def run_test() -> None:
         websocket = HoldingWebSocket()
@@ -2790,7 +3158,6 @@ def test_textual_multiple_traces_fuse_into_single_thinking_message() -> None:
 
         async with app.run_test():
             app._render_gateway_text("chat.started", "orange> ")
-            app._render_gateway_text("chat.delta", "orange> answer")
             app._render_gateway_text("chat.trace", "progress> first")
             app._render_gateway_text("chat.trace", "progress> second")
 
@@ -2799,17 +3166,15 @@ def test_textual_multiple_traces_fuse_into_single_thinking_message() -> None:
 
             assert "second" in status
             assert "first" not in status
-            # Both progress entries are fused into a single thinking row.
-            fused = next((item for item in transcript_items if "progress> first" in item), "")
-            assert "progress> first" in fused
-            assert "progress> second" in fused
-            assert all(not item.startswith("orange> second") for item in transcript_items)
+            assert "progress> first" not in transcript_items
+            assert "progress> second" in transcript_items
+            assert transcript_items.count("progress> second") == 1
 
     asyncio.run(run_test())
 
 
 def test_textual_reasoning_and_trace_fuse_in_arrival_order() -> None:
-    """Model reasoning and execution progress merge into one thinking row, in order."""
+    """Model reasoning and execution progress share one progress row."""
 
     async def run_test() -> None:
         websocket = HoldingWebSocket()
@@ -2823,17 +3188,10 @@ def test_textual_reasoning_and_trace_fuse_in_arrival_order() -> None:
             app._render_gateway_text("chat.reasoning", "almost there")
 
             transcript_items = [str(widget.content) for widget in app.query(Static)]
-            fused = next((item for item in transcript_items if "let me think" in item), "")
-
-            assert "思考> let me think" in fused
-            assert "progress> calling tool" in fused
-            assert "思考> almost there" in fused
-            # Arrival order preserved within the fused thinking row.
-            assert (
-                fused.index("let me think")
-                < fused.index("calling tool")
-                < fused.index("almost there")
-            )
+            assert "progress> let me think" not in transcript_items
+            assert "progress> calling tool" not in transcript_items
+            assert "progress> almost there" in transcript_items
+            assert transcript_items.count("progress> almost there") == 1
 
     asyncio.run(run_test())
 
@@ -2881,27 +3239,27 @@ def test_textual_started_creates_single_thinking_placeholder() -> None:
     asyncio.run(run_test())
 
 
-def test_textual_delta_renders_answer_after_thinking_placeholder() -> None:
-    """The first delta adds real assistant content after the thinking row."""
+def test_textual_delta_removes_thinking_placeholder() -> None:
+    """The first delta hides progress because final assistant output is visible."""
 
     async def run_test() -> None:
         websocket = HoldingWebSocket()
         connector = FakeConnector(websocket)
         app = OrangeTuiApp(connector_factory=connector)
 
-        async with app.run_test():
+        async with app.run_test() as pilot:
             app._render_gateway_text("chat.started", "orange> 正在等待模型响应...")
             app._render_gateway_text("chat.started", "orange> 正在等待模型响应...")
             app._render_gateway_text("chat.delta", "orange> answer")
+            await pilot.pause()
 
             transcript_items = [str(widget.content) for widget in app.query(Static)]
 
-            assert "progress> 正在努力思考中..." in transcript_items
+            assert "progress> 正在努力思考中..." not in transcript_items
             assert "orange> 正在努力思考中..." not in transcript_items
             assert transcript_items.count("orange> answer") == 1
-            assert transcript_items.index(
-                "progress> 正在努力思考中..."
-            ) < transcript_items.index("orange> answer")
+            assert app._thinking_message is None
+            assert not app._thinking_message_is_placeholder
 
     asyncio.run(run_test())
 
@@ -2912,11 +3270,12 @@ def test_textual_trace_before_delta_orders_thinking_answer_and_divider() -> None
         connector = FakeConnector(websocket)
         app = OrangeTuiApp(connector_factory=connector)
 
-        async with app.run_test():
+        async with app.run_test() as pilot:
             app._render_gateway_text("chat.started", "orange> ")
             app._render_gateway_text("chat.trace", "progress> planning")
             app._render_gateway_text("chat.delta", "orange> answer")
             app._render_gateway_text("chat.done", "orange> answer")
+            await pilot.pause()
 
             relevant_items = []
             for widget in app.query(Static):
@@ -2927,16 +3286,17 @@ def test_textual_trace_before_delta_orders_thinking_answer_and_divider() -> None
                     relevant_items.append(content)
 
             assert relevant_items == [
-                "progress> planning",
                 "orange> answer",
-                relevant_items[2],
+                relevant_items[1],
             ]
-            assert re.fullmatch(r"----- \d{2}:\d{2} complete -+", relevant_items[2])
+            assert re.fullmatch(r"----- \d{2}:\d{2} complete -+", relevant_items[1])
 
     asyncio.run(run_test())
 
 
-def test_textual_trace_after_delta_still_updates_thinking_before_answer() -> None:
+def test_textual_trace_after_delta_does_not_restore_progress() -> None:
+    """Progress arriving after final output starts stays hidden."""
+
     async def run_test() -> None:
         websocket = HoldingWebSocket()
         connector = FakeConnector(websocket)
@@ -2958,16 +3318,17 @@ def test_textual_trace_after_delta_still_updates_thinking_before_answer() -> Non
                     relevant_items.append(content)
 
             assert relevant_items == [
-                "progress> late planning",
                 "orange> answer",
-                relevant_items[2],
+                relevant_items[1],
             ]
-            assert re.fullmatch(r"----- \d{2}:\d{2} complete -+", relevant_items[2])
+            assert re.fullmatch(r"----- \d{2}:\d{2} complete -+", relevant_items[1])
 
     asyncio.run(run_test())
 
 
 def test_textual_gateway_trace_persists_after_delta_without_merging() -> None:
+    """Completed turns hide the progress row and keep only the answer plus divider."""
+
     async def run_test() -> None:
         websocket = ScriptedWebSocket(
             [
@@ -2999,15 +3360,84 @@ def test_textual_gateway_trace_persists_after_delta_without_merging() -> None:
             transcript_items = [str(widget.content) for widget in app.query(Static)]
 
             assert "正在调用工具: lookup" not in status
-            assert "progress> 正在调用工具: lookup" in transcript_items
-            assert "orange> 正在调用工具: lookup" not in transcript_items
+            assert "progress> 正在调用工具: lookup" not in transcript_items
             assert "orange> answer" in transcript_items
             assert "orange> progress> 正在调用工具: lookupanswer" not in transcript_items
 
     asyncio.run(run_test())
 
 
+def test_textual_gateway_delta_hides_progress_before_done() -> None:
+    """Final output start removes progress and ignores later progress for the same trace."""
+
+    async def run_test() -> None:
+        websocket = ControlledWebSocket()
+        connector = FakeConnector(websocket)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            await wait_until(lambda: app.websocket is websocket and app.connected)
+            await websocket.push(
+                {"type": "chat.started", "session_id": "default", "trace_id": "trace-1"}
+            )
+            await websocket.push(
+                {
+                    "type": "chat.trace",
+                    "session_id": "default",
+                    "trace_id": "trace-1",
+                    "kind": "planning",
+                    "message": "正在核对当前任务契约",
+                }
+            )
+            await wait_until(lambda: app._thinking_message is not None)
+
+            await websocket.push(
+                {
+                    "type": "chat.delta",
+                    "session_id": "default",
+                    "trace_id": "trace-1",
+                    "content": "最终回复",
+                }
+            )
+            await wait_until(
+                lambda: app._agent_message is not None
+                and app._thinking_message is None
+            )
+            await websocket.push(
+                {
+                    "type": "chat.trace",
+                    "session_id": "default",
+                    "trace_id": "trace-1",
+                    "kind": "planning",
+                    "message": "后续进度",
+                }
+            )
+            await websocket.push(
+                {
+                    "type": "chat.reasoning",
+                    "session_id": "default",
+                    "trace_id": "trace-1",
+                    "content": "后续思考",
+                }
+            )
+            await pilot.pause()
+
+            status = str(app.query_one("#status", Static).content)
+            transcript_items = [str(widget.content) for widget in app.query(Static)]
+
+            assert "正在核对当前任务契约" not in status
+            assert "后续进度" not in status
+            assert "progress> 正在核对当前任务契约" not in transcript_items
+            assert "progress> 后续进度" not in transcript_items
+            assert "progress> 后续思考" not in transcript_items
+            assert "orange> 最终回复" in transcript_items
+
+    asyncio.run(run_test())
+
+
 def test_textual_gateway_waiting_trace_updates_status_without_transcript_message() -> None:
+    """Waiting trace events update status only and keep the placeholder row intact."""
+
     async def run_test() -> None:
         websocket = ScriptedWebSocket(
             [
@@ -3031,14 +3461,15 @@ def test_textual_gateway_waiting_trace_updates_status_without_transcript_message
             transcript_items = [str(widget.content) for widget in app.query(Static)]
 
             assert "正在等待模型响应..." in status
-            assert "progress> 正在努力思考中..." in transcript_items
-            assert "orange> 正在努力思考中..." not in transcript_items
+            assert transcript_items.count("progress> 正在努力思考中...") == 1
             assert "progress> 正在等待模型响应..." not in transcript_items
 
     asyncio.run(run_test())
 
 
 def test_textual_gateway_ignores_trace_after_done_for_same_trace_id() -> None:
+    """Late traces after completion do not re-open a hidden progress row."""
+
     async def run_test() -> None:
         websocket = ScriptedWebSocket(
             [
@@ -3078,6 +3509,8 @@ def test_textual_gateway_ignores_trace_after_done_for_same_trace_id() -> None:
 
 
 def test_textual_gateway_ignores_late_trace_without_trace_id_after_done() -> None:
+    """Late traces without a trace id also stay hidden after completion."""
+
     async def run_test() -> None:
         websocket = ScriptedWebSocket(
             [
@@ -3127,7 +3560,7 @@ def test_textual_gateway_ignores_late_trace_without_trace_id_after_done() -> Non
 def test_textual_terminal_events_clear_waiting_placeholder(
     message_type: str, text: str, expected_text: str | None
 ) -> None:
-    """Done, error, and ask events remove unresolved waiting placeholders."""
+    """Terminal events remove the active progress row and unresolved placeholders."""
 
     async def run_test() -> None:
         websocket = HoldingWebSocket()
@@ -3148,7 +3581,7 @@ def test_textual_terminal_events_clear_waiting_placeholder(
 
             assert "waiting" not in status
             assert "progress> waiting" not in transcript_items
-            assert "orange> 正在努力思考中..." not in transcript_items
+            assert "progress> 正在努力思考中..." not in transcript_items
             assert app._thinking_message is None
             assert not app._thinking_message_is_placeholder
             if expected_text is not None:
@@ -3454,6 +3887,38 @@ def test_textual_choice_ask_number_key_selects_option() -> None:
             sent = json.loads(ws.sent[0])
             assert sent["content"] == "Charlie"
             assert sent["reply_to_interrupt_id"] == "interrupt-9"
+
+    asyncio.run(run_test())
+
+
+def test_textual_choice_ask_freeform_option_reopens_text_input() -> None:
+    """Selecting the free-form option should wait for custom text instead of sending."""
+
+    async def run_test() -> None:
+        ws = ControlledWebSocket()
+        connector = FakeConnector(ws)
+        app = OrangeTuiApp(connector_factory=connector)
+
+        async with app.run_test() as pilot:
+            await wait_until(lambda: app.websocket is ws and app.connected)
+            await ws.push(
+                {
+                    "type": "chat.ask",
+                    "session_id": "default",
+                    "message": "Pick one",
+                    "kind": "choice",
+                    "options": ["Alpha", FREEFORM_ASK_OPTION],
+                    "interrupt_id": "interrupt-free",
+                }
+            )
+            await wait_until(lambda: app._active_choice_prompt is not None)
+
+            await pilot.press("2")
+            await wait_until(lambda: app._active_choice_prompt is None)
+
+            assert ws.sent == []
+            assert app.pending_interrupt_id == "interrupt-free"
+            assert app.query_one("#input", ChatInput).disabled is False
 
     asyncio.run(run_test())
 

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from orange_gateway.attachments import attachment_persistence_summary
 from orange_gateway.conversation.models import ConversationKey, ConversationMessage
 
 CHANNEL_SCHEMA_VERSION = "1.0"
@@ -26,6 +27,7 @@ CHANNEL_SIGNAL_REASONING = "reasoning"
 CHANNEL_SIGNAL_ASK = "ask"
 CHANNEL_SIGNAL_DONE = "done"
 CHANNEL_SIGNAL_ERROR = "error"
+CHANNEL_SIGNAL_NOTICE = "notice"
 CHANNEL_SIGNAL_CANCELED = "canceled"
 CHANNEL_SIGNAL_DELIVERY_ACK = "delivery_ack"
 
@@ -221,6 +223,7 @@ class ChannelSignal:
             CHANNEL_SIGNAL_ASK,
             CHANNEL_SIGNAL_DONE,
             CHANNEL_SIGNAL_ERROR,
+            CHANNEL_SIGNAL_NOTICE,
             CHANNEL_SIGNAL_CANCELED,
             CHANNEL_SIGNAL_DELIVERY_ACK,
         }
@@ -296,11 +299,15 @@ class CanonicalInboundMessage:
     received_at: datetime | None = None
 
     def to_conversation_message(self) -> ConversationMessage:
-        """Convert the canonical adapter contract into the orchestrator message model."""
+        """Convert the canonical adapter contract into the orchestrator message model.
+
+        Attachment bytes are stored in workspace upload storage before this point; Mongo and
+        recovery payloads keep only lightweight metadata and the temporary workspace path.
+        """
 
         metadata = dict(self.metadata)
         if self.attachments:
-            metadata["attachments"] = list(self.attachments)
+            metadata["attachments"] = attachment_persistence_summary(self.attachments)
         fields = {
             "channel": self.channel,
             "tenant_id": self.tenant_id,
@@ -320,8 +327,31 @@ class CanonicalInboundMessage:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the canonical inbound message to a JSON-compatible dictionary."""
+        """Serialize the inbound message while keeping queued attachments path-only."""
 
+        metadata = dict(self.metadata)
+        metadata_attachments = metadata.get("attachments")
+        if isinstance(metadata_attachments, list):
+            metadata["attachments"] = attachment_persistence_summary(
+                [
+                    attachment
+                    for attachment in metadata_attachments
+                    if isinstance(attachment, dict)
+                ]
+            )
+        agent_payload = metadata.get("agent_payload")
+        if isinstance(agent_payload, dict):
+            stored_agent_payload = dict(agent_payload)
+            agent_attachments = stored_agent_payload.get("attachments")
+            if isinstance(agent_attachments, list):
+                stored_agent_payload["attachments"] = attachment_persistence_summary(
+                    [
+                        attachment
+                        for attachment in agent_attachments
+                        if isinstance(attachment, dict)
+                    ]
+                )
+            metadata["agent_payload"] = stored_agent_payload
         payload = {
             "message_id": self.message_id,
             "idempotency_key": self.idempotency_key,
@@ -334,8 +364,10 @@ class CanonicalInboundMessage:
             "message_kind": self.message_kind,
             "body": self.body,
             "reply_to_interrupt_id": self.reply_to_interrupt_id,
-            "attachments": self.attachments,
-            "metadata": self.metadata,
+            "attachments": attachment_persistence_summary(
+                [attachment for attachment in self.attachments if isinstance(attachment, dict)]
+            ),
+            "metadata": metadata,
         }
         if self.received_at is not None:
             payload["received_at"] = self.received_at.isoformat()

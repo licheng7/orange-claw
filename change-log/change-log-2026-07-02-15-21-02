@@ -1,0 +1,24 @@
+本次变更：
+
+1. 修复“现在帮我清理下我的工作空间”被误判为需要澄清的问题。
+   - workspace intent 增加“清理/清空/删除/移除 + 工作空间/orange_workspace/workspace”识别。
+   - 该类请求复用现有 coding workspace_mode，允许进入可写工作空间链路。
+
+2. 加强 memory_route_gate 的确定性保护。
+   - 当模型把显式 Orange 工作空间清理请求判断为 clarify 时，强制改为 fast_path。
+   - 更新路由提示词，明确“我的工作空间 / orange_workspace”默认指 Orange 管理的 agent workspace，不能仅因缺少本地路径而澄清。
+
+3. 加强 gateway conversation worker 异常日志。
+   - _execute_command 捕获异常时记录 trace_id、session_id、message_id、last_agent_event、event_type。
+   - actor 事件处理异常时记录同类上下文并保留原始异常堆栈。
+   - 对用户侧 chat.error 仍保持公开兜底文案。
+
+4. 补充回归测试。
+   - workspace intent 覆盖工作空间清理请求。
+   - memory_route_gate 覆盖模型返回 clarify 时的 fast_path guard。
+   - conversation worker 覆盖 ask 事件不额外产生 chat.error。
+
+验证：
+
+- python -m pytest tests/test_workspace_intent.py tests/test_memory_route_gate_node.py tests/test_conversation_worker.py -q
+- python -m ruff check orange-agent/src/orange_agent/workspace/intent.py orange-agent/src/orange_agent/workspace/__init__.py orange-agent/src/orange_agent/graph/nodes/memory_route_gate/memory_route_gate_node.py orange-agent/src/orange_agent/prompts/graph_nodes.py orange-gateway/src/orange_gateway/conversation/worker.py tests/test_workspace_intent.py tests/test_memory_route_gate_node.py tests/test_prompts.py tests/test_conversation_worker.py

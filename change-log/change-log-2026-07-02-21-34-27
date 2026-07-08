@@ -1,0 +1,4 @@
+本次变更：
+
+1. 同步修正 config/templates/orange-agent.yaml 和 config/templates/graph-config.yaml 中 min_deepagents_steps 的默认示例值与注释。
+2. 模板默认值统一为 0，表示 response relevance review 启用后默认每轮都评审。

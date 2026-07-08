@@ -42,6 +42,11 @@ class _LazyHeartbeatRunStore:
 
         return self._get_store().complete_failure(**kwargs)
 
+    def has_running_session(self, **kwargs: Any) -> Any:
+        """Forward running-session checks to the underlying store after lazy construction."""
+
+        return self._get_store().has_running_session(**kwargs)
+
     def _get_store(self) -> Any:
         """Return the constructed heartbeat run store, creating it once."""
 

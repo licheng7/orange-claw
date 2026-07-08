@@ -1,0 +1,23 @@
+本次变更聚焦提升 Agent 回答当前用户问题的精准度，降低历史上下文和低相关记忆带偏。
+
+1. 新增 current_task_contract 图节点：
+   - 从最新用户输入确定性生成当前任务契约，包含 must_answer、constraints、output_format 和背景使用规则。
+   - 将任务契约插入到最新 user 消息之前，作为 DeepAgents 回答当前轮请求的近端约束。
+   - 最终回复相关性评审复用同一份任务契约，避免评审只做粗粒度相关判断。
+
+2. 收紧记忆召回 fallback：
+   - intent_memory_recall 的 LLM 重排不可用、失败或输入过大时，不再原样返回 top_k 候选。
+   - fallback 改为只保留与当前任务或子意图有直接词面重合的候选，避免无关历史记忆进入主模型上下文。
+
+3. 强化最终相关性评审：
+   - 评审提示词新增 covered_requirements 和 missing_requirements 字段。
+   - 本地阈值判断要求 missing_requirements 为空，否则即使模型给出高分也判定未通过并触发重跑。
+   - 默认相关性通过阈值从 0.70 提高到 0.85。
+
+4. 收紧长期记忆上下文：
+   - long_term_relevance_fallback_count 默认值从 2 调整为 0。
+   - 配置文件和模板显式设置为 0，避免没有词面重合的最近长期记忆兜底注入。
+
+5. 补充测试：
+   - 新增 current_task_contract 节点测试。
+   - 增加任务契约插入位置、召回 fallback 过滤、契约缺失项评审失败、配置加载等覆盖。

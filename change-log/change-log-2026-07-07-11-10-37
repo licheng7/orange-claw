@@ -1,0 +1,6 @@
+本次变更：
+
+1. 修复 Web UI 点击取消后 cancel 控制指令可能被当成可见排队消息的问题。
+2. Gateway conversation worker 将 cancel 识别为控制消息，不再发布 cancel 自身的 `chat.queued`、`chat.dequeued`、`chat.started` 或队列位置展示事件。
+3. Gateway 转发 Agent cancel 时优先使用 Web UI 传入的 `target_trace_id`，避免用 cancel 请求自己的 trace 去取消 Agent。
+4. Web UI reducer 在收到非当前 active trace 的取消通知时清理 `cancelPending`，避免停止按钮状态残留。

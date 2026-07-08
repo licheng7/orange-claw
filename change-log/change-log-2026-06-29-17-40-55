@@ -1,0 +1,9 @@
+本次变更：
+
+1. 调整长期记忆自然语言渲染逻辑，将结构化条目中的 status/support_count 转为人类可读的置信标注。
+2. candidate 或 support_count 小于等于 1 的长期记忆条目会在正文后追加“（候选，低置信）”。
+3. stable 或 support_count 大于等于 2 的长期记忆条目保持简洁输出，不追加置信标注。
+4. 缺少置信字段的旧条目保持原输出；未知 status 使用括号形式追加为自然语言兜底。
+5. 经验教训条目保留原有创建时间前缀，并在 lesson 正文后追加置信标注。
+6. render_mode=json 路径不变，继续保留原始 status/support_count 字段。
+7. 增加 message_context_compose 相关回归测试，覆盖候选标注、稳定条目不标注、旧条目兼容、经验教训标注和 JSON 原样输出。

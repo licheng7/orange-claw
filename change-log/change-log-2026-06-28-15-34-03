@@ -1,0 +1,4 @@
+本次变更计划：
+1. 继续把测试和上下文渲染中的 long_term_rules 改成 resident 唯一来源。
+2. 清理 long_term_memory_load 里残留的 reflection_candidates 语义和旧测试断言。
+3. 收尾检查后跑一轮聚焦测试，确认稳定规则链路不再从回灌节点流出。

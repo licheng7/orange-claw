@@ -1,0 +1,8 @@
+本次变更修复 Gateway 会话卡在 waiting_for_user 后后续消息无法送达 Agent 的问题。
+
+1. Gateway conversation 编排器在会话等待用户 interrupt 回复时，会把下一条未携带 reply_to_interrupt_id 的普通用户输入自动视为当前 active interrupt 的回复，避免 Web UI 刷新、重连或状态丢失后消息永久排队。
+2. 如果 Agent 发出 chat.ask 时同会话已经有 pending 用户输入，Gateway 会取最早的 pending 用户输入作为隐式 interrupt 回复立即恢复执行，覆盖用户连续快速发送导致回复先于 ask 入队的场景。
+3. 保留显式 reply_to_interrupt_id 的严格校验，错误 interrupt id 仍会被拒绝，避免错误回复抢占其他等待态。
+4. WebSocket 和 HTTP cancel 入队时使用 cancel:<trace_id> 作为默认幂等键，避免 cancel 复用活跃消息 trace 后被 Redis 判定为重复普通消息。
+5. Web UI 停止按钮会为 cancel 生成独立 trace，并把当前活跃消息 trace 放入 target_trace_id，仅用于定位和日志排查。
+6. 补充 conversation orchestrator、Gateway cancel 和 Web UI protocol 回归测试。

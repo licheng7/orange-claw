@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from copy import deepcopy
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,10 +16,13 @@ from orange_gateway.session_mailbox import (
     MAILBOX_SEND_RECIPIENT_INACTIVE,
     MAILBOX_SEND_RECIPIENT_QUEUE_FULL,
     SessionMail,
+    SessionMailboxAckRequest,
     SessionMailboxLifecycleRunner,
 )
+from orange_gateway.session_mailbox.mongo_store import MongoSessionMailboxStore
 from orange_gateway.session_mailbox.redis_store import RedisSessionMailboxStore
 from orange_gateway.websocket_manager import ConnectionManager
+from orange_gateway.session_store import ACTIVE_SESSION_STATUS
 
 
 class FakeRedisListClient:
@@ -241,11 +248,39 @@ class FakeSessionStore:
         """Initialize an empty active-session map."""
 
         self.sessions: dict[str, dict[str, str]] = {}
+        self.users: dict[str, dict[str, Any]] = {}
 
     def get_session(self, *, session_id: str) -> dict[str, str] | None:
         """Return one fake session document by ID."""
 
         return self.sessions.get(session_id)
+
+    def get_user(self, user_id: str) -> dict[str, Any] | None:
+        """Return one fake user document by ID."""
+
+        return self.users.get(user_id)
+
+    def list_active_sessions_for_user(self, *, user_id: str) -> list[dict[str, str]]:
+        """Return the fake active sessions for one user."""
+
+        return [
+            session
+            for session in self.sessions.values()
+            if session.get("user_id") == user_id and session.get("status") == ACTIVE_SESSION_STATUS
+        ]
+
+    def list_users_by_name(self, user_name: str) -> list[dict[str, Any]]:
+        """Return fake users whose onboarding user name matches exactly."""
+
+        normalized = "".join(user_name.split())
+        users = []
+        for user in self.users.values():
+            onboarding_data = user.get("onboarding_data")
+            if isinstance(onboarding_data, dict):
+                name = onboarding_data.get("user_name")
+                if isinstance(name, str) and "".join(name.split()) == normalized:
+                    users.append(user)
+        return users
 
 
 class FakeMailboxStore:
@@ -285,8 +320,6 @@ class FakeMailboxStore:
         forced_status = self.forced_send_statuses.get(key)
         if forced_status is not None:
             return forced_status
-        if key not in self.owners:
-            return MAILBOX_SEND_RECIPIENT_INACTIVE
         queue = self.queues.setdefault(key, [])
         if len(queue) >= self.queue_max_messages:
             return MAILBOX_SEND_RECIPIENT_QUEUE_FULL
@@ -320,6 +353,214 @@ class FakeMailboxStore:
         """Return zero because fake owners have no independent TTL indexes."""
 
         return 0
+
+
+class FakeMongoUpdateResult:
+    """Minimal update result used by Mongo mailbox store tests."""
+
+    def __init__(
+        self,
+        *,
+        matched_count: int = 0,
+        modified_count: int = 0,
+        deleted_count: int = 0,
+    ) -> None:
+        """Store fake PyMongo counts."""
+
+        self.matched_count = matched_count
+        self.modified_count = modified_count
+        self.deleted_count = deleted_count
+
+
+class FakeMongoCollection:
+    """Tiny in-memory collection fake with basic Mongo filter/update semantics."""
+
+    def __init__(self) -> None:
+        """Initialize empty documents and captured indexes."""
+
+        self.documents: list[dict[str, Any]] = []
+        self.indexes: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+
+    def create_index(self, keys: list[tuple[str, int]], **kwargs: Any) -> str:
+        """Record requested indexes without enforcing them."""
+
+        self.indexes.append({"keys": keys, **kwargs})
+        return str(kwargs.get("name", len(self.indexes)))
+
+    def find_one(
+        self,
+        filter_query: dict[str, Any],
+        projection: dict[str, int] | None = None,
+        **_: Any,
+    ) -> dict[str, Any] | None:
+        """Return the first matching document."""
+
+        with self.lock:
+            for document in self.documents:
+                if _mongo_matches(document, filter_query):
+                    return _mongo_project(document, projection)
+        return None
+
+    def insert_one(self, document: dict[str, Any], **_: Any) -> SimpleNamespace:
+        """Insert one document and return a minimal result object."""
+
+        with self.lock:
+            self.documents.append(deepcopy(document))
+            return SimpleNamespace(inserted_id=str(len(self.documents)))
+
+    def update_one(
+        self,
+        filter_query: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        upsert: bool = False,
+        **_: Any,
+    ) -> FakeMongoUpdateResult:
+        """Apply one update to the first matching document."""
+
+        with self.lock:
+            for document in self.documents:
+                if _mongo_matches(document, filter_query):
+                    _mongo_apply_update(document, update, inserting=False)
+                    return FakeMongoUpdateResult(matched_count=1, modified_count=1)
+            if not upsert:
+                return FakeMongoUpdateResult()
+            new_document = {
+                key: deepcopy(value)
+                for key, value in filter_query.items()
+                if not key.startswith("$") and not isinstance(value, dict)
+            }
+            _mongo_apply_update(new_document, update, inserting=True)
+            self.documents.append(new_document)
+            return FakeMongoUpdateResult(matched_count=1, modified_count=1)
+
+    def update_many(
+        self,
+        filter_query: dict[str, Any],
+        update: dict[str, Any],
+        **_: Any,
+    ) -> FakeMongoUpdateResult:
+        """Apply one update to every matching document."""
+
+        modified = 0
+        with self.lock:
+            for document in self.documents:
+                if _mongo_matches(document, filter_query):
+                    _mongo_apply_update(document, update, inserting=False)
+                    modified += 1
+        return FakeMongoUpdateResult(modified_count=modified)
+
+    def delete_one(self, filter_query: dict[str, Any], **_: Any) -> FakeMongoUpdateResult:
+        """Delete the first matching document."""
+
+        with self.lock:
+            for index, document in enumerate(self.documents):
+                if _mongo_matches(document, filter_query):
+                    self.documents.pop(index)
+                    return FakeMongoUpdateResult(deleted_count=1)
+        return FakeMongoUpdateResult()
+
+    def delete_many(self, filter_query: dict[str, Any], **_: Any) -> FakeMongoUpdateResult:
+        """Delete all matching documents."""
+
+        deleted = 0
+        with self.lock:
+            kept: list[dict[str, Any]] = []
+            for document in self.documents:
+                if _mongo_matches(document, filter_query):
+                    deleted += 1
+                else:
+                    kept.append(document)
+            self.documents = kept
+        return FakeMongoUpdateResult(deleted_count=deleted)
+
+    def count_documents(self, filter_query: dict[str, Any], **_: Any) -> int:
+        """Count documents matching the supported filter subset."""
+
+        with self.lock:
+            return sum(1 for document in self.documents if _mongo_matches(document, filter_query))
+
+    def find_one_and_update(
+        self,
+        filter_query: dict[str, Any],
+        update: dict[str, Any],
+        *,
+        sort: list[tuple[str, int]] | None = None,
+        return_document: Any = None,
+        **_: Any,
+    ) -> dict[str, Any] | None:
+        """Find one matching document, update it, and return the updated copy."""
+
+        _ = return_document
+        with self.lock:
+            matches = [
+                (index, document)
+                for index, document in enumerate(self.documents)
+                if _mongo_matches(document, filter_query)
+            ]
+            if not matches:
+                return None
+            if sort:
+                matches.sort(
+                    key=lambda item: tuple(item[1].get(field) for field, _direction in sort)
+                )
+            index, document = matches[0]
+            _mongo_apply_update(self.documents[index], update, inserting=False)
+            return deepcopy(self.documents[index])
+
+
+def _mongo_matches(document: dict[str, Any], filter_query: dict[str, Any]) -> bool:
+    """Return whether a fake Mongo document satisfies the supported filter subset."""
+
+    for key, expected in filter_query.items():
+        if key == "$or":
+            if not any(_mongo_matches(document, item) for item in expected):
+                return False
+            continue
+        if isinstance(expected, dict):
+            actual = document.get(key)
+            if "$lt" in expected and not (actual is not None and actual < expected["$lt"]):
+                return False
+            if "$lte" in expected and not (actual is not None and actual <= expected["$lte"]):
+                return False
+            if "$gt" in expected and not (actual is not None and actual > expected["$gt"]):
+                return False
+            if "$exists" in expected and (key in document) is not bool(expected["$exists"]):
+                return False
+            if "$in" in expected and actual not in expected["$in"]:
+                return False
+            continue
+        if document.get(key) != expected:
+            return False
+    return True
+
+
+def _mongo_apply_update(
+    document: dict[str, Any],
+    update: dict[str, Any],
+    *,
+    inserting: bool,
+) -> None:
+    """Apply the Mongo update operators used by mailbox store tests."""
+
+    for operator, values in update.items():
+        if operator == "$set":
+            document.update(deepcopy(values))
+        elif operator == "$setOnInsert" and inserting:
+            document.update(deepcopy(values))
+        elif operator == "$inc":
+            for field, amount in values.items():
+                document[field] = int(document.get(field) or 0) + int(amount)
+
+
+def _mongo_project(document: dict[str, Any], projection: dict[str, int] | None) -> dict[str, Any]:
+    """Apply a tiny projection subset to a fake Mongo document."""
+
+    if projection is None:
+        return deepcopy(document)
+    fields = {field for field, enabled in projection.items() if enabled}
+    return {field: deepcopy(document[field]) for field in fields if field in document}
 
 
 class FakeWebSocket:
@@ -659,6 +900,173 @@ def test_redis_session_mailbox_refresh_only_extends_current_owner() -> None:
     assert asyncio.run(run_test()) == (False, True, True)
 
 
+def test_mongo_session_mailbox_send_receive_and_ack() -> None:
+    """Verify durable mailbox send, claim, and ack flow works end to end."""
+
+    state = FakeMongoCollection()
+    messages = FakeMongoCollection()
+    store = MongoSessionMailboxStore(
+        None,
+        state,
+        messages,
+        owner_id="gateway-1",
+        key_prefix="test:mailbox",
+        queue_max_messages=2,
+        owner_ttl_seconds=30,
+        claim_visibility_timeout_seconds=60,
+        acked_message_retention_seconds=120,
+    )
+
+    async def run_test() -> tuple[str, list[str], int, int]:
+        """Send two messages, claim them, and acknowledge both claim tokens."""
+
+        await store.activate(user_id="recipient", session_id="recipient-session")
+        first = SessionMail(
+            message_id="first",
+            sender_user_id="sender",
+            sender_session_id="sender-session",
+            recipient_user_id="recipient",
+            recipient_session_id="recipient-session",
+            body={"index": 1},
+        )
+        second = first.model_copy(update={"message_id": "second", "body": {"index": 2}})
+        third = first.model_copy(update={"message_id": "third", "body": {"index": 3}})
+        first_status = await store.send(first)
+        await store.send(second)
+        third_status = await store.send(third)
+        assert third_status == MAILBOX_SEND_RECIPIENT_QUEUE_FULL
+        messages_batch = await store.receive(
+            user_id="recipient",
+            session_id="recipient-session",
+            max_count=2,
+            timeout_seconds=0,
+        )
+        ack = await store.ack(
+            SessionMailboxAckRequest(
+                user_id="recipient",
+                session_id="recipient-session",
+                claim_tokens=[message.claim_token or "" for message in messages_batch],
+            )
+        )
+        return (
+            first_status,
+            [message.message_id for message in messages_batch],
+            ack.acked_count,
+            int(third_status == MAILBOX_SEND_RECIPIENT_QUEUE_FULL),
+        )
+
+    assert asyncio.run(run_test()) == (MAILBOX_SEND_DELIVERED, ["first", "second"], 2, 1)
+
+
+def test_mongo_session_mailbox_receive_claims_unique_messages_under_concurrency() -> None:
+    """Verify concurrent receive calls do not claim the same durable message twice."""
+
+    state = FakeMongoCollection()
+    messages = FakeMongoCollection()
+    store = MongoSessionMailboxStore(
+        None,
+        state,
+        messages,
+        owner_id="gateway-1",
+        key_prefix="test:mailbox",
+        queue_max_messages=10,
+        owner_ttl_seconds=30,
+        claim_visibility_timeout_seconds=60,
+        acked_message_retention_seconds=120,
+    )
+
+    async def run_test() -> list[list[str]]:
+        """Queue one mailbox message and race two receives against it."""
+
+        await store.activate(user_id="recipient", session_id="recipient-session")
+        await store.send(
+            SessionMail(
+                sender_user_id="sender",
+                sender_session_id="sender-session",
+                recipient_user_id="recipient",
+                recipient_session_id="recipient-session",
+                body={"content": "hello"},
+            )
+        )
+
+        async def receive_once() -> list[str]:
+            """Claim a batch and return its claim token ids."""
+
+            batch = await store.receive(
+                user_id="recipient",
+                session_id="recipient-session",
+                max_count=1,
+                timeout_seconds=0,
+            )
+            return [message.message_id for message in batch]
+
+        return await asyncio.gather(receive_once(), receive_once())
+
+    claimed_batches = asyncio.run(run_test())
+    flattened = [message_id for batch in claimed_batches for message_id in batch]
+    assert len(flattened) == 1
+    assert len(set(flattened)) == 1
+
+
+def test_mongo_session_mailbox_ack_is_idempotent() -> None:
+    """Verify duplicate ack calls do not decrement queue capacity twice."""
+
+    state = FakeMongoCollection()
+    messages = FakeMongoCollection()
+    store = MongoSessionMailboxStore(
+        None,
+        state,
+        messages,
+        owner_id="gateway-1",
+        key_prefix="test:mailbox",
+        queue_max_messages=2,
+        owner_ttl_seconds=30,
+        claim_visibility_timeout_seconds=60,
+        acked_message_retention_seconds=120,
+    )
+
+    async def run_test() -> tuple[int, int, int]:
+        """Send, claim, ack twice, and inspect queue counters."""
+
+        await store.activate(user_id="recipient", session_id="recipient-session")
+        await store.send(
+            SessionMail(
+                sender_user_id="sender",
+                sender_session_id="sender-session",
+                recipient_user_id="recipient",
+                recipient_session_id="recipient-session",
+                body={"content": "hello"},
+            )
+        )
+        batch = await store.receive(
+            user_id="recipient",
+            session_id="recipient-session",
+            max_count=1,
+            timeout_seconds=0,
+        )
+        token = batch[0].claim_token or ""
+        first = await store.ack(
+            SessionMailboxAckRequest(
+                user_id="recipient",
+                session_id="recipient-session",
+                claim_tokens=[token],
+            )
+        )
+        second = await store.ack(
+            SessionMailboxAckRequest(
+                user_id="recipient",
+                session_id="recipient-session",
+                claim_tokens=[token],
+            )
+        )
+        state_doc = state.find_one(
+            {"doc_type": "state", "mailbox_key": 'test:mailbox:"recipient":"recipient-session"'}
+        )
+        return first.acked_count, second.acked_count, int(state_doc.get("queued_count") or 0)
+
+    assert asyncio.run(run_test()) == (1, 0, 0)
+
+
 def test_session_mailbox_http_delivery_and_receive() -> None:
     """Verify active sender can deliver mail to active recipient and receive it."""
 
@@ -700,15 +1108,14 @@ def test_session_mailbox_http_delivery_and_receive() -> None:
     assert messages[0]["message_type"] == "normal"
 
 
-def test_session_mailbox_http_notifies_sender_when_recipient_inactive() -> None:
-    """Verify inactive recipients create an error_notification in the sender mailbox."""
+def test_session_mailbox_http_delivers_when_recipient_inactive() -> None:
+    """Verify inactive recipients do not block durable mailbox delivery."""
 
     session_store = FakeSessionStore()
     session_store.sessions = {
         "sender-session": _active_session("sender", "sender-session"),
     }
     mailbox_store = FakeMailboxStore()
-    mailbox_store.owners = {("sender", "sender-session")}
     client = TestClient(
         create_app(
             _enabled_config(),
@@ -729,14 +1136,12 @@ def test_session_mailbox_http_notifies_sender_when_recipient_inactive() -> None:
     )
 
     assert response.status_code == 200
-    assert response.json()["status"] == "error_notified"
-    notification = mailbox_store.queues[("sender", "sender-session")][0]
-    assert notification.message_type == ERROR_NOTIFICATION_MESSAGE_TYPE
-    assert notification.body["reason"] == "recipient_inactive"
+    assert response.json()["status"] == "delivered"
+    assert mailbox_store.queues.get(("recipient", "recipient-session")) is not None
 
 
 def test_session_mailbox_http_notifies_sender_when_recipient_disconnects_during_send() -> None:
-    """Verify atomic send inactive status wins over a stale active precheck."""
+    """Verify durable mailbox delivery ignores a stale recipient owner check."""
 
     session_store = FakeSessionStore()
     session_store.sessions = {
@@ -745,9 +1150,6 @@ def test_session_mailbox_http_notifies_sender_when_recipient_disconnects_during_
     }
     mailbox_store = FakeMailboxStore()
     mailbox_store.owners = {("sender", "sender-session"), ("recipient", "recipient-session")}
-    mailbox_store.forced_send_statuses[("recipient", "recipient-session")] = (
-        MAILBOX_SEND_RECIPIENT_INACTIVE
-    )
     client = TestClient(
         create_app(
             _enabled_config(),
@@ -768,10 +1170,8 @@ def test_session_mailbox_http_notifies_sender_when_recipient_disconnects_during_
     )
 
     assert response.status_code == 200
-    assert response.json()["status"] == "error_notified"
-    notification = mailbox_store.queues[("sender", "sender-session")][0]
-    assert notification.message_type == ERROR_NOTIFICATION_MESSAGE_TYPE
-    assert notification.body["reason"] == "recipient_inactive"
+    assert response.json()["status"] == "delivered"
+    assert mailbox_store.queues.get(("sender", "sender-session")) is None
 
 
 def test_session_mailbox_http_notifies_sender_when_recipient_queue_full() -> None:

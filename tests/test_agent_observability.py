@@ -75,7 +75,7 @@ def test_agent_observability_records_one_successful_output_summary() -> None:
     events = MemoryCollection()
     artifacts = MemoryCollection()
     store = AgentObservationStore(runs, events, artifacts)
-    agent = _agent(FakeRuntime(), observability={"max_events_per_run": 10})
+    agent = _agent(FakeRuntime(), observability={"enabled": True, "max_events_per_run": 10})
     client = TestClient(create_app(agent=agent, observation_store=store))
 
     response = client.post(
@@ -122,7 +122,7 @@ def test_agent_observability_redacts_secret_like_artifacts() -> None:
                 "data": {"chunk": type("Chunk", (), {"content": "api_key=sk-abcdef1234567890"})()},
             }
 
-    client = TestClient(create_app(agent=_agent(SecretRuntime()), observation_store=store))
+    client = TestClient(create_app(agent=_agent(SecretRuntime(), observability={"enabled": True}), observation_store=store))
 
     response = client.post(
         "/v1/chat/stream",
@@ -163,7 +163,7 @@ def test_agent_observability_write_failure_does_not_block_stream() -> None:
         FailingCollection(),
         FailingCollection(),
     )
-    client = TestClient(create_app(agent=_agent(FakeRuntime()), observation_store=store))
+    client = TestClient(create_app(agent=_agent(FakeRuntime(), observability={"enabled": True}), observation_store=store))
 
     response = client.post(
         "/v1/chat/stream",
@@ -194,7 +194,7 @@ def test_agent_observability_marks_interrupted_run() -> None:
             _ = (input, config, context, version)
             yield {"event": "on_custom_event", "data": {"__interrupt__": [{"value": "need info"}]}}
 
-    client = TestClient(create_app(agent=_agent(AskRuntime()), observation_store=store))
+    client = TestClient(create_app(agent=_agent(AskRuntime(), observability={"enabled": True}), observation_store=store))
     response = client.post(
         "/v1/chat/stream",
         json={"session_id": "abc", "user_id": "user-1", "message": "hello"},

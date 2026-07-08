@@ -347,6 +347,7 @@ def test_chat_cancel_active_stream_emits_canceled_and_skips_memory_writes() -> N
             api_key="secret-key",
             base_url="https://example.test/v1",
             model="fake-model",
+            observability={"enabled": False},
         ),
         runtime=runtime,
         short_term_queue=queue,
@@ -409,6 +410,7 @@ def _agent_with_short_term(
         "api_key": "secret-key",
         "base_url": "https://example.test/v1",
         "model": "fake-model",
+        "observability": {"enabled": False},
         "memory": {"short_term": {"tool_output_line_limit": 4}},
         **config_overrides,
     }
@@ -439,6 +441,7 @@ def _agent_with_context(
             api_key="secret-key",
             base_url="https://example.test/v1",
             model="fake-model",
+            observability={"enabled": False},
             expose_thinking=expose_thinking,
             memory={
                 "enabled": memory_enabled,
@@ -643,4 +646,3 @@ def test_scheduled_task_tools_list_update_and_cancel_with_runtime_identity(
         "expected_next_fire_at": "2026-06-13T09:00:00+00:00",
         "expected_task_content": "喝水两杯",
     }
-

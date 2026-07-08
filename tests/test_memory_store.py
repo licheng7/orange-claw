@@ -45,6 +45,7 @@ class FakeCollection:
         self,
         query: dict[str, Any],
         projection: dict[str, int] | None = None,
+        **kwargs: Any,
     ) -> dict[str, Any] | None:
         for document in self.documents:
             if _matches(document, query):
@@ -54,12 +55,18 @@ class FakeCollection:
         return None
 
     def update_one(self, query: dict[str, Any], update: dict[str, Any], upsert: bool) -> None:
+        set_document = update.get("$set", {})
+        set_on_insert_document = update.get("$setOnInsert", {})
+        overlap = set(set_document) & set(set_on_insert_document)
+        if overlap:
+            field = sorted(overlap)[0]
+            raise ValueError(f"Updating the path '{field}' would create a conflict at '{field}'")
         for index, document in enumerate(self.documents):
             if _matches(document, query):
-                self.documents[index] = deepcopy({**document, **update["$set"]})
+                self.documents[index] = deepcopy({**document, **set_document})
                 return
         if upsert:
-            inserted = deepcopy(update["$set"])
+            inserted = deepcopy({**set_on_insert_document, **set_document})
             for key, value in query.items():
                 if not isinstance(value, dict):
                     inserted.setdefault(key, value)
@@ -74,7 +81,7 @@ class FakeCollection:
         self.documents.append(inserted)
         return SimpleNamespace(inserted_id=inserted["_id"])
 
-    def find(self, query: dict[str, Any]) -> FakeCursor:
+    def find(self, query: dict[str, Any], **kwargs: Any) -> FakeCursor:
         return FakeCursor(
             [deepcopy(document) for document in self.documents if _matches(document, query)]
         )
@@ -377,7 +384,7 @@ def test_mongo_memory_store_inserts_short_term_turn_with_session_content() -> No
 
     document_id = store.insert_short_term_turn(turn)
 
-    assert document_id == "id-1"
+    assert document_id == "turn-1"
     document = short_term_turn_collection.documents[0]
     assert document["kind"] == "agent_short_term_turn"
     assert document["turn_id"] == "turn-1"
@@ -387,7 +394,49 @@ def test_mongo_memory_store_inserts_short_term_turn_with_session_content() -> No
     assert document["source"] == "tui"
     assert document["user_message"] == "hello"
     assert document["agent_message"] == "done"
-    assert document["tool_calls"][0]["name"] == "lookup"
+    assert document["tool_calls"][0] == {"name": "lookup", "output": "result"}
+    assert document["raw_tool_calls"][0] == {
+        "name": "lookup",
+        "input": "q",
+        "output": "result",
+    }
+    assert document["memory_id"] == "turn-1"
+
+
+def test_mongo_memory_store_reads_short_term_turn_by_id() -> None:
+    short_term_turn_collection = FakeCollection()
+    store = MongoMemoryStore(
+        FakeCollection(),
+        FakeCollection(),
+        FakeCollection(),
+        short_term_turn_collection,
+    )
+    short_term_turn_collection.documents.append(
+        {
+            "kind": "agent_short_term_turn",
+            "turn_id": "turn-1",
+            "memory_id": "turn-1",
+            "user_id": "user-1",
+            "session_id": "session-1",
+            "created_at": "2026-01-01T00:00:01+00:00",
+            "source": "tui",
+            "user_message": "hello",
+            "agent_message": "done",
+            "tool_calls": [{"name": "lookup", "output": "result"}],
+        }
+    )
+
+    turn = store.get_short_term_turn_by_id("turn-1")
+
+    assert turn is not None
+    assert turn["turn_id"] == "turn-1"
+    assert turn["memory_id"] == "turn-1"
+    assert turn["tool_calls"][0] == {"name": "lookup", "output": "result"}
+    assert turn["raw_tool_calls"][0] == {
+        "name": "lookup",
+        "input": "",
+        "output": "result",
+    }
 
 
 def test_mongo_memory_store_recent_short_term_turns_filters_and_orders() -> None:
@@ -554,6 +603,97 @@ def test_mongo_memory_store_updates_compressed_vector_status_on_compressed_colle
     assert long_term_collection.documents == []
 
 
+def test_mongo_memory_store_soft_eviction_marks_history_without_removing_document() -> None:
+    """Verify compressed memories are soft-evicted before any physical deletion path."""
+
+    long_term_collection = FakeCollection()
+    compressed_collection = FakeCollection()
+    store = MongoMemoryStore(long_term_collection, compressed_collection)
+    compressed_collection.documents.append(
+        {
+            "_id": "doc-1",
+            "kind": "compressed_topic_memory",
+            "user_id": "user-1",
+            "session_id": "session-1",
+            "topic": "testing",
+            "title": "Pytest decision",
+            "keywords": ["pytest"],
+            "summary": "User chose pytest.",
+            "raw_turn_ids": ["turn-1"],
+            "compressed_at": "2026-01-01T00:00:00+00:00",
+            "vector_status": "stored",
+            "status": "active",
+        }
+    )
+
+    evicted = store.evict_compressed_memories(
+        ["doc-1"],
+        replaced_by_document_id="doc-new",
+        reason="superseded: updated fact",
+    )
+
+    assert len(evicted) == 1
+    assert compressed_collection.documents[0]["status"] == "evicted"
+    assert compressed_collection.documents[0]["replaced_by_document_id"] == "doc-new"
+    assert compressed_collection.documents[0]["eviction_reason"] == "superseded: updated fact"
+    assert "evicted_at" in compressed_collection.documents[0]
+    assert long_term_collection.documents == []
+
+
+def test_mongo_memory_store_active_queries_skip_evicted_compressed_memories() -> None:
+    """Verify read paths ignore soft-evicted compressed memories."""
+
+    long_term_collection = FakeCollection()
+    compressed_collection = FakeCollection()
+    store = MongoMemoryStore(long_term_collection, compressed_collection)
+    compressed_collection.documents.extend(
+        [
+            {
+                "_id": "doc-1",
+                "kind": "compressed_topic_memory",
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "topic": "testing",
+                "title": "Pytest decision",
+                "keywords": ["pytest"],
+                "summary": "User chose pytest.",
+                "raw_turn_ids": ["turn-1"],
+                "compressed_at": "2026-01-01T00:00:00+00:00",
+                "vector_status": "stored",
+                "status": "evicted",
+            },
+            {
+                "_id": "doc-2",
+                "kind": "compressed_topic_memory",
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "topic": "testing",
+                "title": "Ruff decision",
+                "keywords": ["ruff"],
+                "summary": "User chose ruff.",
+                "raw_turn_ids": ["turn-2"],
+                "compressed_at": "2026-01-02T00:00:00+00:00",
+                "vector_status": "stored",
+                "status": "active",
+            },
+        ]
+    )
+
+    recent = store.recent_compressed_memories(
+        user_id="user-1",
+        session_id="session-1",
+        limit=10,
+    )
+    keyword = store.keyword_search_compressed_memories(
+        user_id="user-1",
+        query="pytest ruff",
+        top_k=10,
+    )
+
+    assert [item["summary"] for item in recent] == ["User chose ruff."]
+    assert [item["summary"] for item in keyword] == ["User chose ruff."]
+
+
 def test_mongo_memory_store_keyword_searches_user_all_sessions_and_sorts_hits() -> None:
     long_term_collection = FakeCollection()
     compressed_collection = FakeCollection()
@@ -648,6 +788,49 @@ def test_mongo_memory_store_keyword_search_can_filter_by_session() -> None:
         session_id="session-new",
         query="pytest",
         top_k=5,
+    )
+
+    assert [result["document_id"] for result in results] == ["doc-new"]
+
+
+def test_mongo_memory_store_keyword_search_can_filter_by_since() -> None:
+    long_term_collection = FakeCollection()
+    compressed_collection = FakeCollection()
+    store = MongoMemoryStore(long_term_collection, compressed_collection)
+    compressed_collection.documents.extend(
+        [
+            {
+                "_id": "doc-old",
+                "kind": "compressed_topic_memory",
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "compressed_at": "2025-12-31T00:00:00+00:00",
+                "topic": "testing",
+                "title": "Old",
+                "keywords": ["pytest"],
+                "summary": "old pytest fact",
+                "raw_turn_ids": ["turn-1"],
+            },
+            {
+                "_id": "doc-new",
+                "kind": "compressed_topic_memory",
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "compressed_at": "2026-06-01T00:00:00+00:00",
+                "topic": "testing",
+                "title": "New",
+                "keywords": ["pytest"],
+                "summary": "new pytest fact",
+                "raw_turn_ids": ["turn-2"],
+            },
+        ]
+    )
+
+    results = store.keyword_search_compressed_memories(
+        user_id="user-1",
+        query="pytest",
+        top_k=5,
+        since="2026-01-01T00:00:00+00:00",
     )
 
     assert [result["document_id"] for result in results] == ["doc-new"]
@@ -819,6 +1002,7 @@ def test_mongo_memory_store_reflection_candidate_and_evaluation_persistence() ->
     assert len(candidates) == 1
     assert candidates[0]["issue_type"] == "tool_failure"
     assert reflection_evaluation_collection.documents[0]["trace_id"] == "trace-1"
+    assert reflection_evaluation_collection.documents[0]["kind"] == "reflection_evaluation"
     assert any(
         index["kwargs"].get("name") == "reflection_candidate_unique"
         for index in reflection_candidate_collection.indexes
@@ -846,6 +1030,9 @@ def _matches(document: dict[str, Any], query: dict[str, Any]) -> bool:
                 if not any(item in candidates for item in actual):
                     return False
             elif actual not in candidates:
+                return False
+        elif isinstance(expected, dict) and "$gte" in expected:
+            if actual is None or actual < expected["$gte"]:
                 return False
         elif actual != expected:
             return False

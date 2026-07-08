@@ -1,0 +1,45 @@
+# 变更记录 2026-06-27-13-40-00
+
+## 背景
+
+承接对 `retrieve_for_error` 机制的讨论结论：是否该把它做成 DeepAgents 注册工具。分析结论是——不该工具化替换，而应补上它覆盖不到的错误类别。
+
+核心事实：工具失败有两种互斥形态。
+- **运行内工具失败**：某次工具调用返回 `status=="error"` 的 `ToolMessage`，被 LangChain 回灌给模型、**不冒泡**为整轮异常。现有 service 层 `except` 的 `retrieve_for_error` 兜底**看不到**这类失败。
+- **整轮运行级崩溃**：异常冒泡到 service 层，由现有 `retrieve_for_error` 兜底；此时模型已停，注册工具帮不上。
+
+经验教训库里的教训主力来自 `tool_failure` 信号，但现有召回触发点恰恰看不到运行内工具失败——供给与触发错位。把它做成模型可调用的 tool 会牺牲"确定性兜底"，且需模型自己组织错误上下文、扩张工具面。因此采用 **middleware（确定性拦截）** 方案。
+
+## 改动内容
+
+### 新增 `orange_agent/middleware/experience_retry.py`
+`ToolFailureExperienceMiddleware`：在 `awrap_tool_call` 中运行工具后，仅当结果是 `status=="error"` 的 `ToolMessage` 时，确定性召回相似经验教训（复用 `ExperienceLessonMemory.retrieve_for_error`），把指引追加到工具结果内容里，使模型可在本轮内自我纠正。
+
+健壮性设计：
+- 成功结果、`Command` 返回、抛出的异常一律原样透传（抛出的异常归 service 层兜底，两机制覆盖不相交错误类别）。
+- 召回内部任何异常都被吞掉并返回原结果——middleware 绝不会把工具结果变成硬错误。
+- 缺 user_id/session_id、无经验命中、未启用、experience_memory 为 None 时均为透明透传。
+
+### `orange_agent/config.py`
+`ExperienceMemoryConfig` 新增 `tool_failure_injection_enabled: bool = False`（默认关闭，opt-in）。
+
+### `config/templates/orange-agent.yaml`
+为新字段补充注释，说明启用条件（需 experience.enabled 与 milvus.enabled 同时为 true）、与 service 层兜底的互补关系、以及默认 false 的行为。
+
+### `orange_agent/agent.py`
+新增 `_build_experience_retry_middleware`：仅当 `tool_failure_injection_enabled` + `experience.enabled` + `milvus.enabled` 全部满足时，用 config 直接构造 `ExperienceLessonMemory(lazy_dependencies=True)`（绕开"middleware 先于 experience_lesson_memory 创建"的装配顺序问题），挂载到 `_build_middleware` 返回列表末尾。否则返回 None、不挂载。
+
+### `tests/test_experience_retry_middleware.py`
+11 条测试覆盖：错误结果注入经验、成功透传、无经验透传、禁用透传、None memory 透传、召回异常被吞、缺身份跳过、guidance 渲染跳空、以及三条构建门控。
+builder 测试采用**惰性导入** `orange_agent.agent`，使行为测试不被无关的图 runtime 中间态阻断 collection。
+
+## 测试
+
+- `tests/test_experience_retry_middleware.py`：11 passed。
+- `tests/test_agent_build.py`、`tests/test_agent_middleware.py`：134 passed（确认 agent.py 改动未破坏既有装配）。
+- ruff：改动文件全部通过。
+
+## 说明（未处理项）
+
+- 仓库当前存在另一并行特性（per-turn 系统约束 / `system_constraint`）的半成品中间态，`graph/runtime.py` 引用了尚不存在的 `load_system_constraint_text`/`render_system_constraint_message`，会间歇性阻断经 `agent.py` 的全量 test collection。此问题与本次改动无关，未触碰。
+- 本次仅补"运行内工具失败"盲区，**未改动** `retrieve_for_error` 自身的 session 硬过滤、单次重试无兜底等既有问题（属早前讨论的独立改进项，留作后续）。

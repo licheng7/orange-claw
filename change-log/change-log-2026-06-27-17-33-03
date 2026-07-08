@@ -1,0 +1,30 @@
+# 变更记录 2026-06-27-17-33-03
+
+## 背景
+
+接门控节点 mode 策略 review 的第 1 项（最高杠杆）：`fast_path` 此前会跳过**所有**记忆流节点，包括 `short_term_memory_load`，导致该回合「零上下文」（日志里 fast_path 回合 `上下文消息数=1`，连最近几轮都没有），是「你是谁→默认身份、忘掉刚取的名字」整类失忆问题的根因。
+
+短期记忆加载极廉价（日志 27–163ms），相比 `intent_memory_recall`（37–41s）几乎免费；fast_path 真正要省的是 long_term/rewrite/intent 这些慢节点。因此让 fast_path 仍加载短期记忆，性价比极高。
+
+## 改动明细
+
+### `orange-agent/src/orange_agent/graph/runtime.py::_route_execution_nodes`
+- `fast_path` 分支由「`pass`（全跳过）」改为 `nodes.append("short_term_memory_load")`：fast_path 现在仍加载短期记忆，但继续跳过 `long_term_memory_load`、`query_rewrite`、`intent_split`、`intent_memory_recall` 这些昂贵节点。
+- 更新注释说明此意图。`_skipped_graph_nodes` 与 `route.summary` 的 `skipped_nodes` 因按 `OPTIONAL_MEMORY_FLOW_NODES - nodes` 计算，自动不再把 `short_term_memory_load` 列为 skipped，无需额外改动。
+- 附件次序：有附件时仍是 `attachment_parse` 在前、`short_term_memory_load` 在后。
+
+### `tests/test_route_execution_nodes.py`
+- `..._fast_path_skips_all_memory_nodes` → `..._fast_path_still_loads_short_term_memory`：断言 fast_path 返回 `["short_term_memory_load"]`。
+- `..._fast_path_only_parses_attachment` → `..._fast_path_parses_attachment_before_short_term`：断言带附件时返回 `["attachment_parse", "short_term_memory_load"]`。
+
+### `CLAUDE.md`
+- 更新架构说明：`fast_path` 现在「只跑 `short_term_memory_load`，跳过昂贵的召回节点」，而非「跳过所有记忆节点」。
+
+## 验证
+- `pytest tests/test_route_execution_nodes.py tests/test_memory_routing.py tests/test_message_context_compose_node.py tests/test_memory_route_gate_node.py`：73 项通过。
+- `tests/test_agent_service_streaming.py` 的 fast_path / rewrite_only 流式用例通过（fast_path 仍不调用 rewrite/split 模型）。
+- `ruff check` 通过。
+
+## 影响与后续
+- 此改动从机制上消除「fast_path 丢失会话内上下文」整类问题；上一轮加的 identity guard（fast_path+身份词→full_recall）由此降级为边角保险，但保留无害——身份问句仍可能需要 long_term/user_identity，full_recall 更稳。
+- review 中其余建议（低置信→clarify 解耦、确定性护栏泛化、分类器失败时更便宜的兜底、identity guard 覆盖 rewrite_only）尚未实施，待逐项确认。

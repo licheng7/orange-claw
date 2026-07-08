@@ -1,0 +1,4 @@
+本次变更：
+
+1. 为 Web UI 后端静态服务增加 `/favicon.svg` 专用路由，避免标签页图标请求被 SPA fallback 返回成 `index.html`。
+2. 更新 Web UI 应用测试，验证 favicon 请求返回 `image/svg+xml` 类型的橙子图标。

@@ -1,0 +1,5 @@
+本次变更：
+1. 抽取了 post-turn job 生产决策封装，新增独立的 PostTurnJobProducer 模块。
+2. service/app.py 只保留参数组装和 durable fallback 流程，降低了 post-turn 相关逻辑耦合。
+3. 为新的生产器增加了单元测试，并补充了原有 service durable 行为的回归验证。
+4. 保持现有短期记忆、长期记忆、recent profile、experience 等行为不变。

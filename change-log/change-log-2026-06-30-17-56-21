@@ -1,0 +1,5 @@
+本次变更：
+1. 新增 `orange_agent.post_turn_kafka`，实现 Kafka 版 post-turn 事件发布、消费和 worker 生命周期。
+2. 将成功回合的 durable 路径切到 Kafka，同时保留 Mongo 兼容回退入口。
+3. 为 post-turn Kafka 配置补充了模板注释，并在记忆存储中增加了部分幂等保护。
+4. 预留了旧的 post-turn store 兼容函数，避免现有测试和调用面立即断裂。

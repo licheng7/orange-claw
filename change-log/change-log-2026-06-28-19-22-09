@@ -1,0 +1,4 @@
+本次变更：
+1. 为 legacy `orange-claw.yaml` 补全 `session_mailbox` 配置段，并修正 TUI 缩进。
+2. 为 Gateway 配置测试补充 mailbox claim/ack 新字段的默认值与自定义值断言。
+3. 修复 `MongoSessionMailboxStore` 的 ruff 导入警告。

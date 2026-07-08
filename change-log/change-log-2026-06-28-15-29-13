@@ -1,0 +1,16 @@
+本次变更：
+
+1. 新增 full_recall 专用的 query_analysis 图节点，一次 LLM 调用同时产出 query rewrite 与 intent split，并继续写入既有 state key，避免下游节点大改。
+2. 调整 full_recall 路由为 attachment_parse -> short_term_memory_load -> long_term_memory_load -> query_analysis -> intent_memory_recall；rewrite_only 仍保留 query_rewrite 流程。
+3. 为 query_analysis 增加配置、prompt、节点实现和测试覆盖，包含模型未配置、解析失败、澄清请求、低重合度回退、上下文裁剪等稳定性路径。
+4. 优化 intent_memory_recall：召回前对子意图去重并限制 max_intents；支持关闭 LLM rerank；候选数量低于 rerank_min_candidates 时跳过低收益重排调用。
+5. 为 intent_split 和 query_analysis 的 OpenAI 兼容客户端设置超时与 0 次内部重试，避免模型 SDK 隐式重试拖慢节点外层守卫。
+6. 更新 orange-agent 与 graph 配置模板，补充 query_analysis、max_intents、rerank_enabled、rerank_min_candidates 的中文说明和空值/取值行为。
+7. 更新服务流式测试：full_recall 验证 query_analysis 在 recall 前执行，且 query_rewrite/intent_split 不再在 full_recall 路由运行。
+8. 测试 fake 默认关闭 observability，避免单测误连外部 Mongo 观测存储导致 TestClient 请求卡住；生产默认配置不变。
+
+验证结果：
+
+1. 通过配置加载校验：config/orange-agent.yaml、config/templates/orange-agent.yaml、config/templates/graph-config.yaml。
+2. 通过目标 pytest：tests/test_query_analysis_node.py、tests/test_route_execution_nodes.py、tests/test_graph_config.py、tests/test_intent_memory_recall_node.py 以及相关服务流式用例，共 76 个用例。
+3. 通过 ruff 检查：query_analysis、runtime、config、intent_memory_recall、intent_split、prompts 和相关测试文件。

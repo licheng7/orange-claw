@@ -3,6 +3,7 @@ logging:
   # 日志文件输出目录，相对项目根目录解析。
   log_dir: "log"
 
+# TUI 客户端运行时配置。
 enabled: true
 gateway_url: "http://gateway.example.invalid:8080"
 gateway_retry_attempts: 20

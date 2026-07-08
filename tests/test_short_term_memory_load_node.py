@@ -130,6 +130,35 @@ async def test_short_term_memory_load_returns_empty_when_disabled() -> None:
 
 
 @pytest.mark.asyncio
+async def test_short_term_memory_load_returns_empty_when_short_term_config_disabled() -> None:
+    """The agent-level short-term switch disables Redis and Mongo short-term reads."""
+
+    queue = FakeShortTermQueue(
+        pending=[{"turn_id": "pending-1"}],
+        recent=[{"turn_id": "recent-1"}],
+    )
+    store = FakeMemoryStore(short_term_turns=[{"turn_id": "mongo-1"}])
+    node = ShortTermMemoryLoadNode(
+        ShortTermMemoryLoadNodeConfig(enabled=True),
+        short_term_config=ShortTermMemoryConfig(enabled=False),
+        short_term_queue=queue,
+        memory_store=store,
+    )
+
+    result = await node({"user_id": "user-1", "session_id": "abc"})
+
+    assert result == {
+        SHORT_TERM_MEMORY_STATE_KEY: {
+            "pending_turns": [],
+            "recent_turns": [],
+        }
+    }
+    assert queue.pending_reads == []
+    assert queue.recent_reads == []
+    assert store.short_term_calls == []
+
+
+@pytest.mark.asyncio
 async def test_short_term_memory_load_reads_pending_and_recent_turns_only() -> None:
     pending = [{"turn_id": "pending-1", "user_message": "old user"}]
     recent = [
@@ -168,6 +197,31 @@ async def test_short_term_memory_load_reads_pending_and_recent_turns_only() -> N
     assert "Recent turns:" in context
     assert "recent user" in context
     assert "lookup" in context
+
+
+def test_short_term_memory_context_strips_pseudo_tool_json_from_agent_message() -> None:
+    """Historical assistant text should not re-inject literal pseudo tool calls."""
+
+    context = render_short_term_memory_context(
+        {
+            "recent_turns": [
+                {
+                    "turn_id": "recent-1",
+                    "user_message": "所以呢？",
+                    "agent_message": (
+                        "我来查一下。\n"
+                        "{\"tool\": \"memory_search\", \"arguments\": {\"query\": \"初始化\"}}\n"
+                        "没有查到可确认的初始化结果。"
+                    ),
+                }
+            ]
+        }
+    )
+
+    assert "我来查一下" in context
+    assert "没有查到可确认的初始化结果" in context
+    assert "{\"tool\"" not in context
+    assert "memory_search" not in context
 
 
 @pytest.mark.asyncio

@@ -57,6 +57,7 @@ SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
 ]
 _NO_RUNTIME_EVENT = object()
+SYSTEM_MEMORY_SKIP_SOURCES = {"heartbeat", "scheduler"}
 
 
 @dataclass(frozen=True)
@@ -1715,6 +1716,8 @@ def _format_interrupt_sse_data(
     options = [str(option) for option in raw_options] if isinstance(raw_options, list) else []
 
     interrupt_id = str(interrupt_payload.get("interrupt_id", "")).strip()
+    if not interrupt_id:
+        interrupt_id = f"agent-{request.trace_id}-{uuid.uuid4().hex}"
     message = str(
         interrupt_payload.get("message")
         or interrupt_payload.get("question")
@@ -1861,20 +1864,35 @@ async def _record_successful_turn(
     )
     if agent.short_term_queue is None:
         return
+    if _should_skip_short_term_memory(request):
+        _log_runtime_debug(
+            agent.config,
+            (
+                "agent.memory.short_term.skip_system_source trace_id=%s session_id=%s "
+                "user_id=%s source=%s"
+            ),
+            _request_trace_id(request),
+            request.session_id,
+            request.user_id,
+            request.source,
+        )
+        return
     turn = ShortTermTurn.create(
         session_id=request.session_id,
         user_id=request.user_id,
         user_message=request.message,
         agent_message=agent_output,
         tool_calls=tool_calls,
+        raw_tool_calls=[dict(call) for call in tool_calls],
         source=request.source,
+        memory_id=_successful_turn_memory_id(request),
     )
     try:
         started_at = time.perf_counter()
         compaction = await ShortTermTurnCompactor(config=agent.config).compact_for_queue(turn)
         _log_short_term_turn_compaction(request, agent.config, compaction)
-        _schedule_short_term_mongo_write(request, agent, compaction.turn)
         snapshot = await agent.short_term_queue.aappend_turn(compaction.turn)
+        await _schedule_short_term_mongo_write(request, agent, compaction.turn)
     except Exception:  # noqa: BLE001
         logger.exception(
             "agent.memory.short_term.write_failed trace_id=%s session_id=%s user_id=%s",
@@ -1885,8 +1903,10 @@ async def _record_successful_turn(
         return
     _log_runtime_debug(
         agent.config,
-        ("agent.memory.short_term.write trace_id=%s session_id=%s user_id=%s "
-         "elapsed_ms=%s snapshot_turns=%s"),
+        (
+            "agent.memory.short_term.write trace_id=%s session_id=%s user_id=%s "
+            "elapsed_ms=%s snapshot_turns=%s"
+        ),
         _request_trace_id(request),
         request.session_id,
         request.user_id,
@@ -1897,49 +1917,65 @@ async def _record_successful_turn(
         _schedule_compression(request, agent, snapshot)
 
 
-def _schedule_short_term_mongo_write(
+def _should_skip_short_term_memory(request: ChatStreamRequest) -> bool:
+    """Return whether a completed turn should stay out of user short-term memory."""
+
+    return _should_skip_system_memory(request) or request.message.lstrip().startswith("HEARTBEAT:")
+
+
+def _should_skip_system_memory(request: ChatStreamRequest) -> bool:
+    """Return whether a completed turn is system-originated and should skip memory writes."""
+
+    source = request.source.strip().lower()
+    return source in SYSTEM_MEMORY_SKIP_SOURCES or request.message.lstrip().startswith("HEARTBEAT:")
+
+
+async def _schedule_short_term_mongo_write(
     request: ChatStreamRequest,
     agent: AgentHandle,
     turn: ShortTermTurn,
 ) -> None:
-    """Launch asynchronous Mongo persistence for the compacted short-term turn."""
+    """Persist one compacted short-term turn to Mongo."""
 
     store = agent.memory_store
     writer = getattr(store, "ainsert_short_term_turn", None)
     if writer is None:
         return
 
-    async def run() -> None:
-        started_at = time.perf_counter()
-        try:
-            document_id = await writer(turn)
-            _log_runtime_debug(
-                agent.config,
-                (
-                    "agent.memory.short_term.mongo_write trace_id=%s session_id=%s "
-                    "user_id=%s turn_id=%s document_id=%s elapsed_ms=%s"
-                ),
-                _request_trace_id(request),
-                request.session_id,
-                request.user_id,
-                turn.turn_id,
-                document_id,
-                _elapsed_ms(started_at),
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                (
-                    "agent.memory.short_term.mongo_write_failed trace_id=%s session_id=%s "
-                    "user_id=%s turn_id=%s elapsed_ms=%s"
-                ),
-                _request_trace_id(request),
-                request.session_id,
-                request.user_id,
-                turn.turn_id,
-                _elapsed_ms(started_at),
-            )
+    started_at = time.perf_counter()
+    try:
+        document_id = await writer(turn)
+        _log_runtime_debug(
+            agent.config,
+            (
+                "agent.memory.short_term.mongo_write trace_id=%s session_id=%s "
+                "user_id=%s turn_id=%s document_id=%s elapsed_ms=%s"
+            ),
+            _request_trace_id(request),
+            request.session_id,
+            request.user_id,
+            turn.turn_id,
+            document_id,
+            _elapsed_ms(started_at),
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            (
+                "agent.memory.short_term.mongo_write_failed trace_id=%s session_id=%s "
+                "user_id=%s turn_id=%s elapsed_ms=%s"
+            ),
+            _request_trace_id(request),
+            request.session_id,
+            request.user_id,
+            turn.turn_id,
+            _elapsed_ms(started_at),
+        )
 
-    asyncio.create_task(run())
+
+def _successful_turn_memory_id(request: ChatStreamRequest) -> str:
+    """Return the canonical short-term memory ID for one successful turn."""
+
+    return f"{request.session_id}:{_request_trace_id(request)}"
 
 
 def _log_short_term_turn_compaction(

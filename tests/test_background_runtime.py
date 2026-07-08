@@ -186,6 +186,55 @@ def test_background_task_manager_close_cancels_active_tasks() -> None:
     asyncio.run(run())
 
 
+def test_background_task_manager_close_drains_tasks_within_grace() -> None:
+    """Verify close waits for active tasks that finish inside the grace window."""
+
+    async def run() -> None:
+        manager = BackgroundTaskManager("close-grace-runtime", logger_name="orange_common")
+        completed = False
+
+        async def finish_soon() -> None:
+            """Complete after close starts instead of being cancelled immediately."""
+
+            nonlocal completed
+            await asyncio.sleep(0.01)
+            completed = True
+
+        task = manager.spawn(finish_soon, name="finish-soon")
+        await asyncio.sleep(0)
+        await manager.close(grace_seconds=1.0)
+
+        assert completed is True
+        assert task.done()
+        assert not task.cancelled()
+        assert manager.active_count == 0
+
+    asyncio.run(run())
+
+
+def test_background_task_manager_close_swallows_drained_task_failures() -> None:
+    """Verify close keeps shutdown stable when a drained task has already failed."""
+
+    async def run() -> None:
+        manager = BackgroundTaskManager("close-grace-failure-runtime", logger_name="orange_common")
+
+        async def fail_soon() -> None:
+            """Fail inside the close grace period."""
+
+            await asyncio.sleep(0.01)
+            raise RuntimeError("boom")
+
+        task = manager.spawn(fail_soon, name="fail-soon")
+        await asyncio.sleep(0)
+        await manager.close(grace_seconds=1.0)
+
+        assert task.done()
+        assert isinstance(task.exception(), RuntimeError)
+        assert manager.active_count == 0
+
+    asyncio.run(run())
+
+
 def test_background_task_manager_registry_reuses_named_instance() -> None:
     """Verify named manager lookups reuse the same live instance until closed."""
 

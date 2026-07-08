@@ -1,0 +1,7 @@
+本次变更：
+
+1. 修正附件存储链路：Gateway 接收附件后先写入 orange_workspace/<user_id>/upload，后续队列、Mongo 和 Agent 请求只保留文件摘要与 temporary_relative_path，不再保存 content_base64。
+2. Agent 支持接收 Gateway 已落盘的 path-only 附件引用，继续通过现有附件解析节点读取 workspace 文件。
+3. Mongo 持久化增加兜底清理，metadata.agent_payload.attachments 也不会再保留附件 base64。
+4. 恢复附件上传上限为 10 MiB，并同步 TUI 超限提示，避免中等大小 PDF 被前端提前拒绝。
+5. 更新 Gateway 配置注释，新增 attachment_workspace_dir，要求与 Agent workspace 指向一致。

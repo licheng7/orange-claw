@@ -1,0 +1,5 @@
+本次变更：
+
+1. 补齐 response relevance review 流式路径缺失的 DeepAgents 步数阈值判断函数，避免启用评审后运行时报 NameError。
+2. 将 min_deepagents_steps 默认值调整为 0，表示节点启用且模型配置完整时默认每轮都执行评审；只有显式配置正整数时才按步数跳过简单回答。
+3. 同步更新 config/orange-agent.yaml、config/templates/orange-agent.yaml、config/templates/graph-config.yaml 中 response_relevance_review 的中文注释和配置项。

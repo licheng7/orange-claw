@@ -1,0 +1,4 @@
+中文变更记录：
+1. 清理 gateway 的 session 排队 Kafka 分支，改为仅走 Redis 会话队列。
+2. 删除 session 入队、取消、LangChain Web 入队里对 conversation.kafka.enabled 的分流。
+3. 保留 Kafka 仅用于出站 egress，不再承担 session 级排队职责。

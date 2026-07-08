@@ -7,10 +7,20 @@ from orange_agent.config import AgentConfig
 from orange_agent.document_tools import build_document_tools
 
 
-def _invoke(tool, args: dict, user_id: str | None = "user-1") -> str:  # noqa: ANN001
-    """Invoke a document tool with the same user_id config shape as the service."""
+def _invoke(
+    tool,  # noqa: ANN001
+    args: dict,
+    user_id: str | None = "user-1",
+    workspace_mode: str | None = "deliverable",
+) -> str:
+    """Invoke a document tool with the same runtime config shape as the service."""
 
-    config = {"configurable": {"user_id": user_id}} if user_id is not None else {}
+    configurable = {}
+    if user_id is not None:
+        configurable["user_id"] = user_id
+    if workspace_mode is not None:
+        configurable["workspace_mode"] = workspace_mode
+    config = {"configurable": configurable} if configurable else {}
     return tool.invoke(args, config=config)
 
 
@@ -77,6 +87,23 @@ def test_document_tool_docstrings_explain_workspace_only_boundary(tmp_path: Path
         assert "agent.sandbox.workspace_dir" in description
         assert "/memories/..." in description
         assert "MongoDB-backed virtual memory" in description
+    assert "attachment, deliverable, or coding" in (tools["write_document"].description or "")
+
+
+def test_document_write_rejects_non_workspace_mode(tmp_path: Path) -> None:
+    """Reject document persistence when runtime marks the turn as ordinary chat."""
+
+    tools = _document_tools(tmp_path)
+
+    result = _invoke(
+        tools["write_document"],
+        {"path": "memory.md", "content": "bad"},
+        workspace_mode="none",
+    )
+
+    assert result.startswith("Document tool error:")
+    assert "workspace_mode=none" in result
+    assert not (tmp_path / "user-1" / "memory.md").exists()
 
 
 def test_document_tools_reject_symlink_workspace_escape(tmp_path: Path) -> None:

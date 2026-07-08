@@ -1,0 +1,6 @@
+本次变更修复 agent 反思记忆 evaluation 写入 MongoDB 时报 `Updating the path 'kind' would create a conflict at 'kind'` 的问题。
+
+变更内容：
+- 调整 `MongoMemoryStore.record_reflection_evaluation` 的 upsert 更新结构，将每次更新字段放入 `$set`，将 `kind` 和首次创建时间放入 `$setOnInsert`，避免同一字段同时出现在两个 Mongo update operator 中。
+- 更新测试用 `FakeCollection.update_one`，模拟 MongoDB 对 `$set` 与 `$setOnInsert` 重复字段的冲突校验。
+- 增加 reflection evaluation 持久化断言，覆盖 `kind=reflection_evaluation` 正常写入场景。

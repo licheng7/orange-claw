@@ -1,0 +1,4 @@
+本次变更计划：
+1. 把服务级测试从 long_term_memory_load 的旧输出切到 resident_memory 的稳定规则输出。
+2. 同时保留 long_term_memory_load 的召回职责测试，确认它不再生成 long_term_rules。
+3. 视需要补充日志断言和上下文断言，确保改造后的边界清晰可见。

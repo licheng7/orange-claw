@@ -7,6 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from orange_gateway.api.factory_support import _new_trace_id
+from orange_gateway.attachments import attachment_persistence_summary, coerce_attachments
 from orange_gateway.channel.models import (
     CHANNEL_COMMAND_CANCEL,
     CHANNEL_COMMAND_REPLY_INTERRUPT,
@@ -18,6 +19,7 @@ from orange_gateway.channel.models import (
     CHANNEL_SIGNAL_DEQUEUED,
     CHANNEL_SIGNAL_DONE,
     CHANNEL_SIGNAL_ERROR,
+    CHANNEL_SIGNAL_NOTICE,
     CHANNEL_SIGNAL_QUEUE_POSITION_CHANGED,
     CHANNEL_SIGNAL_QUEUED,
     CHANNEL_SIGNAL_REASONING,
@@ -51,6 +53,7 @@ WEBSOCKET_EVENT_TYPE_BY_SIGNAL = {
     CHANNEL_SIGNAL_ASK: "chat.ask",
     CHANNEL_SIGNAL_DONE: "chat.done",
     CHANNEL_SIGNAL_ERROR: "chat.error",
+    CHANNEL_SIGNAL_NOTICE: "chat.notice",
     CHANNEL_SIGNAL_CANCELED: "chat.canceled",
     CHANNEL_SIGNAL_QUEUED: "chat.queued",
     CHANNEL_SIGNAL_DEQUEUED: "chat.dequeued",
@@ -60,6 +63,49 @@ WEBSOCKET_EVENT_TYPE_BY_SIGNAL = {
 
 class WebSocketChannelAdapter:
     """Normalize Gateway WebSocket chat payloads into canonical channel ingress."""
+
+    def from_cancel_payload(self, payload: dict[str, Any]) -> CanonicalInboundMessage:
+        """Convert a validated WebSocket chat.cancel payload into canonical ingress.
+
+        The idempotency key is namespaced by the payload coercer so a cancel command
+        cannot collide with the chat message trace it is trying to stop.
+        """
+
+        channel = str(payload["source"]).strip()
+        tenant_id = str(payload["user_id"]).strip()
+        conversation_id = str(payload["session_id"]).strip()
+        trace_id = str(payload["trace_id"]).strip()
+        idempotency_key = str(payload["idempotency_key"]).strip()
+        agent_payload = {
+            "session_id": conversation_id,
+            "user_id": tenant_id,
+            "trace_id": trace_id,
+            "source": channel,
+        }
+        metadata = {
+            "trace_id": trace_id,
+            "idempotency_key": idempotency_key,
+            "cancel_scope": "active_only",
+            "source": channel,
+            "agent_payload": agent_payload,
+        }
+        target_trace_id = payload.get("target_trace_id")
+        if isinstance(target_trace_id, str) and target_trace_id.strip():
+            metadata["target_trace_id"] = target_trace_id.strip()
+            agent_payload["target_trace_id"] = target_trace_id.strip()
+        return CanonicalInboundMessage(
+            message_id=str(uuid4()),
+            idempotency_key=idempotency_key,
+            conversation_key=conversation_key_value(channel, tenant_id, conversation_id),
+            channel=channel,
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            user_id=tenant_id,
+            session_id=conversation_id,
+            message_kind=MESSAGE_KIND_CANCEL_REQUESTED,
+            body="cancel",
+            metadata=metadata,
+        )
 
     def from_agent_payload(
         self,
@@ -74,6 +120,7 @@ class WebSocketChannelAdapter:
         tenant_id = str(payload["user_id"]).strip()
         conversation_id = session_id.strip()
         trace_id = str(payload["trace_id"]).strip()
+        idempotency_key = self._idempotency_key(payload, trace_id=trace_id)
         reply_to_interrupt_id = payload.get("reply_to_interrupt_id")
         message_kind = (
             MESSAGE_KIND_INTERRUPT_REPLY
@@ -82,6 +129,7 @@ class WebSocketChannelAdapter:
         )
         metadata: dict[str, Any] = {
             "trace_id": trace_id,
+            "idempotency_key": idempotency_key,
             "source": channel,
             "input_id": input_id,
             "agent_payload": self._agent_payload(payload, session_id=session_id),
@@ -94,7 +142,7 @@ class WebSocketChannelAdapter:
             metadata["timezone"] = timezone.strip()
         return CanonicalInboundMessage(
             message_id=str(uuid4()),
-            idempotency_key=trace_id,
+            idempotency_key=idempotency_key,
             conversation_key=conversation_key_value(channel, tenant_id, conversation_id),
             channel=channel,
             tenant_id=tenant_id,
@@ -108,12 +156,28 @@ class WebSocketChannelAdapter:
             metadata=metadata,
         )
 
+    def _idempotency_key(self, payload: dict[str, Any], *, trace_id: str) -> str:
+        """Return the client-stable idempotency key used for duplicate suppression."""
+
+        for field_name in ("idempotency_key", "client_message_id"):
+            value = payload.get(field_name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return trace_id
+
     def _agent_payload(self, payload: dict[str, Any], *, session_id: str) -> dict[str, Any]:
         """Return the Agent stream payload preserved for asynchronous execution."""
 
         agent_payload = dict(payload)
         agent_payload["session_id"] = session_id
+        attachments = agent_payload.get("attachments")
+        if isinstance(attachments, list):
+            agent_payload["attachments"] = attachment_persistence_summary(
+                [attachment for attachment in attachments if isinstance(attachment, dict)]
+            )
         agent_payload.pop("terminal_info", None)
+        agent_payload.pop("idempotency_key", None)
+        agent_payload.pop("client_message_id", None)
         return agent_payload
 
     def render_event(
@@ -174,8 +238,9 @@ class LangChainWebChannelAdapter:
             raise ValueError("Expected a JSON object.")
         command_type = self._command_type(payload)
         text = self._message_text(payload)
+        attachments = self._attachments(payload)
         if command_type in {CHANNEL_COMMAND_SEND_MESSAGE, CHANNEL_COMMAND_REPLY_INTERRUPT}:
-            if not text.strip():
+            if not text.strip() and not attachments:
                 raise ValueError("Message content must not be empty.")
 
         upstream_message_id = self._upstream_message_id(payload)
@@ -212,7 +277,7 @@ class LangChainWebChannelAdapter:
         timezone = self._optional_text(payload.get("timezone"), "timezone")
         body = ChannelBody(
             text=text,
-            attachments=self._attachments(payload),
+            attachments=attachments,
             metadata=metadata,
             locale=locale,
             timezone=timezone,
@@ -287,7 +352,13 @@ class LangChainWebChannelAdapter:
         if command.reply_to_interrupt_id is not None:
             payload["reply_to_interrupt_id"] = command.reply_to_interrupt_id
         if command.body.attachments:
-            payload["attachments"] = list(command.body.attachments)
+            payload["attachments"] = attachment_persistence_summary(
+                [
+                    attachment
+                    for attachment in command.body.attachments
+                    if isinstance(attachment, dict)
+                ]
+            )
         if command.body.timezone is not None:
             payload["timezone"] = command.body.timezone
         if command.body.locale is not None:
@@ -420,14 +491,9 @@ class LangChainWebChannelAdapter:
         return ""
 
     def _attachments(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        """Return attachment objects supplied by the Web UI without reinterpreting them."""
+        """Validate and return the optional single upload attachment for this turn."""
 
-        raw_attachments = payload.get("attachments") or []
-        if not isinstance(raw_attachments, list):
-            raise ValueError("attachments must be a list.")
-        if any(not isinstance(item, dict) for item in raw_attachments):
-            raise ValueError("attachments must contain objects.")
-        return list(raw_attachments)
+        return coerce_attachments(payload.get("attachments"))
 
     def _metadata(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Return caller metadata and preserve selected LangChain fields for auditing."""
@@ -501,6 +567,7 @@ class LangChainWebChannelAdapter:
             "ask": CHANNEL_SIGNAL_ASK,
             "done": CHANNEL_SIGNAL_DONE,
             "error": CHANNEL_SIGNAL_ERROR,
+            "notice": CHANNEL_SIGNAL_NOTICE,
             "canceled": CHANNEL_SIGNAL_CANCELED,
             "started": CHANNEL_SIGNAL_STARTED,
         }
@@ -524,6 +591,7 @@ class LangChainWebChannelAdapter:
             "ask": CHANNEL_SIGNAL_ASK,
             "done": CHANNEL_SIGNAL_DONE,
             "error": CHANNEL_SIGNAL_ERROR,
+            "notice": CHANNEL_SIGNAL_NOTICE,
             "canceled": CHANNEL_SIGNAL_CANCELED,
             "delivery_ack": CHANNEL_SIGNAL_DELIVERY_ACK,
         }
@@ -554,6 +622,8 @@ class LangChainWebChannelAdapter:
             }
         if signal_type == CHANNEL_SIGNAL_ERROR:
             return {"message": str(event_data.get("message") or "Agent error.")}
+        if signal_type == CHANNEL_SIGNAL_NOTICE:
+            return {"message": str(event_data.get("message", ""))}
         if signal_type == CHANNEL_SIGNAL_QUEUED:
             return {
                 "queue_position": int(event_data.get("queue_position") or 0),

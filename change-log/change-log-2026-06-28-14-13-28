@@ -1,0 +1,7 @@
+本次变更：
+1. 将 post-turn durable job 的压缩任务从初始任务集合中拆出，改为 short-term memory job 成功后再幂等追加，避免压缩任务早于短期记忆写入执行。
+2. 为 durable turn 增加创建中、ready、创建失败状态；worker 只消费 ready turn，创建失败残留 job 会进入 dead-letter，避免重复 side effect 和队列噪音。
+3. 增加 worker 侧依赖检查，历史遗留或并发 claim 到的 memory_compression job 会等待 short_term_memory 成功后再执行。
+4. 将 app 级 post-turn job store 的首次创建改为线程锁保护，并保持 store 获取与 Mongo 写入在线程中执行，降低事件循环阻塞和重复连接风险。
+5. 为后台任务管理器增加 shutdown grace drain；Agent 关闭时会优先等待 successful-turn 落库任务完成，超时后再取消。
+6. 补充 post-turn store、worker 顺序、后台任务 drain、app store 并发单例等回归测试。

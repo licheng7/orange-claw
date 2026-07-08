@@ -1,0 +1,5 @@
+本次变更内容：
+1. 调整危险 execute 审批语义，用户选择 reject、数字 2、空回复或非法回复时，直接取消当前 Agent run。
+2. 保留 outside-workspace 等系统 blocked 路径返回 error ToolMessage 的现有行为。
+3. 更新相关方法注释和审批提示文案，使文案与取消语义一致。
+4. 补充回归测试，覆盖 reject 取消、混合危险命令以及流式 SSE 的 canceled 事件。

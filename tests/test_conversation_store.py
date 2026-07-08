@@ -173,6 +173,64 @@ def test_mongo_conversation_store_deduplicates_ingress_message() -> None:
     assert message_id == duplicate_message_id
 
 
+def test_mongo_conversation_store_summarizes_duplicate_attachment_metadata() -> None:
+    """Verify Mongo never stores raw attachment content in audit or recovery metadata."""
+
+    messages = FakeCollection()
+    store = MongoConversationStore(
+        messages,
+        FakeCollection(),
+        FakeCollection(),
+        FakeCollection(),
+    )
+    attachment = {
+        "filename": "note.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 5,
+        "content_base64": "aGVsbG8=",
+    }
+    message = ConversationMessage(
+        channel="tui",
+        tenant_id="user-1",
+        conversation_id="session-1",
+        upstream_message_id="trace-1",
+        body="parse this",
+        user_id="user-1",
+        metadata={
+            "attachments": [attachment],
+            "agent_payload": {"attachments": [attachment]},
+        },
+    )
+
+    inserted, message_id = store.register_ingress_message(message)
+
+    stored_metadata = messages.documents[0]["metadata"]
+    assert inserted is True
+    assert message_id == message.message_id
+    assert stored_metadata["attachments"] == [
+        {
+            "filename": "note.txt",
+            "mime_type": "text/plain",
+            "size_bytes": 5,
+        }
+    ]
+    assert "content_base64" not in stored_metadata["attachments"][0]
+    assert stored_metadata["agent_payload"]["attachments"] == [
+        {
+            "filename": "note.txt",
+            "mime_type": "text/plain",
+            "size_bytes": 5,
+        }
+    ]
+    assert store.get_message(message.message_id).metadata["agent_payload"]["attachments"] == [
+        {
+            "filename": "note.txt",
+            "mime_type": "text/plain",
+            "size_bytes": 5,
+        }
+    ]
+
+
 def test_mongo_conversation_store_persists_snapshot_interrupt_and_delivery() -> None:
     """Verify snapshot, interrupt, and delivery persistence keep recovery fields intact."""
 

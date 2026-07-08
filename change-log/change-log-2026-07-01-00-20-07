@@ -1,0 +1,3 @@
+修复 channel egress 测试中的旧版 GatewayConfig 构造，统一改为当前默认配置对象。
+
+调整失败 Kafka consumer 的测试双，使其在第一次拉取时直接报错，避免异步迭代器警告影响测试输出。

@@ -1,0 +1,6 @@
+本次变更取消 TUI 中队列状态事件的可见输出。
+
+变更内容：
+- 将 `chat.queued`、`chat.dequeued`、`queue.position_changed` 统一作为 TUI 内部状态事件处理，不再渲染 `queue>` 文本。
+- 保留队列事件消费与日志记录，不影响 Gateway 排队执行能力。
+- 更新 TUI 单元测试，覆盖队列确认、出队和队列位置更新均不进入 transcript。

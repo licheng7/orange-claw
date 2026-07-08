@@ -13,17 +13,22 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from orange_agent.config import AgentConfig
-from orange_agent.experience.normalization import (
+from orange_agent.memory_compression import (
+    _build_chat_model,
+    _build_embeddings,
+    _invoke_json,
+)
+from orange_agent.memory_prediction import PREDICTION_NOTICE, MilvusMemoryPredictionStore
+from orange_agent.milvus_normalization import (
     _escape_filter_value,
     _normalize_search_results,
 )
-from orange_agent.memory_compression import _build_chat_model, _build_embeddings, _invoke_json
-from orange_agent.memory_prediction import PREDICTION_NOTICE, MilvusMemoryPredictionStore
 from orange_agent.prompts.graph_nodes import render_memory_search_candidate_payload
 from orange_agent.prompts.memory import (
     render_memory_search_rewrite_prompt,
     render_memory_search_selection_prompt,
 )
+from orange_agent.pseudo_tool_text import strip_pseudo_tool_calls_from_text
 
 logger = logging.getLogger("orange_agent")
 
@@ -31,6 +36,11 @@ MEMORY_SEARCH_TOOL_NAME = "memory_search"
 MEMORY_SEARCH_RESULT_INSTRUCTION = (
     "Use these memories as background context. Do not quote this JSON or expose internal "
     "search metadata."
+)
+MEMORY_SEARCH_MISSING_IDENTITY_INSTRUCTION = (
+    "Historical memory search was skipped because the runtime user identity was missing. "
+    "Continue answering from the current conversation context instead of retrying this "
+    "tool with guessed identity fields."
 )
 MEMORY_SEARCH_PUBLIC_PREDICTION_NOTICE = (
     "当前信息非事实内容，是基于某条事实的预测。请结合相关事实记忆作为证据辅助判断，"
@@ -178,9 +188,24 @@ class MemorySearchTool:
             ),
         )
         async def memory_search(query: str, config: RunnableConfig) -> str:
-            """Search historical user memories for the current runtime user."""
+            """Search historical user memories without crashing on missing identity."""
 
-            return await searcher.search(query=query, runtime=config)
+            try:
+                return await searcher.search(query=query, runtime=config)
+            except RuntimeError as exc:
+                if not _is_missing_user_identity_error(exc):
+                    raise
+                logger.warning(
+                    "agent.memory.search.missing_identity query_chars=%s",
+                    len(query or ""),
+                )
+                return _json_result(
+                    {
+                        "instruction": MEMORY_SEARCH_MISSING_IDENTITY_INSTRUCTION,
+                        "error": "missing_user_id",
+                        "results": [],
+                    }
+                )
 
         return memory_search
 
@@ -644,13 +669,15 @@ class MilvusMemorySearchStore:
         collection_name: str,
         dimension: int,
         metric_type: str,
+        timeout_seconds: float = 5.0,
     ) -> None:
-        """Create a search wrapper and ensure the configured collection exists."""
+        """Create a search wrapper, keep its timeout, and ensure the collection exists."""
 
         self._client = client
         self._collection_name = collection_name
         self._dimension = dimension
         self._metric_type = metric_type
+        self._timeout_seconds = timeout_seconds
         self._ensure_collection()
 
     @classmethod
@@ -667,12 +694,13 @@ class MilvusMemorySearchStore:
         }
         if config.milvus.token is not None:
             kwargs["token"] = config.milvus.token.get_secret_value()
-        client = MilvusClient(**kwargs)
+        client = MilvusClient(**kwargs, timeout=config.milvus.timeout_seconds)
         return cls(
             client,
             collection_name=config.milvus.collection,
             dimension=dimension,
             metric_type=config.milvus.metric_type,
+            timeout_seconds=config.milvus.timeout_seconds,
         )
 
     def search(
@@ -695,6 +723,7 @@ class MilvusMemorySearchStore:
             "data": [vector],
             "limit": top_k,
             "filter": filter_expr,
+            "timeout": self._timeout_seconds,
             "output_fields": [
                 "id",
                 "document_id",
@@ -705,10 +734,15 @@ class MilvusMemorySearchStore:
                 "keywords",
                 "summary",
                 "compressed_at",
+                "status",
             ],
         }
         results = self._client.search(**kwargs)
-        return _normalize_search_results(results)
+        return [
+            _without_status(row)
+            for row in _normalize_search_results(results)
+            if _is_active_row(row)
+        ]
 
     def _ensure_collection(self) -> None:
         """Create the configured collection when it does not already exist."""
@@ -765,7 +799,16 @@ def _mapping_value(value: Any, key: str) -> str:
     metadata = value.get("metadata")
     if isinstance(metadata, dict) and metadata.get(key):
         return str(metadata[key])
+    context = value.get("context")
+    if isinstance(context, dict) and context.get(key):
+        return str(context[key])
     return ""
+
+
+def _is_missing_user_identity_error(exc: RuntimeError) -> bool:
+    """Return whether a runtime error came from missing memory-search user identity."""
+
+    return "user_id is required for memory search" in str(exc)
 
 
 def _normalize_rewrite(parsed: dict[str, Any], query: str, max_subqueries: int) -> dict[str, Any]:
@@ -842,9 +885,10 @@ def _rewrite_prompt(
 def _turn_preview(turn: dict[str, Any]) -> dict[str, str]:
     """Return a compact turn payload for rewrite context."""
 
+    agent_message = strip_pseudo_tool_calls_from_text(str(turn.get("agent_message", "")))
     return {
         "user": _preview(str(turn.get("user_message", "")), 240),
-        "agent": _preview(str(turn.get("agent_message", "")), 240),
+        "agent": _preview(agent_message, 240),
     }
 
 
@@ -939,6 +983,19 @@ def _prediction_candidate_from_hit(
         "source_scores": {source: float(hit.get("score", 0) or 0)},
         "subqueries": [subquery],
     }
+
+
+def _is_active_row(row: dict[str, Any]) -> bool:
+    """Return whether a Milvus fact row should remain visible."""
+
+    status = str(row.get("status", "")).strip().lower()
+    return status in {"", "active", "stored", "pending", "failed"}
+
+
+def _without_status(row: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal lifecycle metadata from a returned fact row."""
+
+    return {key: value for key, value in row.items() if key != "status"}
 
 
 def _merge_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:

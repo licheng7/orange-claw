@@ -260,13 +260,18 @@ class BackgroundTaskManager:
             task.add_done_callback(on_done)
         return task
 
-    async def close(self) -> None:
-        """Cancel every active task and wait for it to exit."""
+    async def close(self, *, grace_seconds: float = 0.0) -> None:
+        """Drain active tasks for an optional grace period, then cancel remaining tasks."""
 
         if self._closed:
             return
         self._closed = True
         tasks = list(self._active_tasks)
+        if tasks and grace_seconds > 0:
+            done, pending = await asyncio.wait(tasks, timeout=grace_seconds)
+            if done:
+                await asyncio.gather(*done, return_exceptions=True)
+            tasks = list(pending)
         for task in tasks:
             task.cancel()
         if tasks:
@@ -315,7 +320,7 @@ def get_background_task_manager(
     return manager
 
 
-async def close_background_task_manager(name: str) -> None:
+async def close_background_task_manager(name: str, *, grace_seconds: float = 0.0) -> None:
     """Close a named manager and drop it from the shared registry."""
 
     normalized_name = name.strip()
@@ -324,6 +329,6 @@ async def close_background_task_manager(name: str) -> None:
     manager = _TASK_MANAGER_REGISTRY.get(normalized_name)
     if manager is None:
         return
-    await manager.close()
+    await manager.close(grace_seconds=grace_seconds)
     if _TASK_MANAGER_REGISTRY.get(normalized_name) is manager:
         _TASK_MANAGER_REGISTRY.pop(normalized_name, None)

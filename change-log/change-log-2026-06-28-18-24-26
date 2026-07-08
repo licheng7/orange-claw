@@ -1,0 +1,5 @@
+本次变更内容：
+1. 继续补全事实/预测冲突淘汰链路，修正写入与读取路径的状态过滤。
+2. 补充 agent handle 中的冲突 resolver 透传，避免写入链路回退到旧逻辑。
+3. 修正 Milvus prediction 读取接口，补齐 inspect/search 侧的 active 过滤。
+4. 更新配置模型的 delete_mode 校验并继续同步 YAML 注释。

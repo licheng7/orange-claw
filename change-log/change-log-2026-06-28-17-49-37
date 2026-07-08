@@ -1,0 +1,4 @@
+实现阶段变更：
+1. 新增持久化 session mailbox 存储层。
+2. 引入 claim/ack 和 visibility timeout，避免断线丢消息。
+3. 调整 Gateway 接线、配置和测试覆盖。

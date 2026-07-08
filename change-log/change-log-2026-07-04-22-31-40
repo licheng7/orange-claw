@@ -1,0 +1,6 @@
+本次变更检查并修正 intent_memory_recall 节点：
+
+1. Mongo keyword 召回查询从仅使用 keywords 改为合并 sub_intent 与 keywords，避免 query_analysis 拆分出的对象语义被过短关键词丢失。
+2. rerank LLM 返回未知候选 id 时不再静默丢弃全部召回结果，改为视为重排失败并回退 top_k 原始候选。
+3. 补充 rerank prompt 约束，要求选择结果必须使用 Payload candidates 中已有 id，只有全部候选都与 sub_intent 无关时才允许返回空 results。
+4. 增加回归测试覆盖 keyword 查询语义保留、未知 id 回退和 rerank prompt 约束。

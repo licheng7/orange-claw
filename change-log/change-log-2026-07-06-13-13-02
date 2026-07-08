@@ -1,0 +1,7 @@
+本次变更：
+
+1. 增强伪工具调用文本清洗能力，覆盖 XML-like tool_call/tool_calls、bare JSON、tool_calls JSON、provider function-call JSON 等格式。
+2. 在 Agent 流式输出、reasoning 输出、最终答案拼接、成功 turn 持久化、durable post-turn job 生产前增加硬边界清洗，禁止伪工具调用作为用户可见内容或记忆内容继续传播。
+3. 增强流式过滤器，对普通 JSON 对象先缓冲到闭合后再判断，安全 JSON 原样放行，工具调用形态 JSON 直接剥离。
+4. 清洗短期记忆 recent history、短期记忆摘要、记忆检索改写、短期记忆压缩、短期记忆读取工具中的 assistant 文本，避免历史污染再次进入模型上下文。
+5. 新增回归测试，覆盖共享清洗器、reasoning 拦截、delta 出口兜底、durable job/短期记忆写入前清洗，以及短期历史摘要清洗。

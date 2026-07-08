@@ -16,19 +16,21 @@ gateway:
   agent_stream_read_timeout_seconds: 960
   # 所有 channel 的 chat.error 用户可见兜底文案；Gateway 发送给客户端时统一使用该值，null 或空字符串都不允许。
   public_error_message: "服务暂时遇到问题，请稍后重试。"
+  # Gateway 接收附件后写入的共享 workspace 根目录；相对路径按项目根目录解析，必须与 Agent 的 agent.sandbox.workspace_dir 指向同一目录；不能为空或 null。
+  attachment_workspace_dir: "orange_workspace"
   # Gateway 进程内 HEARTBEAT 配置；只扫描当前在线 WebSocket session，不扫描 MongoDB active 但离线的 session。
   heartbeat:
     # 是否启用在线 session HEARTBEAT；true 表示 Gateway 周期调用 Agent prepare 并在需要时触发普通 Agent stream，不能为空或 null。
     enabled: true
     # 在线 session HEARTBEAT 扫描间隔，单位秒；必须大于 0，默认 1800（30 分钟）。
     interval_seconds: 1800
-  # Gateway 在线 session 邮箱配置；启用后每个在线且 Mongo 状态为 active 的 session 拥有 Redis FIFO 队列。
+  # Gateway 会话邮箱配置；启用后消息持久化到 Mongo，并通过 claim/ack 领取，避免依赖在线 Redis 队列。
   session_mailbox:
-    # 是否启用 session mailbox HTTP API；false 表示 /v1/session-mailbox/* 返回 404 且不连接 Redis，不能为空或 null。
+    # 是否启用 session mailbox HTTP API；false 表示 /v1/session-mailbox/* 返回 404 且不连接 mailbox 存储，不能为空或 null。
     enabled: false
-    # Redis 连接配置；enabled 为 true 时 Gateway 使用该 Redis 保存 owner 标记和 FIFO list。
+    # 兼容旧 Redis mailbox store 的连接配置；当前默认实现使用 Mongo，只有显式注入旧 store 时才会用到。
     redis:
-      # Redis 主机地址；enabled 为 true 时不能为空。
+      # Redis 主机地址；只有旧 Redis mailbox store 使用时不能为空。
       host: "db.example.invalid"
       # Redis 端口，范围 1 到 65535。
       port: 6379
@@ -38,28 +40,32 @@ gateway:
       password: null
       # Redis 数据库编号；必须大于等于 0。
       db: 0
-      # 普通 Redis 命令连接池上限；必须大于 0，不能为 null，用于 send/owner/cleanup 等非阻塞命令。
+      # 普通 Redis 命令连接池上限；必须大于 0，不能为 null，用于旧 Redis mailbox store 的非阻塞命令。
       max_connections: 50
-      # BLPOP 长轮询专用 Redis 连接池上限；必须大于 0，不能为 null，避免 receive 占满普通命令连接。
+      # BLPOP 长轮询专用 Redis 连接池上限；必须大于 0，不能为 null，避免旧 Redis receive 占满普通命令连接。
       blocking_max_connections: 100
-    # Redis key 前缀；不能为空，用于隔离不同环境的 mailbox owner 和 queue key。
+    # mailbox key 前缀；不能为空，用于隔离不同环境的 mailbox 文档与 owner lease key。
     key_prefix: "orange-claw:gateway:session-mailbox"
-    # 单个 session mailbox 最大排队邮件数；必须大于 0，超过后向 sender 邮箱写入 error_notification。
+    # 单个 session mailbox 最大排队邮件数；必须大于 0，超过后返回 recipient_queue_full。
     queue_max_messages: 100
     # 单次 receive 最多返回邮件数；必须大于 0，API 请求超过该值时会按该上限截断。
     receive_max_count: 20
     # 单次 receive 最大阻塞等待秒数；必须大于等于 0，0 表示不阻塞，API 请求超过该值时会按该上限截断。
     receive_max_timeout_seconds: 30
-    # session owner 标记 TTL，单位秒；必须大于 0，用于 Gateway 异常退出后的 Redis 生命周期兜底。
+    # session owner 标记 TTL，单位秒；必须大于 0，用于在线 owner lease 过期回收。
     owner_ttl_seconds: 60
     # Gateway 刷新在线 session owner TTL 的周期，单位秒；必须大于 0，建议小于 owner_ttl_seconds。
     refresh_interval_seconds: 15
-    # lifecycle 每轮并发刷新在线 session 的上限；必须大于 0，用于限制 Redis/Mongo 突发压力。
+    # lifecycle 每轮并发刷新在线 session 的上限；必须大于 0，用于限制 Mongo 突发压力。
     refresh_concurrency: 16
-    # HTTP receive 长轮询并发上限；必须大于 0，超过后返回 429，避免 BLPOP 请求无限堆积。
+    # HTTP receive 长轮询并发上限；必须大于 0，超过后返回 429，避免阻塞请求无限堆积。
     receive_max_concurrency: 100
     # 单封 mailbox 消息序列化后的最大字节数；必须大于 0，超过后返回 413 且不会投递或通知。
     message_max_bytes: 262144
+    # claim 视图超时时间，单位秒；必须大于 0，超过后未 ack 的消息会重新可见。
+    claim_visibility_timeout_seconds: 300
+    # 已 ack 消息保留时间，单位秒；必须大于 0，用于审计和幂等重放后清理。
+    acked_message_retention_seconds: 604800
   # LangChain Agent Chat UI 渠道配置；UI 必须连接 Gateway，不允许直连 Agent/LangGraph server。
   langchain_web:
     # 是否启用 LangChain Web UI channel endpoint；true 会开放 /v1/channels/langchain-web/*，false 返回 404，不能为空或 null。
@@ -101,6 +107,10 @@ gateway:
     scheduled_tasks_collection: "scheduled_tasks"
     # Gateway 用户定时任务执行流水集合名；保存每次触发的运行状态、尝试次数、worker 与错误信息，不能为空。
     scheduled_task_runs_collection: "scheduled_task_runs"
+    # Session mailbox 状态集合名；保存 mailbox 队列计数、owner lease 与过期时间，不能为空。
+    session_mailbox_state_collection: "session_mailbox_state"
+    # Session mailbox 消息集合名；保存 pending/claimed/acked mailbox 消息，不能为空。
+    session_mailbox_messages_collection: "session_mailbox_messages"
     # Gateway 在线 HEARTBEAT 执行流水集合名；保存每轮 prepare 请求/响应、Agent 输入输出、状态、耗时与错误信息，不能为空。
     heartbeat_runs_collection: "heartbeat_runs"
     # Gateway 系统巡检任务集合名；保存系统任务定义、下一次巡检时间、状态与锁字段，不能为空。
@@ -137,19 +147,13 @@ gateway:
     max_concurrency: 8
     # eval case 结果中保存的 Agent 输出摘要最大字符数；必须大于 0，不保存完整原始 prompt 或附件二进制。
     output_preview_chars: 1000
-  # 服务端会话编排配置；用于 webhook 渠道统一串行消费、interrupt 恢复和异步回推。
+  # 服务端会话编排配置；Redis 负责 session 级排队和恢复，Kafka 只保留给 egress 与事件通道。
   conversation:
     kafka:
-      # 是否启用 Kafka 会话编排链路；true 表示 ingress/egress 走 Kafka 且 worker 内部按会话状态机串行执行，false 表示 WebSocket 仍走同步 Agent 流，不能为空或 null。
-      enabled: false
       # Kafka 主机地址；不能为空，必须与内网 Kafka 地址一致。
-      host: "queue.example.invalid"
+      host: "10.88.7.104"
       # Kafka 端口，范围 1 到 65535；默认 9092。
       port: 9092
-      # 渠道标准化入站主题名；不能为空。
-      ingress_topic: "channel.ingress"
-      # 已废弃的会话执行命令主题名；当前 worker 不再依赖该 topic 推进状态，保留非空值仅兼容旧部署配置。
-      command_topic: "conversation.command"
       # Gateway/Agent 执行事件审计主题名；仅用于审计观察，不参与状态推进，不能为空。
       event_topic: "conversation.event"
       # 渠道异步回推主题名；不能为空。
@@ -160,6 +164,30 @@ gateway:
       request_timeout_ms: 40000
       # Kafka 客户端重试退避时间，单位毫秒；必须大于 0，不能为 null，用于生产者幂等重试和消费者请求重试。
       retry_backoff_ms: 500
+    # Redis 会话排队配置；生产默认按 session 独立排队，避免把多个用户整体串行到单一 topic。
+    redis_queue:
+      # Redis 主机地址；不能为空，当前用于 per-session conversation 队列。
+      host: "queue.example.invalid"
+      # Redis 端口，范围 1 到 65535。
+      port: 6379
+      # Redis 用户名；为空字符串或 null 时表示不使用用户名。
+      username: null
+      # Redis 密码；为空字符串或 null 时表示不使用密码。
+      password: null
+      # Redis 数据库编号；必须大于等于 0。
+      db: 0
+      # 普通 Redis 命令连接池上限；必须大于 0。
+      max_connections: 50
+      # 阻塞读连接池上限；必须大于 0，避免 ready 队列等待占满普通连接。
+      blocking_max_connections: 100
+      # 会话队列 Redis key 前缀；不能为空，建议按环境隔离。
+      key_prefix: "orange-claw:gateway:conversation-queue"
+      # 单个 session 最大排队消息数；必须大于 0，超过后新提交直接返回 queue_full。
+      queue_max_messages: 10
+      # session 空队列超过该秒数后可回收；必须大于 0，默认 1800（30 分钟）。
+      idle_ttl_seconds: 1800
+      # Redis 单条队列命令硬超时时间，单位秒；必须大于 0，不能为 null，用于避免 BLPOP、Lua 脚本或恢复扫描永久挂住 worker。
+      command_timeout_seconds: 10
     # conversation command 被 worker claim 后的租期，单位秒；必须大于 0，worker 崩溃后其他 worker 等该时间过期才能恢复执行。
     lease_seconds: 120
     # Agent stream 执行期间续租间隔，单位秒；必须大于 0，建议小于 lease_seconds，不能为 null。

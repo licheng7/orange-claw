@@ -22,6 +22,32 @@ def render_attachment_image_prompt() -> PromptSpec:
     )
 
 
+def render_attachment_visual_unit_prompt(context: str) -> PromptSpec:
+    """渲染附件分页、工作表或 Markdown 图片单元的多模态解析指令。"""
+
+    context_line = f"\n当前单元：{context.strip()}" if context.strip() else ""
+    return PromptSpec(
+        id="attachment.visual_unit_parse",
+        version="1.0",
+        kind=PromptKind.ATTACHMENT,
+        used_by=(
+            "orange_agent.graph.nodes.attachment_parse."
+            "AttachmentParseNode._call_multimodal_unit_model"
+        ),
+        purpose="Ask a multimodal model to transcribe one rendered attachment unit.",
+        output_contract=(
+            "Plain text description limited to visible text, tables, charts, objects, "
+            "and explicitly marked uncertainty from this unit only."
+        ),
+        text=(
+            "请只解析当前附件单元中的可见内容，不要引用其他页面或上下文，"
+            "也不要编造图中不存在的信息。请提取可见文字、表格结构、图表含义、"
+            "关键对象和数值；无法确定的内容请标注“不确定”。"
+            f"{context_line}"
+        ),
+    )
+
+
 def render_attachment_document_summary_prompt(text: str) -> PromptSpec:
     """渲染基于提取附件文本的文档摘要提示。"""
 
@@ -90,4 +116,3 @@ def render_web_image_describe_prompt(focus: str = "") -> PromptSpec:
             f"{focus_line}"
         ),
     )
-

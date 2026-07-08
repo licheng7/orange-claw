@@ -16,6 +16,7 @@ from orange_common.onboarding import identity_field_keys
 from orange_agent.config import AgentConfig
 from orange_agent.llm_tasks import LlmTaskContext, LlmTaskOptions, LlmTaskRunner
 from orange_agent.memory_compression import _build_chat_model
+from orange_agent.memory_intents import rule_fallback_memory_update
 from orange_agent.memory_store import user_memory_namespace
 from orange_agent.prompts.memory import render_long_term_memory_update_prompt
 
@@ -25,6 +26,7 @@ USER_PREFERENCES_KEY = "/memories/user_preferences.json"
 USER_IDENTITY_KEY = "/memories/user_identity.json"
 RECENT_INTERESTS_KEY = "/memories/recent_interests.json"
 EXPLICIT_MEMORIES_KEY = "/memories/explicit_memories.json"
+LONG_TERM_RULES_KEY = "/memories/long_term_rules.json"
 
 USER_PREFERENCES_LIMIT = 50
 RECENT_INTERESTS_LIMIT = 20
@@ -38,11 +40,17 @@ LONG_TERM_MEMORY_KEYS = (
     EXPLICIT_MEMORIES_KEY,
 )
 
+LONG_TERM_DOCUMENT_KEYS = (
+    *LONG_TERM_MEMORY_KEYS,
+    LONG_TERM_RULES_KEY,
+)
+
 _SECTION_BY_KEY = {
     USER_IDENTITY_KEY: "user_identity",
     USER_PREFERENCES_KEY: "user_preferences",
     RECENT_INTERESTS_KEY: "recent_interests",
     EXPLICIT_MEMORIES_KEY: "explicit_memories",
+    LONG_TERM_RULES_KEY: "long_term_rules",
 }
 
 _KEY_BY_SECTION = {value: key for key, value in _SECTION_BY_KEY.items()}
@@ -51,6 +59,7 @@ _LIMIT_BY_KEY = {
     USER_PREFERENCES_KEY: USER_PREFERENCES_LIMIT,
     RECENT_INTERESTS_KEY: RECENT_INTERESTS_LIMIT,
     EXPLICIT_MEMORIES_KEY: EXPLICIT_MEMORIES_LIMIT,
+    LONG_TERM_RULES_KEY: EXPLICIT_MEMORIES_LIMIT,
 }
 
 _ENTRY_MEMORY_KEYS = (
@@ -68,6 +77,7 @@ class LongTermMemoryTurn:
     session_id: str
     user_message: str
     mentioned_at: str
+    source_turn_id: str = ""
     suppress_explicit_memories: bool = False
 
 
@@ -106,6 +116,8 @@ class LongTermMemoryUpdater:
             return
         namespace = user_memory_namespace(self._config.memory.namespace_prefix, turn.user_id)
         current = await self._read_documents(namespace)
+        if turn.source_turn_id and self._turn_already_applied(current, turn.source_turn_id):
+            return
         parsed = await self._invoke_update(turn, current)
         identity = _identity_fields_for_update_decision(
             current_fields=current[USER_IDENTITY_KEY].get("fields"),
@@ -144,6 +156,24 @@ class LongTermMemoryUpdater:
             document = _memory_document(section, entries)
             await asyncio.to_thread(self._memory_store.put, namespace, key, _store_value(document))
 
+    def _turn_already_applied(
+        self,
+        current: dict[str, dict[str, Any]],
+        source_turn_id: str,
+    ) -> bool:
+        """Return whether this source turn has already been merged into current memory."""
+
+        if not source_turn_id:
+            return False
+        for document in current.values():
+            if source_turn_id in _normalize_source_turn_ids(document.get("source_turn_ids")):
+                return True
+            if str(document.get("source_turn_id", "")).strip() == source_turn_id:
+                return True
+            if _entries_contain_source_turn_id(document.get("entries"), source_turn_id):
+                return True
+        return False
+
     async def _read_documents(
         self,
         namespace: tuple[str, str, str],
@@ -151,7 +181,7 @@ class LongTermMemoryUpdater:
         """Read all managed memory keys, returning empty documents for missing keys."""
 
         documents: dict[str, dict[str, Any]] = {}
-        for key in LONG_TERM_MEMORY_KEYS:
+        for key in LONG_TERM_DOCUMENT_KEYS:
             item = await asyncio.to_thread(self._memory_store.get, namespace, key)
             documents[key] = _document_from_store_item(item, _SECTION_BY_KEY[key])
         return documents
@@ -170,29 +200,46 @@ class LongTermMemoryUpdater:
 
         chat_model = self._chat_model
         if chat_model is None and self._lazy_dependencies:
-            chat_model = _build_chat_model(self._config)
+            chat_model = _build_chat_model(
+                self._config,
+                timeout_seconds=self._config.memory.long_term_update.llm_timeout_seconds,
+            )
             self._chat_model = chat_model
+        fallback_update = rule_fallback_memory_update(
+            turn.user_message,
+            mentioned_at=turn.mentioned_at,
+            source_turn_id=turn.source_turn_id,
+        )
         result = await LlmTaskRunner(chat_model).ainvoke_json(
             prompt=_update_prompt(turn, current),
             options=LlmTaskOptions(
                 name="long_term_memory_update",
-                timeout_seconds=8,
+                timeout_seconds=self._config.memory.long_term_update.llm_timeout_seconds,
                 retry_attempts=1,
                 repair_json=True,
             ),
             context=LlmTaskContext(user_id=turn.user_id, session_id=turn.session_id),
             validator=lambda parsed: parsed,
-            fallback=lambda exc: _no_op_update(),
+            fallback=lambda exc: fallback_update,
         )
         parsed = result.value
         if result.used_fallback:
-            logger.warning(
-                "agent.memory.long_term.no_op user_id=%s session_id=%s "
-                "error_type=%s",
-                turn.user_id,
-                turn.session_id,
-                result.error_type or "",
-            )
+            if _has_update_action(fallback_update):
+                logger.warning(
+                    "agent.memory.long_term.rule_fallback user_id=%s session_id=%s "
+                    "error_type=%s",
+                    turn.user_id,
+                    turn.session_id,
+                    result.error_type or "",
+                )
+            else:
+                logger.warning(
+                    "agent.memory.long_term.no_op user_id=%s session_id=%s "
+                    "error_type=%s",
+                    turn.user_id,
+                    turn.session_id,
+                    result.error_type or "",
+                )
         memories = parsed.get("memories", parsed)
         if not isinstance(memories, dict):
             logger.warning(
@@ -206,6 +253,7 @@ class LongTermMemoryUpdater:
             return _no_op_update()
         if turn.suppress_explicit_memories:
             memories["explicit_memories"] = {"action": "no_op", "entries": []}
+        _attach_source_turn_id(memories, turn.source_turn_id)
         return memories
 
 
@@ -219,7 +267,7 @@ async def load_long_term_memory_documents(
 
     namespace = user_memory_namespace(config.memory.namespace_prefix, user_id)
     documents: dict[str, dict[str, Any]] = {}
-    for key in LONG_TERM_MEMORY_KEYS:
+    for key in LONG_TERM_DOCUMENT_KEYS:
         item = await asyncio.to_thread(memory_store.get, namespace, key)
         documents[key] = _document_from_store_item(item, _SECTION_BY_KEY[key])
     return documents
@@ -233,6 +281,7 @@ def render_long_term_memory_context(documents: dict[str, dict[str, Any]]) -> lis
         ("User preferences and decisions:", USER_PREFERENCES_KEY),
         ("Recent user interests:", RECENT_INTERESTS_KEY),
         ("Explicitly saved user memories:", EXPLICIT_MEMORIES_KEY),
+        ("Long-term rules:", LONG_TERM_RULES_KEY),
     ]
     lines: list[str] = []
     for title, key in sections:
@@ -312,6 +361,56 @@ def _no_op_update() -> dict[str, dict[str, Any]]:
         "recent_interests": {"action": "no_op", "entries": []},
         "explicit_memories": {"action": "no_op", "entries": []},
     }
+
+
+def _has_update_action(update: dict[str, Any]) -> bool:
+    """Return whether a parsed memory update contains any non-no-op action."""
+
+    for decision in update.values():
+        if not isinstance(decision, dict):
+            continue
+        if str(decision.get("action", "no_op")).strip().lower() != "no_op":
+            return True
+    return False
+
+
+def _attach_source_turn_id(memories: dict[str, Any], source_turn_id: str) -> None:
+    """Attach a source-turn ID to parsed list entries when the model omitted it."""
+
+    normalized = source_turn_id.strip()
+    if not normalized:
+        return
+    for section in ("user_preferences", "recent_interests", "explicit_memories"):
+        decision = memories.get(section)
+        if not isinstance(decision, dict):
+            continue
+        entries = decision.get("entries")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            entry.setdefault("source_turn_id", normalized)
+            source_turn_ids = entry.get("source_turn_ids")
+            if not isinstance(source_turn_ids, list):
+                entry["source_turn_ids"] = [normalized]
+            elif normalized not in [str(item).strip() for item in source_turn_ids]:
+                source_turn_ids.append(normalized)
+
+
+def _entries_contain_source_turn_id(entries: Any, source_turn_id: str) -> bool:
+    """Return whether any stored list entry already cites a source turn."""
+
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if source_turn_id in _normalize_source_turn_ids(entry.get("source_turn_ids")):
+            return True
+        if str(entry.get("source_turn_id", "")).strip() == source_turn_id:
+            return True
+    return False
 
 
 def _store_value(document: dict[str, Any]) -> dict[str, str]:
@@ -612,7 +711,11 @@ def _finalize_entry(
     if current is not None:
         source_turn_ids = _merge_source_turn_ids(source_turn_ids, current.get("source_turn_id"))
     text = str(entry.get("text", "")).strip() or str((current or {}).get("text", "")).strip()
-    category = str(entry.get("category", "")).strip() or str((current or {}).get("category", "")).strip() or "general"
+    category = (
+        str(entry.get("category", "")).strip()
+        or str((current or {}).get("category", "")).strip()
+        or "general"
+    )
     semantic_key = _entry_semantic_key(entry) or _entry_semantic_key(current or {})
     first_seen_at = str(
         (current or {}).get("first_seen_at")
@@ -620,15 +723,24 @@ def _finalize_entry(
         or entry.get("mentioned_at")
         or mentioned_at
     ).strip()
-    last_seen_at = str(entry.get("last_seen_at") or entry.get("mentioned_at") or mentioned_at).strip()
+    last_seen_at = str(
+        entry.get("last_seen_at") or entry.get("mentioned_at") or mentioned_at
+    ).strip()
     return {
-        "id": str(entry.get("id", "")).strip() or str((current or {}).get("id", "")).strip() or str(uuid.uuid4()),
+        "id": (
+            str(entry.get("id", "")).strip()
+            or str((current or {}).get("id", "")).strip()
+            or str(uuid.uuid4())
+        ),
         "text": text,
         "category": category,
         "semantic_key": semantic_key,
         "mentioned_at": str(entry.get("mentioned_at", "")).strip() or mentioned_at,
         "text_dates": _normalize_text_dates(entry.get("text_dates")),
-        "evidence": str(entry.get("evidence", "")).strip() or str((current or {}).get("evidence", "")).strip(),
+        "evidence": (
+            str(entry.get("evidence", "")).strip()
+            or str((current or {}).get("evidence", "")).strip()
+        ),
         "updated_at": str(entry.get("updated_at", "")).strip() or now,
         "first_seen_at": first_seen_at,
         "last_seen_at": last_seen_at,

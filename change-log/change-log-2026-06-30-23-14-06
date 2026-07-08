@@ -1,0 +1,5 @@
+修复 gateway 启动阶段默认 conversation worker factory 引用未导入的 `_get_conversation_store` 导致 `NameError` 的问题。
+
+为 `python -m orange_gateway.cli` 增加模块入口调用，避免按模块方式启动时静默退出。
+
+新增 gateway 默认 conversation worker factory 的回归测试，覆盖启动路径中懒加载 store helper 的解析。

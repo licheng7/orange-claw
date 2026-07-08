@@ -1,0 +1,10 @@
+本次变更检查并修正 query_analysis 节点：
+
+1. 为 query_analysis 的记忆上下文加入 CURRENT_TURN_ATTACHMENTS 标记，并让 human prompt 在存在本轮附件时明确说明附件目标优先级高于历史记忆。
+2. 修复 query_analysis prompt 长度估算未区分附件上下文的问题，避免含附件额外指令时预算偏小。
+3. 增加附件失败漂移兜底：当用户请求总结/分析本轮附件时，如果模型把请求改写成附件解析失败、模型超时或历史失败主题，则回退到原始输入和单意图。
+4. 对齐 query_analysis system prompt 与 query_rewrite 的安全边界，新增冲突优先级、专有名词和技术符号保护、附件优先级、短期记忆优先规则。
+5. 修正 query_analysis 配置注释，把“回退为空意图”改为与代码一致的“回退为单意图”。
+6. 修正 partial graph config 下 query_analysis 的默认启用语义，使其与 QueryAnalysisNodeConfig、GraphNodesConfig 和 YAML 模板保持一致。
+7. 增加回归测试覆盖附件 marker、附件失败漂移、prompt 长度估算、prompt 安全规则和 partial config 默认值。
+8. 补强 query_analysis 附件任务提示，明确“总结一下”等带本轮附件的隐式内容处理请求默认指向本轮附件，并增加隐式附件总结被改写成失败主题时的回退测试。

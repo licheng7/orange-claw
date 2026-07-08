@@ -1,0 +1,11 @@
+本次变更：
+
+1. 升级 Agent 流式输出中的伪工具文本过滤逻辑，不再只识别 `<tool_calls>` 和 `<invoke name=...>`，同时覆盖 `<tool_call>`、`<tool_use>`、`<tool>`、`<function name=...>`、`<function=...>`、`<invoke>` 等常见伪工具标签族。
+2. 过滤逻辑支持大小写不敏感匹配，并继续支持标签被模型流式分片拆开的场景，例如 `<tool` 与 `_call>` 分别出现在不同 chunk。
+3. 对不同伪工具起始标签绑定对应结束标签，避免模型把无法执行的工具调用当普通文本输出到 SSE 或短期记忆。
+4. 增加回归测试，覆盖单数 `<tool_call>` 泄漏问题、大小写变体、`tool_use` 与 `function` 变体，并校验安全文本不会被误删。
+
+验证：
+
+- `python -m pytest tests/test_agent_service_streaming.py::test_agent_chat_stream_strips_pseudo_tool_markup_text tests/test_agent_service_streaming.py::test_agent_chat_stream_strips_single_pseudo_tool_call_markup_text tests/test_agent_service_streaming.py::test_streamed_tool_markup_filter_handles_pseudo_tool_variants -q`
+- `python -m ruff check orange-agent/src/orange_agent/service/app.py tests/agent_fakes.py tests/test_agent_service_streaming.py`

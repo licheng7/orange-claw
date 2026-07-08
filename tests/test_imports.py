@@ -12,6 +12,7 @@ def test_packages_import() -> None:
 
     assert orange_common.setup_logging
     assert orange_common.BackgroundTaskManager
+    assert orange_common.KafkaAgentCompletionMiddleware
     assert orange_agent.build_agent
     assert orange_gateway.create_app
     assert orange_channel.tui.OrangeTuiApp

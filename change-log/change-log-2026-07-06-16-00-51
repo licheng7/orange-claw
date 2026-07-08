@@ -1,0 +1,8 @@
+本次变更移除了不可靠的本地记忆模板回复机制：
+
+1. 删除运行时 memory-only 短路相关残留，不再通过 memory_ack_only 或 memory_only 将用户输入转成本地模板回复。
+2. 删除 MemoryOnlyToolGuardMiddleware 和 memory_turn_registry，避免后续通过 trace 注册表恢复特殊记忆轮次。
+3. 新增 WorkspaceWriteGuardMiddleware，仅负责按 workspace_mode 限制写文件工具，不再读取记忆意图。
+4. 将记忆意图对象改为 post-turn 记忆路由信号，字段改为 matched/intent_type，明确不产生用户可见回复。
+5. 删除 workspace_mode=memory_only，旧值会退化为普通 none 模式，不再有特殊语义。
+6. 更新相关单测，覆盖称呼类输入进入 runtime、普通对话禁止写 workspace、coding 模式允许写 workspace。

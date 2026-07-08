@@ -1,0 +1,4 @@
+本次变更：
+1. 新增 agent.async_subagents 配置模型，支持 URL、headers、Kafka 回调 topic 与开关。
+2. 新增 AsyncSubAgent 构建逻辑，并在 build_agent 中同时注册同步与异步 SubAgent。
+3. 新增 orange_common 的 Kafka 完成回调 middleware，支持完成后发送结果到 Kafka。

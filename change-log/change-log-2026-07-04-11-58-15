@@ -1,0 +1,20 @@
+本次变更：
+
+1. 修复 attachment_parse 远程 Markdown 图片澄清闭环问题：
+   - 远程 http/https 图片不再触发无法恢复的 clarification ask。
+   - 默认跳过远程图片，仅保留 Markdown 文本并在解析结果中标记 markdown_remote_image_skipped。
+
+2. 增强附件视觉解析失败时的可用性：
+   - Markdown 本地图、PDF 图片页、XLSX 媒体内容在多模态模型未配置或调用失败时，会保留已抽取文本。
+   - fallback 结果会标记 complete=false，并说明部分视觉内容未解析。
+
+3. 优化 interrupt 回复带附件的用户提示：
+   - interrupt 回复不能携带附件时，不再把 AttachmentProcessingError 抛到流外。
+   - 改为返回清晰 SSE error 提示，要求用户先用文字回复中断问题，之后再单独发送附件。
+
+4. 同步配置模板注释：
+   - 修正 text_edge_chars 的代码默认值说明。
+   - 明确 Markdown 远程图片默认跳过，不下载也不发送给模型。
+
+5. 增加回归测试：
+   - 覆盖远程 Markdown 图片跳过、视觉解析失败文本保底、interrupt 回复带附件提示。

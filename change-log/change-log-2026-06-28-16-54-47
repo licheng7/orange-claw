@@ -1,0 +1,4 @@
+本次更新：
+1. 保持 long_term_rules 只从 resident 持久化文档加载，不再回退到 reflection_candidates 临时组装。
+2. 修正长期记忆加载测试，使 experience lessons 的测试数据带上有效时间戳，匹配当前时间窗过滤逻辑。
+3. 调整 deepagents 上下文日志测试，改为断言实际输出的 context_json。

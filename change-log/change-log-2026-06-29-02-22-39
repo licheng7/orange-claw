@@ -1,0 +1,5 @@
+本次变更：
+
+1. 修复 memory_route_gate 节点低置信路由逻辑访问已不存在字段 clarify_on_low_confidence 的问题。
+2. 将低置信非 clarify 路由按当前配置 low_confidence_fast_path 降级为 fast_path，避免每轮请求记录 AttributeError Traceback。
+3. 更新相关方法注释，使代码说明与配置注释、现有测试预期保持一致。

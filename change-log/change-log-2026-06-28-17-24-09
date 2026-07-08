@@ -1,0 +1,6 @@
+本次变更：
+1. 修复 Milvus 预测存储对象未保存 timeout 配置的问题，避免写入时访问不存在的 self._config。
+2. 修复 Milvus 压缩记忆写入和历史搜索的 timeout 透传，统一把超时传给 client 调用。
+3. 为意图记忆召回节点补充路径级耗时与失败日志，便于定位 Mongo/Milvus 召回异常。
+4. 补充配置模板中记忆相关 timeout 字段的中文说明。
+5. 调整相关测试，覆盖 timeout 透传、配置默认值和 recall 行为。

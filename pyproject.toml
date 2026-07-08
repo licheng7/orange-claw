@@ -22,7 +22,9 @@ dependencies = [
     "langchain-tavily",
     "openai",
     "openpyxl",
+    "pillow",
     "pydantic",
+    "pymupdf",
     "pymilvus",
     "pymongo",
     "pypdf",
@@ -48,11 +50,9 @@ dev = [
 
 [project.scripts]
 orange-agent = "orange_agent.cli:main"
-orange-agent-post-turn-worker = "orange_agent.post_turn_worker_cli:main"
 orange-gateway = "orange_gateway.cli:main"
 orange-gateway-sw = "orange_gateway.scheduler_cli:main"
 gateway-scheduler-worker = "orange_gateway.scheduler_cli:main"
-gateway-conversation-worker = "orange_gateway.conversation_cli:main"
 orange-channel = "orange_channel.cli:main"
 orange-channel-web-ui = "orange_channel.web_ui.cli:main"
 orange-web-ui-start = "orange_channel.scripts:web_ui_start"
@@ -79,7 +79,7 @@ include = [
 ]
 
 [tool.setuptools.package-data]
-orange_channel = ["web_ui/static/*"]
+orange_channel = ["web_ui/static/*", "web_ui/static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

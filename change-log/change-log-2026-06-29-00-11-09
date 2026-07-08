@@ -1,0 +1,5 @@
+本次变更：
+1. 抽取了 resident long-term memory 的公共合并逻辑，统一 query_rewrite 和 query_analysis 的长期记忆口径。
+2. 将 query_analysis 的 resident long-term rules 合并逻辑改为复用公共 helper。
+3. 从 LangGraph 主路由中移除了 intent_split 节点及其条件边，但保留 query_analysis 输出 intent_split_result 供 intent_memory_recall 继续使用。
+4. 同步调整了相关测试，覆盖新的路由和长期记忆合并行为。

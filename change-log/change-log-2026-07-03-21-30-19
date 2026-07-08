@@ -1,0 +1,26 @@
+本次变更修复 Agent 在附件与工具场景下的跑偏和错误恢复问题：
+
+1. 增强 query rewrite 的本轮附件指代约束：
+   - 在提示中明确 CURRENT_TURN_ATTACHMENTS 优先于历史记忆。
+   - 当用户要求总结、分析、提取或解释本轮附件时，禁止改写成历史附件失败或超时原因。
+   - 增加附件任务被模型改写为失败主题时的保守回退。
+
+2. 降低旧附件失败记忆对当前附件请求的污染：
+   - 当前轮有附件且用户未询问失败原因时，过滤历史 long-term 和 intent recall 中的泛化附件失败/超时记忆。
+   - 用户明确询问失败、报错或超时时，保留相关失败记忆。
+   - 同步 JSON compose 与 renderer 路径，避免不同渲染模式行为不一致。
+
+3. 增加工具参数校验失败熔断：
+   - 同一用户轮次内相同工具重复出现相同 args validation failed 时，强制下一次模型调用进入无工具 final answer。
+   - 记录 validation_force_final 日志，避免定时任务等工具因参数格式错误反复重试。
+
+4. 增加 memory_search 工具入口身份兜底：
+   - DeepAgents 可见的 memory_search 工具在缺少 user_id 时返回结构化非致命错误。
+   - 底层 search 仍保持严格身份校验，避免越权检索。
+   - runtime 身份提取新增 context 映射读取。
+
+5. 补充回归测试：
+   - query rewrite 附件指代与失败漂移回退。
+   - compose 对旧附件失败记忆的过滤与显式失败问题保留。
+   - 工具参数失败熔断。
+   - memory_search 缺 user_id 工具层安全返回。

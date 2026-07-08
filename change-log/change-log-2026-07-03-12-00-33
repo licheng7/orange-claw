@@ -1,0 +1,12 @@
+本次变更调查并修复 Gateway conversation Redis 队列中附件消息可能被反复回放的问题。
+
+变更内容：
+1. Redis 会话队列新增基于 idempotency_key 的短期去重集合，同一会话内相同上游消息在保留期内不会重复入队。
+2. Redis claim 逻辑遇到仍有 live processing payload 且 lease 存活时，不再把 processing 消息搬回主队列，避免重复 ready 信号导致同一消息再次派发。
+3. Worker 在 Redis claim 返回空时不再 release session，避免把仍未 ack 的 processing payload 重新入队。
+4. session refresh 改为原子刷新 lease、queue、processing 和 dedupe TTL，降低长时间 Agent 执行期间后续排队消息过期丢失的风险。
+5. 补充 Redis 队列和 worker 回归测试，覆盖 idempotency 去重、live processing 不回放、claim 空返回不 release。
+
+验证结果：
+1. python -m pytest tests/test_conversation_redis_queue.py tests/test_conversation_worker.py -q 通过，31 passed。
+2. python -m ruff check orange-gateway/src/orange_gateway/conversation/redis_queue.py orange-gateway/src/orange_gateway/conversation/worker.py tests/test_conversation_redis_queue.py tests/test_conversation_worker.py 通过。

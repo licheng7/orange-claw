@@ -1,0 +1,23 @@
+本次变更：
+
+1. 调整 message_context_compose 的路由上下文过滤策略：
+   - fast_path 和 rewrite_only 不再移除稳定长期画像。
+   - 稳定画像包括用户身份、用户偏好、明确记忆、长期规则。
+   - 近期话题、召回结果、额外上下文等易污染内容仍按路由过滤。
+   - JSON 渲染模式同步保留稳定画像，并剔除非稳定长期记忆。
+   - 未知 route 在上下文拼装阶段保守按 full_recall 处理，避免误删上下文。
+
+2. 增加 query_understanding 后的路由升级逻辑：
+   - 当 rewrite_only 的改写结果暴露出用户画像、记忆、称呼、偏好等稳定上下文依赖时，自动升级为 full_recall。
+   - 升级后补跑 long_term_memory_load 和 intent_memory_recall。
+   - 升级场景会用改写后的完整问题补一个 recall intent，避免召回节点没有查询目标。
+   - 普通“继续/上一轮”这类本地短期引用仍保持 rewrite_only，不触发长期召回。
+
+3. 统一流式执行路径和 LangGraph 条件边路径：
+   - streaming loop 改为每个可选节点后重新计算下一节点。
+   - 避免流式路径漏掉 query_understanding 后的升级、附件阻断或澄清中断。
+
+4. 更新并补充测试：
+   - 覆盖 fast_path/rewrite_only 保留稳定画像但过滤噪声上下文。
+   - 覆盖 query_understanding 后升级、普通本地引用不升级、升级后跳过第二次 query_understanding。
+   - 覆盖流式路径中 rewrite_only 升级后会执行长期记忆加载和召回。

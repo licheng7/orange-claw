@@ -1,0 +1,4 @@
+本次变更：
+1. 调整 TUI 的 progress 展示为单行覆盖，后续 reasoning / trace 只更新同一条 progress 行，不再堆叠多行。
+2. 在 agent 完成、取消、报错等终态时隐藏 progress 行，避免完成后的旧进度残留在 transcript 中。
+3. 同步更新相关测试，覆盖单行覆盖、终态隐藏、晚到 trace 不再重新打开 progress 行等行为。

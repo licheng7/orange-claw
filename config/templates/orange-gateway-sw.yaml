@@ -3,31 +3,54 @@ logging:
   # 日志文件输出目录，相对项目根目录解析。
   log_dir: "log"
 
+# Scheduler worker 运行时配置。
 agent_url: "http://agent.example.invalid:8081"
 # Gateway 基础地址；scheduler 通过它把定时任务重新写回 Gateway 通道入站，而不是直接调用 Agent；不能为空。
 gateway_url: "http://gateway.example.invalid:8080"
 mongodb:
+  # MongoDB 主机地址；不能为空。
   host: "db.example.invalid"
+  # MongoDB 端口，范围 1 到 65535。
   port: 27017
+  # MongoDB 用户名；为空字符串时表示不使用用户名。
   username: "<REDACTED_USERNAME>"
+  # MongoDB 密码；为空字符串时表示不使用密码。
   password: "<REDACTED_PASSWORD>"
+  # MongoDB 认证库；不能为空。
   auth_source: "admin"
+  # MongoDB 数据库名；不能为空。
   database: "orange_claw"
+  # Gateway 用户集合名；保存 user_id 与 first_login_at，不能为空。
   users_collection: "gateway_users"
+  # Gateway 会话集合名；保存 session_id、user_id、terminal_info、时间戳与 active/invalid 状态，不能为空。
   sessions_collection: "gateway_sessions"
+  # Gateway 用户输入审计集合名；按 user_id 与 session_id 保存合法 chat.message 的输入、Agent delta 聚合结果、状态与耗时，不能为空。
   inputs_collection: "gateway_inputs"
+  # Gateway 用户定时任务集合名；保存任务定义、下一次触发时间、分片、状态与锁字段，不能为空。
   scheduled_tasks_collection: "scheduled_tasks"
+  # Gateway 用户定时任务执行流水集合名；保存每次触发的运行状态、尝试次数、worker 与错误信息，不能为空。
   scheduled_task_runs_collection: "scheduled_task_runs"
+  # Gateway 在线 HEARTBEAT 执行流水集合名；保存每轮 prepare 请求/响应、Agent 输入输出、状态、耗时与错误信息，不能为空。
   heartbeat_runs_collection: "heartbeat_runs"
+  # Gateway 系统巡检任务集合名；保存系统任务定义、下一次巡检时间、状态与锁字段，不能为空。
   system_tasks_collection: "system_tasks"
+  # Gateway 系统巡检任务执行流水集合名；保存每次巡检的计数、worker、耗时与错误信息，不能为空。
   system_task_runs_collection: "system_task_runs"
+  # 渠道适配器入站消息审计集合名；保存 channel+tenant_id+upstream_message_id 幂等键、标准化正文、会话键和执行状态，不能为空。
   channel_messages_collection: "channel_messages"
+  # 会话编排快照集合名；保存每个 channel+tenant_id+conversation_id 的当前闸门状态、活跃消息、活跃 interrupt 与排队消息 ID，不能为空。
   conversation_state_collection: "conversation_state"
+  # 渠道出站投递记录集合名；保存 delivery_id、发送事件、尝试次数和回执状态，用于异步回推幂等与重试恢复，不能为空。
   channel_deliveries_collection: "channel_deliveries"
+  # interrupt 生命周期集合名；保存 active interrupt、deadline、resume token 和 reply 绑定关系，用于 waiting_for_user 恢复，不能为空。
   interrupt_sessions_collection: "interrupt_sessions"
+  # Eval 数据集集合名；保存 JSONL 上传批次、case 数、状态和创建时间，不能为空。
   eval_datasets_collection: "eval_datasets"
+  # Eval case 集合名；保存单轮评测 case、期望规则、rubric 和脱敏 metadata，不能为空。
   eval_cases_collection: "eval_cases"
+  # Eval run 集合名；保存异步评测运行进度、计数、通过率、标签和错误信息，不能为空。
   eval_runs_collection: "eval_runs"
+  # Eval case 结果集合名；保存每个 case 的 trace_id、输出摘要、规则/Judge 判定和失败原因，不能为空。
   eval_case_results_collection: "eval_case_results"
 shard_count: 1024
 poll_interval_seconds: 5
@@ -46,24 +69,39 @@ default_max_lifetime_days: 90
 # requires dropping and recreating the "runs_ttl" index, since a TTL expiry is fixed at creation.
 runs_retention_days: 30
 zookeeper:
+  # ZooKeeper 连接串；不能为空，支持 host:port 或逗号分隔的多节点地址。
   hosts: "zookeeper.example.invalid:2181"
+  # ZooKeeper 路径前缀；不能为空，worker ephemeral node 与 shard lease node 都创建在该命名空间下。
   namespace: "/orange-claw/gateway-scheduler"
 notification:
+  # 是否启用定时任务完成通知；true 表示 worker 发布成功结果且 Gateway 订阅推送，false 表示不创建 Redis 通知连接；不能为空或 null。
   enabled: true
   redis:
+    # Redis 主机地址；不能为空。
     host: "queue.example.invalid"
+    # Redis 端口，范围 1 到 65535。
     port: 6379
+    # Redis 用户名；为空字符串或 null 时表示不使用用户名。
     username: null
+    # Redis 密码；为空字符串或 null 时表示不使用密码。
     password: null
+    # Redis 数据库编号；必须大于等于 0。
     db: 0
+    # Pub/Sub channel 名称；不能为空，Gateway 订阅该通道并只转发 scheduled_task.completed 事件。
     channel: "orange-claw:gateway:scheduler-events"
 heartbeat:
+  # 是否启用 active session heartbeat；不能为空或 null。
   enabled: true
+  # heartbeat 扫描间隔，单位秒；必须大于 0，默认 900。
   interval_seconds: 900
 system_tasks:
+  # 是否启用系统巡检任务；true 表示 worker 启动时注册默认系统任务并周期执行，false 表示不注册也不启动 loop，不能为空或 null。
   enabled: true
+  # 系统巡检扫描间隔和默认任务间隔，单位秒；必须大于 0，默认 900。
   interval_seconds: 900
+  # 系统任务 claim 后的锁租期，单位秒；必须大于 0，worker 宕机后其他 worker 等该时间过期才能重新 claim。
   lease_seconds: 300
+  # 每轮系统巡检最多 claim 的任务数，也是 onboarding pending 用户批量处理上限；必须大于 0。
   batch_size: 10
 # Periodic sweep that fails run records left in claimed/running after a worker crashed
 # mid-execution (the task itself is re-claimed via lease expiry, but the abandoned run would
@@ -75,4 +113,3 @@ reaper:
   # Must exceed the longest expected execution (incl. lease renewals) so live runs are never
   # reaped prematurely; a later real completion still overwrites a reaped run with its true status.
   orphan_after_seconds: 900
-

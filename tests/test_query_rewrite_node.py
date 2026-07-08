@@ -1,5 +1,9 @@
 import pytest
 from orange_agent.config import QueryRewriteNodeConfig
+from orange_agent.graph.clarification import (
+    DEFAULT_CLARIFICATION_OPTIONS,
+    FREEFORM_CLARIFICATION_OPTION,
+)
 from orange_agent.graph.nodes.long_term_memory_load import USER_LONG_TERM_MEMORY_STATE_KEY
 from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 from orange_agent.graph.nodes.query_rewrite import (
@@ -8,6 +12,13 @@ from orange_agent.graph.nodes.query_rewrite import (
     QueryRewriteNode,
 )
 from orange_agent.graph.nodes.short_term_memory_load import SHORT_TERM_MEMORY_STATE_KEY
+from orange_agent.graph.nodes.user_resident_memory import (
+    RESIDENT_EXPLICIT_MEMORIES_STATE_KEY,
+    RESIDENT_LONG_TERM_RULES_STATE_KEY,
+    RESIDENT_RECENT_INTERESTS_STATE_KEY,
+    RESIDENT_USER_IDENTITY_STATE_KEY,
+    RESIDENT_USER_PREFERENCES_STATE_KEY,
+)
 
 
 class FakeRewriteMessage:
@@ -151,6 +162,8 @@ async def test_query_rewrite_falls_back_on_failure_empty_or_non_text_response() 
 
 @pytest.mark.asyncio
 async def test_query_rewrite_returns_clarification_request_for_marker_json() -> None:
+    """Rewrite clarification filters supplement prompts into executable predictions."""
+
     model = FakeRewriteModel(
         '{"action":"clarify","question":"你想让我处理哪个对象？",'
         '"options":["补充对象","说明目标","提供上下文"]}'
@@ -163,8 +176,12 @@ async def test_query_rewrite_returns_clarification_request_for_marker_json() -> 
         QUERY_REWRITE_STATE_KEY: "帮我弄一下",
         QUERY_REWRITE_FALLBACK_REASON_STATE_KEY: "clarify",
         "clarification_request": {
+            "interrupt_id": result["clarification_request"]["interrupt_id"],
             "question": "你想让我处理哪个对象？",
-            "options": ["补充对象", "说明目标", "提供上下文"],
+            "options": [
+                *DEFAULT_CLARIFICATION_OPTIONS,
+                FREEFORM_CLARIFICATION_OPTION,
+            ],
             "source": "query_rewrite",
             "reason": "clarify",
         },
@@ -392,6 +409,58 @@ async def test_query_rewrite_prompt_orders_current_input_before_bounded_memory()
 
 
 @pytest.mark.asyncio
+async def test_query_rewrite_prompt_marks_attachment_as_reference_target() -> None:
+    """Attachment metadata should tell rewrite that document references mean this upload."""
+
+    model = FakeRewriteModel("总结本轮附件 report.pdf")
+    node = QueryRewriteNode(_enabled_config(context_window=1200), model=model)
+
+    await node(
+        {
+            "messages": [{"role": "user", "content": "总结这个文档"}],
+            "attachment_context": {
+                "filename": "report.pdf",
+                "mime_type": "application/pdf",
+                "size_bytes": 1234,
+            },
+        }
+    )
+
+    prompt = model.calls[0][1].content
+    assert "附件上下文" in prompt
+    assert "<<<CURRENT_TURN_ATTACHMENTS>>>" in prompt
+    assert "<<<END_CURRENT_TURN_ATTACHMENTS>>>" in prompt
+    assert "report.pdf" in prompt
+    assert "这个文档" in prompt
+    assert "优先理解为本轮附件" in prompt
+    assert "历史对话中的对象" in prompt
+
+
+@pytest.mark.asyncio
+async def test_query_rewrite_falls_back_when_attachment_summary_drifts_to_failure() -> None:
+    """Attachment summarize requests must not be rewritten into stale failure reasons."""
+
+    model = FakeRewriteModel("询问刚才附件解析失败的原因，模型调用超时")
+    node = QueryRewriteNode(_enabled_config(context_window=1200), model=model)
+
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "总结这个文档"}],
+            "attachment_context": {
+                "filename": "report.pdf",
+                "mime_type": "application/pdf",
+                "size_bytes": 1234,
+            },
+        }
+    )
+
+    assert result == {
+        QUERY_REWRITE_STATE_KEY: "总结这个文档",
+        QUERY_REWRITE_FALLBACK_REASON_STATE_KEY: "attachment_failure_drift",
+    }
+
+
+@pytest.mark.asyncio
 async def test_query_rewrite_falls_back_when_model_returns_unrelated_memory_topic() -> None:
     model = FakeRewriteModel("总结上次讨论的 Redis checkpoint 迁移方案")
     node = QueryRewriteNode(_enabled_config(), model=model)
@@ -438,6 +507,38 @@ async def test_query_rewrite_allows_short_reference_inputs_to_use_memory() -> No
     }
 
 
+@pytest.mark.asyncio
+async def test_query_rewrite_merges_resident_long_term_memory_sections() -> None:
+    """Resident long-term sections should be visible in rewrite prompts."""
+
+    model = FakeRewriteModel("查询 Orange Claw 的配置")
+    node = QueryRewriteNode(_enabled_config(), model=model)
+
+    await node(
+        {
+            "messages": [{"role": "user", "content": "帮我查 pytest"}],
+            SHORT_TERM_MEMORY_STATE_KEY: {
+                "recent_turns": [{"turn_id": "last", "user_message": "最后短期记忆"}],
+            },
+            USER_LONG_TERM_MEMORY_STATE_KEY: {
+                "user_identity": [{"assistant_name": "旧助手"}],
+            },
+            RESIDENT_USER_IDENTITY_STATE_KEY: [{"assistant_name": "小橘子"}],
+            RESIDENT_USER_PREFERENCES_STATE_KEY: [{"text": "concise answers"}],
+            RESIDENT_RECENT_INTERESTS_STATE_KEY: [{"text": "bubble sort"}],
+            RESIDENT_EXPLICIT_MEMORIES_STATE_KEY: [{"text": "remember the plan"}],
+            RESIDENT_LONG_TERM_RULES_STATE_KEY: [{"text": "always explain tradeoffs"}],
+        }
+    )
+
+    prompt = model.calls[0][1].content
+    assert "小橘子" in prompt
+    assert "concise answers" in prompt
+    assert "bubble sort" in prompt
+    assert "remember the plan" in prompt
+    assert "always explain tradeoffs" in prompt
+
+
 def _enabled_config(context_window: int = 1000) -> QueryRewriteNodeConfig:
     """Return a valid enabled query rewrite config for tests."""
 
@@ -480,4 +581,27 @@ def test_prompt_length_recomputes_overhead_for_new_user_input() -> None:
     )
     assert node._prompt_length(second_input, memory_context) == len(
         node._prompt_scaffold(second_input, memory_context)
+    )
+
+
+def test_prompt_length_accounts_for_attachment_priority_instruction() -> None:
+    """Attachment memory adds a final instruction that must be counted in prompt budgets."""
+
+    node = QueryRewriteNode(_enabled_config())
+    user_input = "总结这个文档"
+    plain_memory = "附件上下文：\n无"
+    attachment_memory = "\n".join(
+        [
+            "附件上下文：",
+            "<<<CURRENT_TURN_ATTACHMENTS>>>",
+            "文件名：report.pdf",
+            "<<<END_CURRENT_TURN_ATTACHMENTS>>>",
+        ]
+    )
+
+    assert node._prompt_length(user_input, plain_memory) == len(
+        node._prompt_scaffold(user_input, plain_memory)
+    )
+    assert node._prompt_length(user_input, attachment_memory) == len(
+        node._prompt_scaffold(user_input, attachment_memory)
     )

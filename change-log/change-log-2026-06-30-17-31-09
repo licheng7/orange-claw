@@ -1,0 +1,6 @@
+本次变更目标：将会话排队从 Kafka 迁移到 Redis 按 session 独立队列，明确支持最大队列长度、空闲回收和失败报错语义。
+
+计划：
+1. 复用/扩展现有 session mailbox 的 Redis 原子队列语义。
+2. 新增或调整 Gateway conversation 的入队/出队接口，使每个 session 独立排队。
+3. 补充配置注释与回归测试。

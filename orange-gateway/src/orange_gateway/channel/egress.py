@@ -9,7 +9,13 @@ import re
 import socket
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from typing import Any
+
+from orange_common.public_text_guard import (
+    PUBLIC_TEXT_GUARD_ERROR_MESSAGE,
+    guard_public_event_payload,
+)
 
 from orange_gateway.channel.adapters import LANGCHAIN_WEB_CHANNEL, LangChainWebChannelAdapter
 from orange_gateway.channel.models import CanonicalOutboundMessage
@@ -101,6 +107,7 @@ class ChannelEgressPushWorker:
         """Push one decoded egress payload to the session-scoped connection manager."""
 
         message = CanonicalOutboundMessage.from_dict(value)
+        message = self._guard_outbound_message(message)
         if message.delivery_id is not None:
             self._evict_seen_delivery_ids()
             if self._is_duplicate_delivery(message.delivery_id):
@@ -124,6 +131,34 @@ class ChannelEgressPushWorker:
             sent_count,
         )
         return sent_count
+
+    def _guard_outbound_message(
+        self,
+        message: CanonicalOutboundMessage,
+    ) -> CanonicalOutboundMessage:
+        """Block stale or malformed egress payloads before WebSocket delivery."""
+
+        guard_result = guard_public_event_payload(
+            message.payload,
+            error_message=PUBLIC_TEXT_GUARD_ERROR_MESSAGE,
+        )
+        if not guard_result.blocked:
+            return message
+        guarded_payload = dict(guard_result.payload)
+        logger.warning(
+            "gateway.channel.egress_public_text_guard_blocked "
+            "event_type=%s trace_id=%s session_id=%s reason=%s",
+            message.event_type,
+            message.trace_id or "",
+            message.session_id,
+            guard_result.reason,
+        )
+        return replace(
+            message,
+            event_type=str(guarded_payload.get("type") or "chat.error"),
+            payload=guarded_payload,
+            trace_id=str(guarded_payload.get("trace_id") or message.trace_id or ""),
+        )
 
     async def _publish_langchain_web_event(self, message: CanonicalOutboundMessage) -> None:
         """Best-effort publish LangChain Web events without poisoning Kafka egress."""

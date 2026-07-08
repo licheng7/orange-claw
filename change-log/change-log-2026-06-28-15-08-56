@@ -1,0 +1,6 @@
+本次变更修复了 resident_long_term_rules 状态契约不完整的问题：
+
+1. 在 OrangeGraphState 中补充 resident_long_term_rules 字段，保证运行时类型定义覆盖 user_resident_memory 产出的长期规则字段。
+2. 在上下文组装测试中将 long_term_rules 归入 resident 文档字段，和实际上下文合并逻辑保持一致。
+3. 增加 resident_long_term_rules 被 message_context_compose 清理为空列表的断言，避免后续回归导致上下文字段残留。
+4. 同步更新 user_resident_memory 测试，将 resident 长期文档集合从四类修正为五类，并断言 long_term_rules 会写入独立 State 字段。

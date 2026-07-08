@@ -1,0 +1,5 @@
+本次变更计划：
+1. 修复 Gateway Redis 会话队列在 worker 崩溃后 processing 消息可能丢失的问题，增加可恢复的会话扫描与回收逻辑。
+2. 修复附件上传同名覆盖问题，为每次上传引入唯一子目录，避免同名文件互相覆盖。
+3. 修复附件解析节点在 streaming 路径下直接调用 interrupt 导致的运行时错误，改为统一的澄清状态输出。
+4. 修复短期记忆写入在 Redis 失败时 Mongo fallback 未落盘的问题，并补齐 Kafka、记忆冲突与 query rewrite 的相关修复。

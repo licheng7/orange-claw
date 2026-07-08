@@ -1,0 +1,4 @@
+本次变更内容：
+1. 新增 Redis 按 session 独立排队实现，包含队列容量限制、ready 会话唤醒和空闲回收。
+2. 将 conversation worker 默认入口改为 Redis 会话队列，保留旧 command consumer 兼容路径。
+3. 更新配置模板与测试，补充 queue_full、FIFO 和会话独立性回归。

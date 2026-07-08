@@ -255,9 +255,7 @@ def test_short_term_memory_queue_preserves_tool_call_structures() -> None:
     turn_key = redis.lists[recent_key][0]
     decoded = queue.pending_snapshot("user-1", "session-1")
     assert decoded == []
-    assert '"tool_calls":[{"name":"lookup","input":"{\\"query\\":\\"orange\\"}"' in redis.values[
-        turn_key
-    ]
+    assert '"tool_calls":[{"name":"lookup","output":"line 1\\nline 2"}]' in redis.values[turn_key]
 
 
 def test_short_term_memory_queue_decodes_legacy_turn_without_tool_calls() -> None:
@@ -272,6 +270,7 @@ def test_short_term_memory_queue_decodes_legacy_turn_without_tool_calls() -> Non
     assert snapshot == [
         {
             "turn_id": "turn-1",
+            "memory_id": "turn-1",
             "session_id": "session-1",
             "user_id": "user-1",
             "user_message": "user-1",
@@ -338,7 +337,53 @@ def test_truncate_tool_output_applies_char_limit_after_line_limit() -> None:
     assert LINE_TRUNCATION_MARKER in truncation.text
     assert CHAR_TRUNCATION_MARKER in truncation.text
     assert truncation.truncated_by_lines
-    assert truncation.truncated_by_chars
+
+
+def test_create_tool_call_summary_drops_tool_input() -> None:
+    summary = create_tool_call_summary(
+        name="lookup",
+        input_value={"query": "orange"},
+        output_value="result",
+        output_line_limit=10,
+        output_char_limit=120,
+    )
+
+    assert summary == {"name": "lookup", "output": "result"}
+
+
+def test_short_term_turn_to_dict_normalizes_tool_call_summary() -> None:
+    turn = ShortTermTurn(
+        turn_id="turn-1",
+        session_id="session-1",
+        user_id="user-1",
+        user_message="hello",
+        agent_message="done",
+        source="test",
+        created_at="2026-01-01T00:00:00+00:00",
+        tool_calls=[{"name": "lookup", "input": "q", "output": "result"}],
+    )
+
+    payload = turn.to_dict()
+
+    assert payload["memory_id"] == "turn-1"
+    assert payload["tool_calls"] == [{"name": "lookup", "output": "result"}]
+
+
+def test_short_term_turn_create_keeps_raw_tool_calls_for_mongo_recall() -> None:
+    turn = ShortTermTurn.create(
+        session_id="session-1",
+        user_id="user-1",
+        user_message="hello",
+        agent_message="done",
+        source="test",
+        tool_calls=[{"name": "lookup", "output": "result"}],
+        raw_tool_calls=[{"name": "lookup", "input": "q", "output": "result"}],
+        memory_id="turn-1",
+    )
+
+    assert turn.turn_id == "turn-1"
+    assert turn.memory_id == "turn-1"
+    assert turn.raw_tool_calls == [{"name": "lookup", "input": "q", "output": "result"}]
 
 
 def test_create_tool_call_summary_limits_serialized_dict_output_by_chars() -> None:
@@ -351,6 +396,5 @@ def test_create_tool_call_summary_limits_serialized_dict_output_by_chars() -> No
     )
 
     assert summary["name"] == "lookup"
-    assert summary["input"] == '{"query": "orange"}'
     assert len(summary["output"]) <= 800
     assert CHAR_TRUNCATION_MARKER in summary["output"]

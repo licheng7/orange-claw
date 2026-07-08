@@ -2,24 +2,17 @@
 
 import base64
 import binascii
+from pathlib import Path
 from typing import Any
 
-MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
-
-SUPPORTED_MIME_TYPES = {
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "image/bmp",
-    "application/pdf",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/msword",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.ms-excel",
-    "text/markdown",
-    "text/plain",
-}
+from orange_common.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    SUPPORTED_EXTENSIONS,
+    SUPPORTED_MIME_TYPES,
+    AttachmentStorageError,
+    store_base64_attachment,
+    stored_attachment_summary,
+)
 
 
 def coerce_attachments(value: Any) -> list[dict[str, Any]]:
@@ -40,6 +33,11 @@ def coerce_attachments(value: Any) -> list[dict[str, Any]]:
     mime_type = _required_text(attachment.get("mime_type"), "Attachment MIME type")
     if mime_type not in SUPPORTED_MIME_TYPES:
         raise ValueError("Attachment MIME type is not supported.")
+    extension = Path(filename).suffix.lower()
+    if extension not in SUPPORTED_EXTENSIONS:
+        raise ValueError("Attachment file extension is not supported.")
+    if mime_type != SUPPORTED_EXTENSIONS[extension]:
+        raise ValueError("Attachment MIME type does not match file extension.")
     size_bytes = attachment.get("size_bytes")
     if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0:
         raise ValueError("Attachment size must be a non-negative integer.")
@@ -65,14 +63,65 @@ def coerce_attachments(value: Any) -> list[dict[str, Any]]:
 def attachment_audit_summary(attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return log-safe attachment metadata without encoded content."""
 
-    return [
-        {
-            "filename": attachment.get("filename", ""),
-            "mime_type": attachment.get("mime_type", ""),
-            "size_bytes": attachment.get("size_bytes", 0),
-        }
-        for attachment in attachments
-    ]
+    return attachment_persistence_summary(attachments)
+
+
+def attachment_persistence_summary(attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return persisted attachment metadata without encoded content."""
+
+    return [stored_attachment_summary(attachment) for attachment in attachments]
+
+
+def persist_attachments_to_workspace(
+    attachments: list[dict[str, Any]],
+    *,
+    user_id: str,
+    workspace_dir: Path,
+) -> list[dict[str, Any]]:
+    """Store raw upload bytes in workspace and return path-only attachment metadata."""
+
+    persisted: list[dict[str, Any]] = []
+    for attachment in attachments:
+        if "content_base64" not in attachment:
+            persisted.append(stored_attachment_summary(attachment))
+            continue
+        try:
+            stored = store_base64_attachment(
+                attachment=attachment,
+                user_id=user_id,
+                workspace_dir=workspace_dir,
+            )
+        except AttachmentStorageError as exc:
+            raise ValueError(str(exc)) from exc
+        persisted.append(
+            {
+                "filename": stored.original_filename,
+                "mime_type": stored.mime_type,
+                "size_bytes": stored.size_bytes,
+                "temporary_relative_path": stored.relative_path,
+            }
+        )
+    return persisted
+
+
+def persist_payload_attachments(
+    payload: dict[str, Any],
+    *,
+    workspace_dir: Path,
+) -> dict[str, Any]:
+    """Return an Agent payload whose attachments are workspace path references only."""
+
+    attachments = payload.get("attachments")
+    if not isinstance(attachments, list) or not attachments:
+        return dict(payload)
+    persisted = persist_attachments_to_workspace(
+        [attachment for attachment in attachments if isinstance(attachment, dict)],
+        user_id=str(payload.get("user_id") or "default"),
+        workspace_dir=workspace_dir,
+    )
+    updated = dict(payload)
+    updated["attachments"] = persisted
+    return updated
 
 
 def _required_text(value: Any, label: str) -> str:

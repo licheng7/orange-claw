@@ -9,6 +9,10 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from orange_common.public_text_guard import (
+    PUBLIC_TEXT_GUARD_ERROR_MESSAGE,
+    guard_public_event_payload,
+)
 from orange_gateway.agent_client import AgentStreamError
 from orange_gateway.api.factory_support import (
     _get_session_store,
@@ -24,12 +28,13 @@ from orange_gateway.api.websocket.audit import (
     _mark_input_waiting_for_user,
 )
 from orange_gateway.api.websocket.payloads import (
+    _coerce_cancel_payload,
     _coerce_client_hello_payload,
     _coerce_error_message,
     _coerce_message_payload,
     _coerce_onboarding_reply_payload,
 )
-from orange_gateway.attachments import attachment_audit_summary
+from orange_gateway.attachments import attachment_audit_summary, persist_payload_attachments
 from orange_gateway.channel import WebSocketChannelAdapter
 from orange_gateway.channel.models import (
     CHANNEL_SIGNAL_ASK,
@@ -37,12 +42,13 @@ from orange_gateway.channel.models import (
     CHANNEL_SIGNAL_DELTA,
     CHANNEL_SIGNAL_DONE,
     CHANNEL_SIGNAL_ERROR,
-    CHANNEL_SIGNAL_QUEUED,
     CHANNEL_SIGNAL_REASONING,
     CHANNEL_SIGNAL_STARTED,
     CHANNEL_SIGNAL_TRACE,
+    conversation_key_value,
 )
 from orange_gateway.commands import handle_gateway_command
+from orange_gateway.conversation.redis_queue import ConversationQueueFullError
 from orange_gateway.onboarding import OnboardingService
 
 logger = logging.getLogger("orange_gateway")
@@ -52,15 +58,58 @@ logger = logging.getLogger("orange_gateway")
 _WS_ADAPTER = WebSocketChannelAdapter()
 
 
+def _public_trace_payload(event_data: dict[str, Any]) -> dict[str, Any]:
+    """Return the public chat.trace payload, preserving structured plan snapshots."""
+
+    payload: dict[str, Any] = {
+        "kind": str(event_data.get("kind", "")),
+        "message": str(event_data.get("message", "")),
+        "group": str(event_data.get("group", "")),
+    }
+    todos = event_data.get("todos")
+    if isinstance(todos, list):
+        payload["todos"] = todos
+    total = event_data.get("total")
+    if isinstance(total, int) and total >= 0:
+        payload["total"] = total
+    return payload
+
+
 def _public_error_message(app: FastAPI) -> str:
     """Return the configured user-visible fallback message for chat.error payloads."""
 
     return str(app.state.config.public_error_message)
 
 
+def _websocket_public_error_message(websocket: WebSocket) -> str:
+    """Return the configured public error message available from a WebSocket."""
+
+    app = getattr(websocket, "app", None)
+    state = getattr(app, "state", None)
+    config = getattr(state, "config", None)
+    message = getattr(config, "public_error_message", None)
+    if message:
+        return str(message)
+    return PUBLIC_TEXT_GUARD_ERROR_MESSAGE
+
+
 async def _send_logged(websocket: WebSocket, payload: dict[str, Any]) -> None:
     """Send a JSON WebSocket payload with gateway output logging."""
 
+    guard_result = guard_public_event_payload(
+        payload,
+        error_message=_websocket_public_error_message(websocket),
+    )
+    if guard_result.blocked:
+        logger.warning(
+            "gateway.websocket.public_text_guard_blocked "
+            "type=%s trace_id=%s session_id=%s reason=%s",
+            payload.get("type", "unknown"),
+            payload.get("trace_id", ""),
+            payload.get("session_id", "default"),
+            guard_result.reason,
+        )
+        payload = dict(guard_result.payload)
     logger.info(
         "gateway.output.websocket type=%s trace_id=%s session_id=%s keys=%s",
         payload.get("type", "unknown"),
@@ -198,14 +247,22 @@ class GatewayWebSocketHandler:
         self._app = app
 
     async def _activate_mailbox(self, *, user_id: str, session_id: str) -> None:
-        """Activate a session mailbox when mailbox support is enabled."""
+        """Activate a session mailbox when mailbox support is enabled, best-effort."""
 
         if not self._app.state.config.session_mailbox.enabled:
             return
         mailbox_store = getattr(self._app.state, "session_mailbox_store", None)
         if mailbox_store is None:
             return
-        await mailbox_store.activate(user_id=user_id, session_id=session_id)
+        try:
+            await mailbox_store.activate(user_id=user_id, session_id=session_id)
+        except Exception:  # noqa: BLE001 - mailbox ownership must not break chat ingress.
+            logger.warning(
+                "gateway.session_mailbox.activate_failed user_id=%s session_id=%s",
+                user_id,
+                session_id,
+                exc_info=True,
+            )
 
     async def _release_mailbox_key(self, released_key: tuple[str, str] | None) -> None:
         """Release a mailbox owner for a session key that just lost its last socket."""
@@ -216,7 +273,15 @@ class GatewayWebSocketHandler:
         if mailbox_store is None:
             return
         user_id, session_id = released_key
-        await mailbox_store.release(user_id=user_id, session_id=session_id)
+        try:
+            await mailbox_store.release(user_id=user_id, session_id=session_id)
+        except Exception:  # noqa: BLE001 - cleanup is best-effort on disconnect paths.
+            logger.warning(
+                "gateway.session_mailbox.release_failed user_id=%s session_id=%s",
+                user_id,
+                session_id,
+                exc_info=True,
+            )
 
     async def _register_active_session(
         self,
@@ -249,7 +314,7 @@ class GatewayWebSocketHandler:
         session_id: str,
         audit_input_id: str | None,
     ) -> str:
-        """Publish one normalized WebSocket chat message to Kafka ingress."""
+        """Publish one normalized WebSocket chat message into the Redis queue."""
 
         app = self._app
         adapter = WebSocketChannelAdapter()
@@ -260,18 +325,8 @@ class GatewayWebSocketHandler:
         )
         producer = app.state.channel_ingress_producer
         await producer.send(
-            app.state.config.conversation.kafka.ingress_topic,
             key=inbound.conversation_key,
             value=inbound.to_dict(),
-        )
-        await _send_logged(
-            websocket,
-            _WS_ADAPTER.render_event(
-                CHANNEL_SIGNAL_QUEUED,
-                trace_id=inbound.idempotency_key,
-                session_id=session_id,
-                payload={"message_id": inbound.message_id, "queue_position": 0},
-            ),
         )
         logger.info(
             "gateway.channel.ingress_enqueued trace_id=%s session_id=%s message_id=%s key=%s",
@@ -281,6 +336,139 @@ class GatewayWebSocketHandler:
             inbound.conversation_key,
         )
         return inbound.message_id
+
+    async def _enqueue_cancel_request(
+        self,
+        *,
+        cancel_payload: dict[str, Any],
+    ) -> str:
+        """Publish one WebSocket chat.cancel command into the conversation queue."""
+
+        app = self._app
+        adapter = WebSocketChannelAdapter()
+        inbound = adapter.from_cancel_payload(cancel_payload)
+        producer = app.state.channel_ingress_producer
+        await producer.send(
+            key=inbound.conversation_key,
+            value=inbound.to_dict(),
+        )
+        logger.info(
+            "gateway.channel.cancel_enqueued trace_id=%s session_id=%s message_id=%s key=%s",
+            inbound.idempotency_key,
+            inbound.session_id,
+            inbound.message_id,
+            inbound.conversation_key,
+        )
+        return inbound.message_id
+
+    async def _clear_invalidated_session_queues(
+        self,
+        *,
+        source: str,
+        user_id: str,
+        new_session_id: str,
+        invalidated_session_ids: tuple[str, ...],
+        trace_id: str,
+    ) -> None:
+        """Best-effort clear Redis ingress queues for sessions invalidated by a command."""
+
+        clear_session = getattr(self._app.state.channel_ingress_producer, "clear_session", None)
+        if clear_session is None:
+            logger.info(
+                "gateway.session_queue_cleanup.skipped trace_id=%s user_id=%s "
+                "reason=producer_unsupported invalidated_sessions=%s",
+                trace_id,
+                user_id,
+                len(invalidated_session_ids),
+            )
+            return
+        for invalidated_session_id in invalidated_session_ids:
+            old_session_id = invalidated_session_id.strip()
+            if not old_session_id or old_session_id == new_session_id:
+                continue
+            try:
+                conversation_key = conversation_key_value(source, user_id, old_session_id)
+            except ValueError:
+                logger.warning(
+                    "gateway.session_queue_cleanup.invalid_key trace_id=%s user_id=%s "
+                    "session_id=%s source=%s",
+                    trace_id,
+                    user_id,
+                    old_session_id,
+                    source,
+                )
+                continue
+            try:
+                result = await clear_session(conversation_key)
+            except Exception:  # noqa: BLE001 - cleanup must not fail session creation.
+                logger.warning(
+                    "gateway.session_queue_cleanup.failed trace_id=%s user_id=%s "
+                    "session_id=%s conversation_key=%s",
+                    trace_id,
+                    user_id,
+                    old_session_id,
+                    conversation_key,
+                    exc_info=True,
+                )
+                continue
+            result_payload = result.as_dict() if hasattr(result, "as_dict") else result
+            logger.info(
+                "gateway.session_queue_cleanup.cleared trace_id=%s user_id=%s "
+                "session_id=%s conversation_key=%s result=%s",
+                trace_id,
+                user_id,
+                old_session_id,
+                conversation_key,
+                result_payload,
+            )
+
+    def _schedule_invalidated_session_queue_cleanup(
+        self,
+        *,
+        source: str,
+        user_id: str,
+        new_session_id: str,
+        invalidated_session_ids: tuple[str, ...],
+        trace_id: str,
+    ) -> None:
+        """Submit invalidated-session Redis queue cleanup to the process task manager."""
+
+        cleanup_ids = tuple(
+            session_id.strip()
+            for session_id in invalidated_session_ids
+            if session_id.strip() and session_id.strip() != new_session_id
+        )
+        if not cleanup_ids:
+            return
+        task_manager = getattr(self._app.state, "process_background_tasks", None)
+        if task_manager is None or getattr(task_manager, "closed", False):
+            logger.warning(
+                "gateway.session_queue_cleanup.not_scheduled trace_id=%s user_id=%s "
+                "reason=task_manager_unavailable invalidated_sessions=%s",
+                trace_id,
+                user_id,
+                len(cleanup_ids),
+            )
+            return
+        try:
+            task_manager.spawn(
+                lambda: self._clear_invalidated_session_queues(
+                    source=source,
+                    user_id=user_id,
+                    new_session_id=new_session_id,
+                    invalidated_session_ids=cleanup_ids,
+                    trace_id=trace_id,
+                ),
+                name="gateway-session-queue-cleanup",
+            )
+        except RuntimeError:
+            logger.warning(
+                "gateway.session_queue_cleanup.not_scheduled trace_id=%s user_id=%s "
+                "reason=task_manager_closed invalidated_sessions=%s",
+                trace_id,
+                user_id,
+                len(cleanup_ids),
+            )
 
     async def handle(self, websocket: WebSocket) -> None:
         """Accept and process one Gateway WebSocket connection until disconnect."""
@@ -299,6 +487,7 @@ class GatewayWebSocketHandler:
             started_event_sent = False
             audit_started_at = time.perf_counter()
             audit_result_parts: list[str] = []
+            payload: Any = {}
             try:
                 receive_started_at = time.perf_counter()
                 payload = await websocket.receive_json()
@@ -379,6 +568,17 @@ class GatewayWebSocketHandler:
                     for event in result.events:
                         await _send_logged(websocket, event)
                     continue
+                if isinstance(payload, dict) and payload.get("type") == "chat.cancel":
+                    cancel_payload = _coerce_cancel_payload(payload)
+                    trace_id = cancel_payload["trace_id"]
+                    session_id = cancel_payload["session_id"]
+                    await self._register_active_session(
+                        websocket,
+                        user_id=cancel_payload["user_id"],
+                        session_id=session_id,
+                    )
+                    await self._enqueue_cancel_request(cancel_payload=cancel_payload)
+                    continue
                 agent_payload = _coerce_message_payload(payload)
                 trace_id = agent_payload["trace_id"]
                 audit_started_at = time.perf_counter()
@@ -453,6 +653,13 @@ class GatewayWebSocketHandler:
                             session_id=session_id,
                         )
                         await _send_logged(websocket, command_result.event)
+                        self._schedule_invalidated_session_queue_cleanup(
+                            source=agent_payload["source"],
+                            user_id=agent_payload["user_id"],
+                            new_session_id=session_id,
+                            invalidated_session_ids=command_result.invalidated_session_ids,
+                            trace_id=trace_id,
+                        )
                         await _complete_input_record(
                             session_store,
                             input_id=audit_input_id,
@@ -521,15 +728,94 @@ class GatewayWebSocketHandler:
                     attachment_audit_summary(agent_payload.get("attachments", [])),
                     _preview(agent_payload["message"]),
                 )
-                if app.state.config.conversation.kafka.enabled:
+                try:
+                    agent_payload = await asyncio.to_thread(
+                        persist_payload_attachments,
+                        agent_payload,
+                        workspace_dir=app.state.config.attachment_workspace_dir,
+                    )
                     await self._enqueue_chat_message(
                         websocket,
                         agent_payload=agent_payload,
                         session_id=session_id,
                         audit_input_id=audit_input_id,
                     )
-                    audit_input_id = None
+                except ValueError as exc:
+                    error_message = f"Attachment persistence failed: {exc}"
+                    if audit_session_store is not None and audit_input_id is not None:
+                        await _fail_input_record(
+                            audit_session_store,
+                            input_id=audit_input_id,
+                            result="".join(audit_result_parts),
+                            error_message=error_message,
+                            response_time_ms=_response_time_ms(audit_started_at),
+                        )
+                        audit_input_id = None
+                    await _send_logged(
+                        websocket,
+                        _WS_ADAPTER.render_event(
+                            CHANNEL_SIGNAL_ERROR,
+                            trace_id=trace_id,
+                            session_id=session_id,
+                            payload={"message": _public_error_message(app)},
+                        ),
+                    )
                     continue
+                except ConversationQueueFullError as exc:
+                    error_message = (
+                        "Conversation session queue is full: "
+                        f"{exc.conversation_key}"
+                    )
+                    if audit_session_store is not None and audit_input_id is not None:
+                        await _fail_input_record(
+                            audit_session_store,
+                            input_id=audit_input_id,
+                            result="".join(audit_result_parts),
+                            error_message=error_message,
+                            response_time_ms=_response_time_ms(audit_started_at),
+                        )
+                        audit_input_id = None
+                    await _send_logged(
+                        websocket,
+                        _WS_ADAPTER.render_event(
+                            CHANNEL_SIGNAL_ERROR,
+                            trace_id=trace_id,
+                            session_id=session_id,
+                            payload={"message": _public_error_message(app)},
+                        ),
+                    )
+                    continue
+                except Exception as exc:  # noqa: BLE001 - queue failures must be audited.
+                    error_message = (
+                        "Conversation ingress enqueue failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    logger.exception(
+                        "gateway.channel.ingress_enqueue_failed trace_id=%s session_id=%s",
+                        trace_id,
+                        session_id,
+                    )
+                    if audit_session_store is not None and audit_input_id is not None:
+                        await _fail_input_record(
+                            audit_session_store,
+                            input_id=audit_input_id,
+                            result="".join(audit_result_parts),
+                            error_message=error_message,
+                            response_time_ms=_response_time_ms(audit_started_at),
+                        )
+                        audit_input_id = None
+                    await _send_logged(
+                        websocket,
+                        _WS_ADAPTER.render_event(
+                            CHANNEL_SIGNAL_ERROR,
+                            trace_id=trace_id,
+                            session_id=session_id,
+                            payload={"message": _public_error_message(app)},
+                        ),
+                    )
+                    continue
+                audit_input_id = None
+                continue
 
                 del agent_payload["terminal_info"]
 
@@ -711,11 +997,7 @@ class GatewayWebSocketHandler:
                                 CHANNEL_SIGNAL_TRACE,
                                 trace_id=event_trace_id,
                                 session_id=event_session_id,
-                                payload={
-                                    "kind": str(event_data.get("kind", "")),
-                                    "message": str(event_data.get("message", "")),
-                                    "group": str(event_data.get("group", "")),
-                                },
+                                payload=_public_trace_payload(event_data),
                             ),
                         )
                     elif event_name == "reasoning":
@@ -848,3 +1130,45 @@ class GatewayWebSocketHandler:
                         payload={"message": _public_error_message(app)},
                     ),
                 )
+            except Exception as exc:  # noqa: BLE001 - close corrupt connections after audit.
+                if not trace_id and isinstance(payload, dict):
+                    raw_trace_id = payload.get("trace_id")
+                    trace_id = (
+                        raw_trace_id.strip()
+                        if isinstance(raw_trace_id, str)
+                        else _new_trace_id()
+                    )
+                error_message = _coerce_error_message(exc, "Gateway error.")
+                if audit_session_store is not None and audit_input_id is not None:
+                    await _fail_input_record(
+                        audit_session_store,
+                        input_id=audit_input_id,
+                        result="".join(audit_result_parts),
+                        error_message=error_message,
+                        response_time_ms=_response_time_ms(audit_started_at),
+                    )
+                logger.exception(
+                    "gateway.websocket.unhandled_error trace_id=%s session_id=%s elapsed_ms=%s",
+                    trace_id,
+                    session_id,
+                    _response_time_ms(audit_started_at),
+                )
+                try:
+                    await _send_logged(
+                        websocket,
+                        _WS_ADAPTER.render_event(
+                            CHANNEL_SIGNAL_ERROR,
+                            trace_id=trace_id,
+                            session_id=session_id,
+                            payload={"message": _public_error_message(app)},
+                        ),
+                    )
+                except Exception:  # noqa: BLE001 - the socket may already be closed.
+                    logger.warning(
+                        "gateway.websocket.error_send_failed trace_id=%s session_id=%s",
+                        trace_id,
+                        session_id,
+                        exc_info=True,
+                    )
+                await self._release_mailbox_for_last_disconnect(websocket)
+                return

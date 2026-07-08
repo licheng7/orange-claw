@@ -1,0 +1,15 @@
+本次变更：
+
+1. 修复 durable post-turn memory_compression job 读取错误队列的问题：压缩任务从读取 recent_snapshot 改为读取 pending_snapshot。
+2. 保持压缩成功后清理 pending 队列的行为，确保只清理已经被压缩归档的待压缩 turn。
+3. 更新 post-turn job 回归测试，明确断言 memory_compression 不再读取 recent 队列，只压缩 pending 队列数据。
+
+风险说明：
+
+1. 修复前 durable job 可能压缩 recent 活跃短期记忆，同时清空 pending 待压缩记忆，造成旧待压缩内容丢失和 recent 重复归档。
+2. 修复后 durable job 与即时压缩路径语义一致：只处理待压缩队列。
+
+验证结果：
+
+1. 通过目标 pytest：tests/test_agent_post_turn_jobs.py::test_post_turn_worker_defers_compression_until_short_term_succeeds 和 tests/test_agent_post_turn_jobs.py::test_default_post_turn_jobs_defer_memory_compression_until_short_term_success。
+2. 通过 ruff 检查：orange-agent/src/orange_agent/post_turn_jobs.py 和 tests/test_agent_post_turn_jobs.py。

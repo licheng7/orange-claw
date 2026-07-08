@@ -1,0 +1,8 @@
+本次变更改造 intent_memory_recall 节点的 rerank 流程：
+
+1. 将 LLM rerank 从每个子意图一次调用改为所有子意图候选汇总后一次 batch rerank，减少多意图场景的 LLM 往返次数。
+2. batch rerank 输出仍按 intent_index 分组，保持每个子意图独立过滤、排序和压缩，避免跨意图混排。
+3. batch prompt 明确要求不相关候选必须省略、每个 intent 最多返回 top_k_per_intent 条、没有相关候选时也要返回空 results 分组。
+4. 对 batch rerank 输出增加严格校验：缺少 intent 分组或返回未知候选 id 时触发 fallback，避免模型输出错误导致静默丢失记忆。
+5. batch prompt 超过 context_window 时不再截断发送给 LLM，改为直接回退确定性 top_k，避免发送被截断的非法 JSON payload。
+6. 增加回归测试覆盖多子意图只调用一次 rerank、batch prompt 约束、未知 id fallback 和 prompt 超窗 fallback。

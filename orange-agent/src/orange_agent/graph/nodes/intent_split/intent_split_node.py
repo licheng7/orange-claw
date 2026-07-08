@@ -91,6 +91,8 @@ class IntentSplitNode:
             base_url=self._config.url,
             streaming=False,
             use_responses_api=False,
+            timeout=self._config.timeout_seconds,
+            max_retries=0,
         )
         return self._model
 

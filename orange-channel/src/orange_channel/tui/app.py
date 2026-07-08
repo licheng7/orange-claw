@@ -34,7 +34,6 @@ from orange_channel.tui import user_identity
 from orange_channel.tui.attachments import (
     AttachmentError,
     ChatAttachmentManager,
-    is_single_local_file_paste,
 )
 from orange_channel.tui.config import TuiChannelConfig
 from orange_channel.tui.welcome import WELCOME_MESSAGES
@@ -59,6 +58,7 @@ VISIBLE_CHAT_TURN_LIMIT = 5
 STARTUP_LOGO_REVEAL_DURATION_SECONDS = 0.8
 STARTUP_LOGO_REVEAL_STEPS = 48
 STARTUP_LOGO_REVEAL_GLOW_WIDTH = 14
+TEXTUAL_MOUSE_REPORTING_ENABLED = False
 STARTUP_LOGO = r"""
   ____                                 _____ _   _ ___
  / __ \ _ __ __ _ _ __   __ _  ___   |_   _| | | |_ _|
@@ -83,6 +83,7 @@ SLASH_COMMANDS = (
     SlashCommand("/clear", "Clear the terminal."),
     SlashCommand("/status", "Show gateway connection details."),
     SlashCommand("/keys", "Show recent key events."),
+    SlashCommand("/attach", "Attach one local file path for the next message."),
     SlashCommand("/cancel", "Cancel the running agent message."),
     SlashCommand("/new-session", "Start a fresh gateway session.", is_remote=True),
     SlashCommand("/exit", "Exit orange-channel tui."),
@@ -92,6 +93,9 @@ TERMINAL_SLASH_COMMANDS = tuple(
     command for command in SLASH_COMMANDS if command.name != "/cancel"
 )
 REMOTE_GATEWAY_COMMANDS = {command.name for command in SLASH_COMMANDS if command.is_remote}
+QUEUE_EVENT_TYPES = {"chat.queued", "queue.position_changed", "chat.dequeued"}
+NOTICE_MESSAGE = "回答已完成，无需取消。"
+FREEFORM_ASK_OPTION = "其他，我自己输入"
 
 
 def format_trace_progress(payload: dict[str, Any]) -> str | None:
@@ -99,10 +103,51 @@ def format_trace_progress(payload: dict[str, Any]) -> str | None:
 
     if payload.get("type") != "chat.trace" or payload.get("kind") == "waiting_for_model":
         return None
+    if payload.get("kind") == "plan_update":
+        return _format_plan_update_progress(payload)
     message = redact_display_secrets(str(payload.get("message", ""))).strip()
     if not message:
         return None
     return f"progress> {message}"
+
+
+def _format_plan_update_progress(payload: dict[str, Any]) -> str | None:
+    """Return a transcript-safe multi-line plan update from a chat.trace payload."""
+
+    message = redact_display_secrets(str(payload.get("message", ""))).strip()
+    todos = _normalize_trace_todos(payload.get("todos"))
+    if not message and not todos:
+        return None
+    lines = [f"progress> {message or '执行计划已更新'}"]
+    for todo in todos:
+        lines.append(f"plan> [{todo['status']}] {todo['content']}")
+    return "\n".join(lines)
+
+
+def _normalize_trace_todos(raw_todos: Any) -> list[dict[str, str]]:
+    """Return sanitized plan items from a trace payload's public todos field."""
+
+    if not isinstance(raw_todos, list):
+        return []
+    todos: list[dict[str, str]] = []
+    for raw_item in raw_todos:
+        if not isinstance(raw_item, dict):
+            continue
+        content = redact_display_secrets(str(raw_item.get("content", ""))).strip()
+        if not content:
+            continue
+        status = str(raw_item.get("status", "pending")).strip()
+        if status not in {"pending", "in_progress", "completed"}:
+            status = "pending"
+        todos.append({"content": content, "status": status})
+    return todos
+
+
+def _trace_status_from_text(text: str) -> str:
+    """Return the first trace line without the transcript prefix for status display."""
+
+    first_line = text.splitlines()[0] if text else ""
+    return redact_display_secrets(first_line.removeprefix("progress> ").strip())
 
 
 def build_help_text(commands: tuple[SlashCommand, ...] = SLASH_COMMANDS) -> str:
@@ -258,14 +303,6 @@ class ChatInput(TextArea, inherit_bindings=False):
             self.character = character
             super().__init__()
 
-    class FilePasted(Message):
-        """Message emitted when pasted text is handled as a local file path."""
-
-        def __init__(self, sender: "ChatInput", pasted_text: str) -> None:
-            self.input = sender
-            self.pasted_text = pasted_text
-            super().__init__()
-
     def action_submit(self) -> None:
         """Post a submit event without changing the current text."""
 
@@ -304,13 +341,8 @@ class ChatInput(TextArea, inherit_bindings=False):
         await super()._on_key(event)
 
     async def _on_paste(self, event: events.Paste) -> None:
-        """Intercept terminal file path pastes before TextArea inserts path text."""
+        """Insert terminal paste text once and defer path attachment parsing to submit."""
 
-        if is_single_local_file_paste(event.text):
-            event.stop()
-            event.prevent_default()
-            self.post_message(self.FilePasted(self, event.text))
-            return
         event.stop()
         event.prevent_default()
         await TextArea._on_paste(self, event)
@@ -400,6 +432,7 @@ class ChoicePrompt(Static, can_focus=True):
     Renders a highlighted option list navigated with up/down (and j/k), jumped to
     with number keys, and confirmed with Enter — a Claude-Code-style chooser. On
     confirm it posts :class:`Selected` with the chosen option text and interrupt id.
+    The special free-form option is handled by the app without sending that label.
     """
 
     BINDINGS = [
@@ -798,14 +831,7 @@ async def stream_chat_response(
             message_type,
             sorted(payload),
         )
-        if message_type in {"chat.queued", "queue.position_changed", "chat.dequeued"}:
-            queue_text = format_queue_event(payload)
-            if queue_text is not None:
-                if agent_line_started:
-                    output.write("\n")
-                    agent_line_started = False
-                output.write(f"{queue_text}\n")
-                output.flush()
+        if message_type in QUEUE_EVENT_TYPES:
             continue
         if message_type == "chat.started":
             continue
@@ -891,13 +917,31 @@ async def stream_chat_response(
             output.write(f"error> {format_gateway_error_message(payload)}\n")
             output.flush()
             return None
+        elif message_type == "chat.notice":
+            logger.info(
+                "tui.output.notice trace_id=%s session_id=%s elapsed_ms=%s",
+                event_trace_id or "",
+                payload.get("session_id", DEFAULT_SESSION_ID),
+                _elapsed_ms(started_at) if started_at is not None else "",
+            )
+            if agent_line_started:
+                output.write("\n")
+            notice = redact_display_secrets(
+                str(payload.get("message") or NOTICE_MESSAGE)
+            ).strip()
+            output.write(f"{ORANGE_LABEL}> {notice}\n")
+            output.flush()
+            return None
         elif message_type == "scheduled_task.completed":
             if agent_line_started:
                 output.write("\n")
+                agent_line_started = False
             content = redact_display_secrets(str(payload.get("content", ""))).strip()
+            if not content:
+                continue
             output.write(f"{ORANGE_LABEL}> {content}\n")
             output.flush()
-            return None
+            continue
         elif message_type == "session.created":
             output.write(f"session> created {payload.get('session_id', '')}\n")
             output.flush()
@@ -913,8 +957,8 @@ def format_gateway_event(
     """Convert a gateway event into UI text without folding trace into agent content."""
 
     message_type = payload.get("type")
-    if message_type in {"chat.queued", "queue.position_changed", "chat.dequeued"}:
-        return format_queue_event(payload), agent_content, agent_active, None
+    if message_type in QUEUE_EVENT_TYPES:
+        return None, agent_content, agent_active, None
     if message_type == "chat.started":
         return "progress> 正在努力思考中...", "", True, None
     if message_type == "chat.delta":
@@ -949,8 +993,15 @@ def format_gateway_event(
         )
     if message_type == "chat.error":
         return f"error> {format_gateway_error_message(payload)}", "", False, None
+    if message_type == "chat.notice":
+        notice = redact_display_secrets(
+            str(payload.get("message") or NOTICE_MESSAGE)
+        ).strip()
+        return f"{ORANGE_LABEL}> {notice}", "", False, None
     if message_type == "scheduled_task.completed":
         content = redact_display_secrets(str(payload.get("content", ""))).strip()
+        if not content:
+            return None, "", False, None
         return f"{ORANGE_LABEL}> {content}", "", False, None
     if message_type == "session.created":
         return f"session> created {payload.get('session_id', '')}", "", False, None
@@ -958,30 +1009,8 @@ def format_gateway_event(
 
 
 def format_queue_event(payload: dict[str, Any]) -> str | None:
-    """Return a compact visible line for server-side queue state events."""
+    """Return no visible text because queue events are internal TUI state."""
 
-    message_type = payload.get("type")
-    if message_type == "chat.queued":
-        position = int(payload.get("queue_position") or 0)
-        if position > 0:
-            return f"queue> 已排队，当前位置 {position}"
-        return "queue> 已进入服务端队列"
-    if message_type == "chat.dequeued":
-        return "queue> 已开始执行"
-    if message_type == "queue.position_changed":
-        items = payload.get("items")
-        if not isinstance(items, list) or not items:
-            return None
-        positions: list[str] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            trace_id = str(item.get("trace_id") or "").strip()
-            position = item.get("queue_position")
-            positions.append(f"{trace_id or 'message'}:{position}")
-        if not positions:
-            return None
-        return "queue> " + ", ".join(positions)
     return None
 
 
@@ -1205,15 +1234,14 @@ class OrangeTuiApp(App[None]):
         self.pending_interrupt_id: str | None = None
         self._current_session_id = DEFAULT_SESSION_ID
         self._active_chat_session_id: str | None = None
+        self._active_chat_trace_id: str | None = None
         self._connection_task: asyncio.Task[None] | None = None
         self._thinking_message: Static | None = None
         self._thinking_message_is_placeholder = False
-        # Fused thinking stream for the active turn: ordered (source, group, text)
-        # entries where source is "reasoning" (raw model thinking) or "progress"
-        # (execution trace). ``group`` is an optional stable key: a new progress
-        # entry sharing a non-empty group replaces the prior same-group line in
-        # place (tool start/end, successive graph nodes, heartbeats) instead of
-        # appending. The channel builds this queue and renders both parts together.
+        # Single active thinking/progress row for the current turn. It is updated
+        # in place with the latest reasoning or progress text and removed when the
+        # final answer starts or the turn reaches a terminal event, so the
+        # transcript does not accumulate old progress lines.
         self._thinking_stream: list[tuple[str, str | None, str]] = []
         self._agent_message: Static | None = None
         self._agent_message_is_placeholder = False
@@ -1250,16 +1278,17 @@ class OrangeTuiApp(App[None]):
             yield Static(">", id="input-label")
             yield ChatInput(id="input", soft_wrap=True, show_line_numbers=False)
         yield Static(
-            "Ctrl+J: newline | Ctrl+X: clear attachment | Esc: cancel running agent | "
+            "Ctrl+J: newline | 粘贴路径发送或 /attach <path> | Esc: cancel running agent | "
             "/cancel: cancel running agent",
             id="input-hint",
         )
         yield Static("", id="attachment-status")
 
     def run(self, *args: Any, **kwargs: Any) -> None:
-        """Run the Textual interface and suppress Ctrl+C tracebacks."""
+        """Run Textual with mouse reporting disabled so terminals may insert paths."""
 
         try:
+            kwargs.setdefault("mouse", TEXTUAL_MOUSE_REPORTING_ENABLED)
             return super().run(*args, **kwargs)
         except KeyboardInterrupt:
             print()
@@ -1372,7 +1401,7 @@ class OrangeTuiApp(App[None]):
                 continue
 
             self._log_gateway_event(payload)
-            if self._should_ignore_trace_event(payload):
+            if self._should_ignore_progress_event(payload):
                 continue
             self._sync_session_state(payload)
             self._handle_trace_status(payload)
@@ -1449,22 +1478,36 @@ class OrangeTuiApp(App[None]):
             )
         )
 
-    def _should_ignore_trace_event(self, payload: dict[str, Any]) -> bool:
-        """Return True for trace events that cannot belong to the active chat turn."""
+    def _should_ignore_progress_event(self, payload: dict[str, Any]) -> bool:
+        """Return True for progress events that cannot belong to the active chat turn."""
 
-        if payload.get("type") != "chat.trace":
+        if payload.get("type") not in {"chat.trace", "chat.reasoning"}:
             return False
         trace_id = payload.get("trace_id")
         if isinstance(trace_id, str) and trace_id.strip():
-            if trace_id.strip() in self._terminal_trace_ids:
+            normalized_trace_id = trace_id.strip()
+            if normalized_trace_id in self._terminal_trace_ids:
+                return True
+            if normalized_trace_id in self._trace_first_delta_seen:
+                return True
+            if (
+                self._active_chat_trace_id is not None
+                and normalized_trace_id != self._active_chat_trace_id
+            ):
                 return True
             return not self._chat_pending and not self._agent_active
-        return not self._chat_pending
+        return not self._chat_pending or self._answer_has_started()
 
     def _mark_terminal_trace_event(self, payload: dict[str, Any]) -> None:
         """Remember trace IDs whose chat turn has reached a terminal gateway event."""
 
-        if payload.get("type") not in {"chat.done", "chat.canceled", "chat.error"}:
+        if payload.get("type") not in {
+            "chat.done",
+            "chat.canceled",
+            "chat.error",
+            "chat.notice",
+            "scheduled_task.completed",
+        }:
             return
         trace_id = payload.get("trace_id")
         if isinstance(trace_id, str) and trace_id.strip():
@@ -1478,6 +1521,9 @@ class OrangeTuiApp(App[None]):
             self._current_session_id = session_id.strip()
             if self._chat_pending and payload.get("type") == "chat.started":
                 self._active_chat_session_id = session_id.strip()
+                trace_id = payload.get("trace_id")
+                if isinstance(trace_id, str) and trace_id.strip():
+                    self._active_chat_trace_id = trace_id.strip()
 
     def _handle_trace_status(self, payload: dict[str, Any]) -> None:
         """Display trace events as transient status text and clear them on visible events."""
@@ -1491,6 +1537,7 @@ class OrangeTuiApp(App[None]):
             "chat.delta",
             "chat.done",
             "chat.error",
+            "chat.notice",
             "chat.ask",
             "chat.canceled",
             "chat.dequeued",
@@ -1526,7 +1573,14 @@ class OrangeTuiApp(App[None]):
                 len(content),
                 _preview(content),
             )
-        elif message_type in {"chat.done", "chat.error", "chat.ask", "chat.canceled"}:
+        elif message_type in {
+            "chat.done",
+            "chat.error",
+            "chat.ask",
+            "chat.canceled",
+            "chat.notice",
+            "scheduled_task.completed",
+        }:
             logger.info(
                 "tui.output.%s trace_id=%s session_id=%s elapsed_ms=%s",
                 str(message_type).removeprefix("chat."),
@@ -1535,7 +1589,15 @@ class OrangeTuiApp(App[None]):
                 _elapsed_ms(started_at) if started_at is not None else "",
             )
             if (
-                message_type in {"chat.done", "chat.error", "chat.ask", "chat.canceled"}
+                message_type
+                in {
+                    "chat.done",
+                    "chat.error",
+                    "chat.ask",
+                    "chat.canceled",
+                    "chat.notice",
+                    "scheduled_task.completed",
+                }
                 and trace_id
             ):
                 self._trace_started_at.pop(trace_id, None)
@@ -1606,6 +1668,14 @@ class OrangeTuiApp(App[None]):
         )
         return frame
 
+    def _event_targets_active_chat(self, payload: dict[str, Any] | None) -> bool:
+        """Return whether an event trace id belongs to the current active chat turn."""
+
+        if payload is None or not self._active_chat_trace_id:
+            return False
+        trace_id = payload.get("trace_id")
+        return isinstance(trace_id, str) and trace_id.strip() == self._active_chat_trace_id
+
     def _render_gateway_text(
         self,
         message_type: object,
@@ -1621,7 +1691,14 @@ class OrangeTuiApp(App[None]):
         full accumulated answer on every chunk.
         """
 
-        if message_type in {"chat.delta", "chat.done", "chat.error", "chat.ask", "chat.canceled"}:
+        if message_type in {
+            "chat.delta",
+            "chat.done",
+            "chat.error",
+            "chat.notice",
+            "chat.ask",
+            "chat.canceled",
+        }:
             if self._trace_status is not None:
                 self._trace_status = None
                 self._update_status()
@@ -1634,19 +1711,18 @@ class OrangeTuiApp(App[None]):
             self._agent_message_is_placeholder = False
             return
 
-        if message_type in {"chat.queued", "queue.position_changed", "chat.dequeued"}:
-            queue_message = self._append_message(text, "trace-message")
-            self._track_current_chat_widget(queue_message)
+        if message_type in QUEUE_EVENT_TYPES:
             return
 
         if message_type in {"chat.delta", "chat.done"}:
+            self._remove_thinking_message()
             if message_type == "chat.done" and self._agent_message is None:
-                self._remove_thinking_message()
                 self._thinking_message = None
                 self._thinking_message_is_placeholder = False
                 self._chat_pending = False
                 self._cancel_pending = False
                 self._active_chat_session_id = None
+                self._active_chat_trace_id = None
                 self._finish_visible_chat_turn()
                 return
             if self._agent_message is None:
@@ -1687,6 +1763,7 @@ class OrangeTuiApp(App[None]):
                 self._chat_pending = False
                 self._cancel_pending = False
                 self._active_chat_session_id = None
+                self._active_chat_trace_id = None
                 self._track_current_chat_widget(
                     self._append_turn_divider(after=completed_message)
                 )
@@ -1694,7 +1771,9 @@ class OrangeTuiApp(App[None]):
             return
 
         if message_type == "chat.trace":
-            self._trace_status = redact_display_secrets(text.removeprefix("progress> ").strip())
+            if self._answer_has_started():
+                return
+            self._trace_status = _trace_status_from_text(text)
             self._update_status()
             if self._trace_status != "正在等待模型响应...":
                 trace_group = None
@@ -1702,14 +1781,19 @@ class OrangeTuiApp(App[None]):
                     raw_group = payload.get("group")
                     if isinstance(raw_group, str) and raw_group.strip():
                         trace_group = raw_group.strip()
+                display_text = redact_display_secrets(
+                    text.removeprefix("progress> ").strip()
+                )
                 self._track_current_chat_widget(
-                    self._append_thinking_stream("progress", self._trace_status, trace_group)
+                    self._append_thinking_stream("progress", display_text, trace_group)
                 )
             return
 
         if message_type == "chat.reasoning":
+            if self._answer_has_started():
+                return
             self._track_current_chat_widget(
-                self._append_thinking_stream("reasoning", text)
+                self._append_thinking_stream("progress", text)
             )
             return
 
@@ -1717,6 +1801,7 @@ class OrangeTuiApp(App[None]):
             self._chat_pending = False
             self._cancel_pending = False
             self._active_chat_session_id = None
+            self._active_chat_trace_id = None
             self._remove_agent_placeholder()
             self._remove_thinking_message()
             self._thinking_message = None
@@ -1728,10 +1813,27 @@ class OrangeTuiApp(App[None]):
             self._track_current_chat_widget(error_message)
             self._track_current_chat_widget(self._append_turn_divider(after=error_message))
             self._finish_visible_chat_turn()
+        elif message_type == "chat.notice":
+            self._chat_pending = False
+            self._cancel_pending = False
+            self._active_chat_session_id = None
+            self._active_chat_trace_id = None
+            self._remove_agent_placeholder()
+            self._remove_thinking_message()
+            self._thinking_message = None
+            self._thinking_message_is_placeholder = False
+            self._agent_message = None
+            self._agent_text = None
+            self._agent_message_is_placeholder = False
+            notice_message = self._append_message(text, "system-message")
+            self._track_current_chat_widget(notice_message)
+            self._track_current_chat_widget(self._append_turn_divider(after=notice_message))
+            self._finish_visible_chat_turn()
         elif message_type == "chat.canceled":
             self._chat_pending = False
             self._cancel_pending = False
             self._active_chat_session_id = None
+            self._active_chat_trace_id = None
             self._remove_agent_placeholder()
             self._remove_thinking_message()
             canceled_message = self._append_message(text, "system-message")
@@ -1743,19 +1845,49 @@ class OrangeTuiApp(App[None]):
             self._track_current_chat_widget(self._append_turn_divider(after=canceled_message))
             self._finish_visible_chat_turn()
         elif message_type == "scheduled_task.completed":
+            if (
+                (self._chat_pending or self._agent_message is not None)
+                and not self._event_targets_active_chat(payload)
+            ):
+                # Scheduler notifications can arrive while a user turn is streaming.
+                # Render the reminder out-of-band without stealing that chat state.
+                reminder_message = self._append_message(text, "agent-message")
+                self._append_turn_divider(after=reminder_message)
+                return
+            self._chat_pending = False
+            self._cancel_pending = False
+            self._active_chat_session_id = None
+            self._active_chat_trace_id = None
             self._remove_agent_placeholder()
             self._remove_thinking_message()
             self._thinking_message = None
             self._thinking_message_is_placeholder = False
+            completed_message = self._agent_message
             self._agent_message = None
+            self._agent_text = None
             self._agent_message_is_placeholder = False
-            reminder_message = self._append_message(text, "agent-message")
-            self._append_turn_divider(after=reminder_message)
+            self._agent_content = ""
+            self._agent_active = False
+            if completed_message is not None:
+                # Older gateways could stream scheduler deltas and then emit the same
+                # final text as scheduled_task.completed. Treat completion as terminal
+                # when the answer was already rendered.
+                self._track_current_chat_widget(
+                    self._append_turn_divider(after=completed_message)
+                )
+            else:
+                reminder_message = self._append_message(text, "agent-message")
+                self._track_current_chat_widget(reminder_message)
+                self._track_current_chat_widget(
+                    self._append_turn_divider(after=reminder_message)
+                )
+            self._finish_visible_chat_turn()
         else:
             if message_type in {"chat.ask", "session.created"}:
                 self._chat_pending = False
                 self._cancel_pending = False
                 self._active_chat_session_id = None
+                self._active_chat_trace_id = None
             if message_type == "chat.ask":
                 self._remove_agent_placeholder()
                 self._remove_thinking_message()
@@ -1804,13 +1936,17 @@ class OrangeTuiApp(App[None]):
             chat_input.focus()
 
     async def on_choice_prompt_selected(self, event: ChoicePrompt.Selected) -> None:
-        """Send the chosen option as an interrupt reply and restore the input."""
+        """Send the chosen option or reopen free-form input for custom replies."""
 
         event.stop()
         prompt = event.prompt
         if prompt is self._active_choice_prompt:
             self._active_choice_prompt = None
         self._set_input_enabled(True)
+        if event.option == FREEFORM_ASK_OPTION:
+            self.pending_interrupt_id = event.interrupt_id
+            self._append_message("system> 请直接输入你的具体意图。", "system-message")
+            return
         # Echo the user's selection into the transcript for history.
         self._append_message(f"{USER_LABEL}> {event.option}", "user-message")
         websocket = self.websocket
@@ -1821,6 +1957,7 @@ class OrangeTuiApp(App[None]):
         self._chat_pending = True
         self._active_chat_session_id = active_session_id
         trace_id = new_trace_id()
+        self._active_chat_trace_id = trace_id
         self._terminal_trace_ids.discard(trace_id)
         self._trace_started_at[trace_id] = time.perf_counter()
         try:
@@ -1836,6 +1973,7 @@ class OrangeTuiApp(App[None]):
         except Exception:
             self._chat_pending = False
             self._active_chat_session_id = None
+            self._active_chat_trace_id = None
             raise
 
     def _ensure_thinking_message(self, text: str) -> Static:
@@ -1868,31 +2006,19 @@ class OrangeTuiApp(App[None]):
         self._thinking_message = None
         self._thinking_message_is_placeholder = False
 
+    def _answer_has_started(self) -> bool:
+        """Return whether final assistant output is already visible for the active turn."""
+
+        return self._agent_message is not None or bool(self._agent_content)
+
     def _append_thinking_stream(
         self, source: str, text: str, group: str | None = None
     ) -> Static:
-        """Append or in-place update one thinking entry and re-render the stream.
-
-        Both raw model reasoning (source="reasoning") and execution progress
-        (source="progress") flow into one ordered queue so the thinking row shows the
-        complete thinking process in arrival order, distinct from the final answer.
-        When ``group`` is non-empty and an entry with the same group already exists,
-        that entry's text is replaced in place (so a tool's start/end, successive
-        graph nodes, and idle heartbeats collapse onto one updating line) instead of
-        appending a new line.
-        """
+        """Replace the active thinking row with the latest reasoning or progress text."""
 
         cleaned = redact_display_secrets(str(text)).strip()
         if cleaned:
-            replaced = False
-            if group:
-                for index, (entry_source, entry_group, _) in enumerate(self._thinking_stream):
-                    if entry_group == group:
-                        self._thinking_stream[index] = (entry_source, entry_group, cleaned)
-                        replaced = True
-                        break
-            if not replaced:
-                self._thinking_stream.append((source, group, cleaned))
+            self._thinking_stream = [(source, group, cleaned)]
         rendered = self._render_thinking_stream()
         if self._thinking_message is None:
             self._thinking_message = self._append_message(rendered, "trace-message")
@@ -1902,16 +2028,13 @@ class OrangeTuiApp(App[None]):
         return self._thinking_message
 
     def _render_thinking_stream(self) -> Text:
-        """Render the fused thinking queue with per-source visual prefixes."""
+        """Render the latest thinking entry as a single visible progress line."""
 
         rendered = Text()
-        for index, (source, _group, entry) in enumerate(self._thinking_stream):
-            if index:
-                rendered.append("\n")
-            if source == "reasoning":
-                rendered.append(f"思考> {entry}", style="dim italic")
-            else:
-                rendered.append(f"progress> {entry}")
+        if not self._thinking_stream:
+            return rendered
+        _source, _group, entry = self._thinking_stream[-1]
+        rendered.append(f"progress> {entry}")
         return rendered
 
     def _remove_agent_placeholder(self) -> None:
@@ -2097,18 +2220,6 @@ class OrangeTuiApp(App[None]):
         if event.text_area.id == "input":
             await self._refresh_suggestions(event.text_area.text)
 
-    async def on_chat_input_file_pasted(self, event: ChatInput.FilePasted) -> None:
-        """Attach a pasted local file path and keep the raw path out of input text."""
-
-        try:
-            attachment = await self._attachments.attach_pasted_path_async(event.pasted_text)
-        except AttachmentError as exc:
-            self._append_message(f"error> {exc}", "error-message")
-        else:
-            self._append_message(f"附件已添加: {attachment.filename}", "system-message")
-        self._update_attachment_status()
-        event.stop()
-
     async def _refresh_suggestions(self, content: str) -> None:
         """Show command candidates for slash-prefixed input."""
 
@@ -2222,6 +2333,7 @@ class OrangeTuiApp(App[None]):
         reply_to_interrupt_id = self.pending_interrupt_id
         self.pending_interrupt_id = None
         trace_id = new_trace_id()
+        self._active_chat_trace_id = trace_id
         self._terminal_trace_ids.discard(trace_id)
         started_at = time.perf_counter()
         self._trace_started_at[trace_id] = started_at
@@ -2247,6 +2359,7 @@ class OrangeTuiApp(App[None]):
         except Exception:
             self._chat_pending = False
             self._active_chat_session_id = None
+            self._active_chat_trace_id = None
             raise
         self._attachments.clear()
         self._update_attachment_status()
@@ -2302,6 +2415,10 @@ class OrangeTuiApp(App[None]):
                 await self._request_chat_cancel()
             return True
 
+        if command == "/attach":
+            await self._handle_attach_command(content)
+            return True
+
         if command == "/keys":
             if self._recent_keys:
                 self._append_message("recent keys:\n" + "\n".join(self._recent_keys))
@@ -2330,6 +2447,24 @@ class OrangeTuiApp(App[None]):
         if command_result.should_exit:
             self.exit()
         return True
+
+    async def _handle_attach_command(self, content: str) -> None:
+        """Attach one local file path supplied to ``/attach`` and update input state."""
+
+        argument = content.partition(" ")[2].strip()
+        if not argument:
+            self._append_message(
+                "error> 用法：/attach <本地文件路径或 file:// URI>",
+                "error-message",
+            )
+            return
+        try:
+            attachment = await self._attachments.attach_pasted_path_async(argument)
+        except AttachmentError as exc:
+            self._append_message(f"error> {exc}", "error-message")
+            return
+        self._append_message(f"附件已添加: {attachment.filename}", "system-message")
+        self._update_attachment_status()
 
     async def _request_chat_cancel(self) -> None:
         """Send one HTTP cancellation request for the active Textual chat run."""

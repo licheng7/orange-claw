@@ -24,6 +24,7 @@ from orange_gateway.sessions.errors import (
 )
 from orange_gateway.sessions.store import (
     MongoSessionStore,
+    NewSessionResult,
 )
 
 __all__ = [
@@ -46,4 +47,5 @@ __all__ = [
     "INPUT_TEXT_TRUNCATION_MARKER",
     "SessionOwnershipError",
     "MongoSessionStore",
+    "NewSessionResult",
 ]

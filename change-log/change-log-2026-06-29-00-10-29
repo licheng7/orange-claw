@@ -1,0 +1,3 @@
+本次变更：
+1. 修复同步 SubAgent 的 model 继承语义回归。
+2. 准备重新验证新增 async_subagents 与 Kafka completion middleware 测试。

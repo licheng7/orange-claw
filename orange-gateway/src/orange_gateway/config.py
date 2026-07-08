@@ -54,6 +54,14 @@ class MongoSessionConfig(BaseModel):
     conversation_state_collection: str = Field(default="conversation_state", min_length=1)
     channel_deliveries_collection: str = Field(default="channel_deliveries", min_length=1)
     interrupt_sessions_collection: str = Field(default="interrupt_sessions", min_length=1)
+    session_mailbox_state_collection: str = Field(
+        default="session_mailbox_state",
+        min_length=1,
+    )
+    session_mailbox_messages_collection: str = Field(
+        default="session_mailbox_messages",
+        min_length=1,
+    )
     eval_datasets_collection: str = Field(default="eval_datasets", min_length=1)
     eval_cases_collection: str = Field(default="eval_cases", min_length=1)
     eval_runs_collection: str = Field(default="eval_runs", min_length=1)
@@ -92,6 +100,8 @@ class MongoSessionConfig(BaseModel):
         "conversation_state_collection",
         "channel_deliveries_collection",
         "interrupt_sessions_collection",
+        "session_mailbox_state_collection",
+        "session_mailbox_messages_collection",
         "eval_datasets_collection",
         "eval_cases_collection",
         "eval_runs_collection",
@@ -171,7 +181,7 @@ class SchedulerNotificationConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    enabled: bool = Field(default=True)
+    enabled: bool = Field(default=False)
     redis: SchedulerNotificationRedisConfig = Field(
         default_factory=SchedulerNotificationRedisConfig
     )
@@ -226,7 +236,7 @@ class SessionMailboxRedisConfig(BaseModel):
 
 
 class GatewaySessionMailboxConfig(BaseModel):
-    """Runtime settings for Redis-backed online session mailboxes."""
+    """Runtime settings for durable Gateway session mailboxes."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -241,6 +251,8 @@ class GatewaySessionMailboxConfig(BaseModel):
     refresh_concurrency: int = Field(default=16, ge=1)
     receive_max_concurrency: int = Field(default=100, ge=1)
     message_max_bytes: int = Field(default=262_144, ge=1)
+    claim_visibility_timeout_seconds: float = Field(default=300.0, gt=0)
+    acked_message_retention_seconds: int = Field(default=604_800, ge=1)
 
     @field_validator("key_prefix")
     @classmethod
@@ -329,26 +341,21 @@ class LangChainWebChannelConfig(BaseModel):
 
 
 class ConversationKafkaConfig(BaseModel):
-    """Kafka connection and topic settings for conversation orchestration workers."""
+    """Kafka connection and topic settings for gateway egress and conversation events."""
 
     model_config = ConfigDict(extra="forbid")
 
-    enabled: bool = Field(default=False)
     host: str = Field(default="10.88.7.104", min_length=1)
     port: int = Field(default=9092, ge=1, le=65535)
-    ingress_topic: str = Field(default="channel.ingress", min_length=1)
-    command_topic: str = Field(default="conversation.command", min_length=1)
-    event_topic: str = Field(default="conversation.event", min_length=1)
     egress_topic: str = Field(default="channel.egress", min_length=1)
+    event_topic: str = Field(default="conversation.event", min_length=1)
     consumer_group: str = Field(default="orange-gateway-conversation", min_length=1)
     request_timeout_ms: int = Field(default=40_000, ge=1)
     retry_backoff_ms: int = Field(default=500, ge=1)
 
     @field_validator(
-        "ingress_topic",
-        "command_topic",
-        "event_topic",
         "egress_topic",
+        "event_topic",
         "consumer_group",
     )
     @classmethod
@@ -365,12 +372,58 @@ class ConversationKafkaConfig(BaseModel):
         return _strip_required(value)
 
 
+class ConversationRedisQueueConfig(BaseModel):
+    """Redis settings for per-session conversation ingress queues."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: str = Field(default="10.88.7.104", min_length=1)
+    port: int = Field(default=6379, ge=1, le=65535)
+    username: str | None = Field(default=None)
+    password: SecretStr | None = Field(default=None)
+    db: int = Field(default=0, ge=0)
+    max_connections: int = Field(default=50, ge=1)
+    blocking_max_connections: int = Field(default=100, ge=1)
+    key_prefix: str = Field(default="orange-claw:gateway:conversation-queue", min_length=1)
+    queue_max_messages: int = Field(default=10, ge=1)
+    idle_ttl_seconds: int = Field(default=1800, ge=1)
+    command_timeout_seconds: float = Field(default=10.0, gt=0)
+
+    @field_validator("host", "key_prefix")
+    @classmethod
+    def _validate_required_text(cls, value: str) -> str:
+        """Trim required Redis queue fields and reject blank values."""
+
+        return _strip_required(value)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def _empty_username_to_none(cls, value: object) -> object:
+        """Treat blank Redis usernames as unset."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _empty_password_to_none(cls, value: object) -> object:
+        """Treat blank Redis passwords as unset."""
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+
 class GatewayConversationConfig(BaseModel):
     """Runtime configuration for server-side conversation orchestration components."""
 
     model_config = ConfigDict(extra="forbid")
 
     kafka: ConversationKafkaConfig = Field(default_factory=ConversationKafkaConfig)
+    redis_queue: ConversationRedisQueueConfig = Field(
+        default_factory=ConversationRedisQueueConfig
+    )
     lease_seconds: int = Field(default=120, ge=1)
     lease_renewal_interval_seconds: float = Field(default=30.0, gt=0)
     stuck_scan_interval_seconds: float = Field(default=30.0, gt=0)
@@ -402,6 +455,13 @@ class GatewayConfig(BaseModel):
             "cancels the agent run so it stops consuming model tokens."
         ),
     )
+    attachment_workspace_dir: Path = Field(
+        default_factory=lambda: Path(__file__).resolve().parents[3] / "orange_workspace",
+        description=(
+            "Workspace root where Gateway stores uploaded attachment bytes before queueing "
+            "path-only metadata for Agent execution."
+        ),
+    )
     mongodb: MongoSessionConfig = Field(default_factory=MongoSessionConfig)
     conversation: GatewayConversationConfig = Field(default_factory=GatewayConversationConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
@@ -422,6 +482,24 @@ class GatewayConfig(BaseModel):
         """Trim the public fallback text and reject blank user-visible error messages."""
 
         return _strip_required(value)
+
+    @field_validator("attachment_workspace_dir", mode="before")
+    @classmethod
+    def _validate_attachment_workspace_dir(cls, value: object) -> object:
+        """Reject blank attachment workspace paths before Path coercion."""
+
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("Value must not be empty.")
+        return value
+
+    @model_validator(mode="after")
+    def _resolve_attachment_workspace_dir(self) -> "GatewayConfig":
+        """Normalize the attachment workspace root to an absolute path."""
+
+        self.attachment_workspace_dir = _resolve_attachment_workspace_dir(
+            self.attachment_workspace_dir
+        )
+        return self
 
 
 def default_config_path() -> Path:
@@ -479,3 +557,12 @@ def load_gateway_config(
         return GatewayConfig(**values)
     except ValidationError as exc:
         raise GatewayConfigError(f"Gateway config validation failed: {exc}") from exc
+
+
+def _resolve_attachment_workspace_dir(workspace_dir: Path) -> Path:
+    """Resolve Gateway attachment workspace paths against the project root."""
+
+    resolved = workspace_dir.expanduser()
+    if not resolved.is_absolute():
+        resolved = Path(__file__).resolve().parents[3] / resolved
+    return resolved.resolve()

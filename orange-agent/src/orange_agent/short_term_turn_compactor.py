@@ -10,7 +10,12 @@ from orange_agent.config import AgentConfig
 from orange_agent.llm_tasks import LlmTaskContext, LlmTaskOptions, LlmTaskRunner
 from orange_agent.memory_compression import _build_chat_model, estimate_tokens
 from orange_agent.prompts.memory import render_short_term_turn_compaction_prompt
-from orange_agent.short_term_memory import ShortTermTurn, ToolCallSummary, truncate_tool_output
+from orange_agent.short_term_memory import (
+    ShortTermTurn,
+    ToolCallSummary,
+    normalize_tool_call_summary,
+    truncate_tool_output,
+)
 
 logger = logging.getLogger("orange_agent")
 
@@ -102,15 +107,16 @@ class ShortTermTurnCompactor:
 
         short_term = self._config.memory.short_term
         tool_calls = [
-            {
-                "name": str(tool_call.get("name", "")),
-                "input": str(tool_call.get("input", "")),
-                "output": truncate_tool_output(
-                    tool_call.get("output", ""),
-                    short_term.tool_output_line_limit,
-                    short_term.tool_output_char_limit,
-                ),
-            }
+            normalize_tool_call_summary(
+                {
+                    "name": tool_call.get("name", ""),
+                    "output": truncate_tool_output(
+                        tool_call.get("output", ""),
+                        short_term.tool_output_line_limit,
+                        short_term.tool_output_char_limit,
+                    ),
+                }
+            )
             for tool_call in turn.tool_calls
         ]
         return _replace_turn(turn, tool_calls=tool_calls)
@@ -224,8 +230,6 @@ def _turn_token_text(turn: ShortTermTurn) -> str:
             [
                 "Tool:",
                 str(tool_call.get("name", "")),
-                "Input:",
-                str(tool_call.get("input", "")),
                 "Output:",
                 str(tool_call.get("output", "")),
             ]
@@ -267,13 +271,7 @@ def _normalize_llm_tool_calls(value: Any, fallback: list[ToolCallSummary]) -> li
     for item in value:
         if not isinstance(item, dict):
             continue
-        normalized.append(
-            {
-                "name": str(item.get("name", "")),
-                "input": str(item.get("input", "")),
-                "output": str(item.get("output", "")),
-            }
-        )
+        normalized.append(normalize_tool_call_summary(item))
     return normalized
 
 
@@ -296,11 +294,13 @@ def _replace_turn(
 
     return ShortTermTurn(
         turn_id=turn.turn_id,
+        memory_id=turn.memory_id,
         session_id=turn.session_id,
         user_id=turn.user_id,
         user_message=turn.user_message if user_message is None else user_message,
         agent_message=turn.agent_message if agent_message is None else agent_message,
         tool_calls=list(turn.tool_calls if tool_calls is None else tool_calls),
+        raw_tool_calls=list(turn.raw_tool_calls),
         source=turn.source,
         created_at=turn.created_at,
     )

@@ -1,0 +1,6 @@
+本次变更：
+1. 评估并优化 Agent 完成后的异步后置任务设计，明确保留在服务层完成后触发。
+2. 将 post-turn Mongo job store 改为应用级缓存，并在 FastAPI lifespan 关闭时释放，减少每次请求重复创建连接的开销。
+3. 将 durable post-turn job 创建写入移到工作线程执行，避免同步 Mongo 写入阻塞 Agent 服务事件循环。
+4. 补充测试覆盖外部注入 job store、readiness 复用缓存 store 与关闭缓存 store 的边界，提升稳定性。
+5. 补充非 HTTP 直调路径的临时 job store 关闭逻辑，避免内部创建的 Mongo client 依赖垃圾回收释放。

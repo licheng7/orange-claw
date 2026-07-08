@@ -5,9 +5,15 @@ from logging import INFO
 
 import pytest
 from fastapi.testclient import TestClient
-from orange_gateway import GatewayConfig, create_app
+from orange_common.attachments import MAX_ATTACHMENT_BYTES, store_base64_attachment
+from orange_gateway import GatewayConfig
+from orange_gateway import create_app as _create_app
 from orange_gateway.agent_client import AgentMemoryError, AgentStreamError
+from orange_gateway.api.websocket.handler import _public_trace_payload as websocket_trace_payload
 from orange_gateway.app import _log_scheduler_notification_task_done
+from orange_gateway.channel import CanonicalInboundMessage
+from orange_gateway.conversation.redis_queue import ConversationQueueFullError
+from orange_gateway.conversation.worker import _public_trace_payload as worker_trace_payload
 from orange_gateway.onboarding import ONBOARDING_STEPS, ask_payload, is_skippable_reply
 from orange_gateway.scheduler_notifications import (
     RedisSchedulerNotificationListener,
@@ -79,6 +85,57 @@ def _truncate_audit_text(value: str) -> str:
     return value[:150] + "\n\t ... \n\t" + value[-150:]
 
 
+class _NoopIngressProducer:
+    """Default ingress producer fake used by gateway tests without explicit injection."""
+
+    async def start(self) -> None:
+        """Satisfy the app lifecycle contract."""
+
+        return None
+
+    async def send(self, topic=None, *, key, value):  # noqa: ANN001
+        """Accept queued ingress without touching external Redis."""
+
+        return None
+
+    async def clear_session(self, conversation_key: str) -> dict[str, object]:
+        """Accept invalidated-session cleanup without touching external Redis."""
+
+        return {"conversation_key": conversation_key}
+
+    async def stop(self) -> None:
+        """Satisfy the app shutdown contract."""
+
+        return None
+
+
+_NOOP_INGRESS_PRODUCER = _NoopIngressProducer()
+
+
+class RecordingCleanupIngressProducer(_NoopIngressProducer):
+    """Ingress producer fake that records invalidated-session cleanup calls."""
+
+    def __init__(self) -> None:
+        """Initialize cleanup call storage and a sync wait handle for TestClient."""
+
+        self.cleared_sessions: list[str] = []
+        self.cleanup_event = threading.Event()
+
+    async def clear_session(self, conversation_key: str) -> dict[str, object]:
+        """Record one conversation key cleared by the new-session cleanup task."""
+
+        self.cleared_sessions.append(conversation_key)
+        self.cleanup_event.set()
+        return {"conversation_key": conversation_key}
+
+
+def create_app(*args, **kwargs):  # noqa: ANN001
+    """Build a gateway app with a safe default ingress producer for tests."""
+
+    kwargs.setdefault("channel_ingress_producer", _NOOP_INGRESS_PRODUCER)
+    return _create_app(*args, **kwargs)
+
+
 class RecordingSessionStore:
     def __init__(self) -> None:
         self.active_sessions: dict[str, str] = {}
@@ -89,6 +146,7 @@ class RecordingSessionStore:
         self.raise_on_create_input_record = False
         self.users: dict[str, dict[str, object]] = {}
         self.enable_onboarding_for_new_users = False
+        self.session_documents: dict[str, dict[str, object]] = {}
 
     def ensure_active_session(
         self,
@@ -114,13 +172,20 @@ class RecordingSessionStore:
         *,
         user_id: str,
         terminal_info: dict[str, object],
-    ) -> str:
+    ) -> dict[str, object]:
+        """Create a fake active session and report the previous active one."""
+
         self.terminal_infos.append(terminal_info)
         previous_session_id = self.active_sessions.get(user_id)
         if previous_session_id is not None:
             self.invalid_sessions.append(previous_session_id)
         self.active_sessions[user_id] = self.new_session_id
-        return self.new_session_id
+        return {
+            "session_id": self.new_session_id,
+            "invalidated_session_ids": (
+                [previous_session_id] if previous_session_id is not None else []
+            ),
+        }
 
     def ensure_user_for_hello(
         self,
@@ -168,6 +233,39 @@ class RecordingSessionStore:
         """Return a fake user document by user ID."""
 
         return self.users.get(user_id)
+
+    def get_session(self, *, session_id: str) -> dict[str, object] | None:
+        """Return a fake session document by ID."""
+
+        return self.session_documents.get(session_id)
+
+    def list_active_sessions(self) -> list[dict[str, object]]:
+        """Return fake active sessions for lifecycle scans."""
+
+        return list(self.session_documents.values())
+
+    def list_active_sessions_for_user(self, *, user_id: str) -> list[dict[str, object]]:
+        """Return fake active sessions for one user."""
+
+        return [
+            session
+            for session in self.session_documents.values()
+            if session.get("user_id") == user_id and session.get("status") == "active"
+        ]
+
+    def list_users_by_name(self, user_name: str) -> list[dict[str, object]]:
+        """Return fake users whose onboarding name matches exactly."""
+
+        normalized = "".join(user_name.split())
+        matched: list[dict[str, object]] = []
+        for user in self.users.values():
+            onboarding_data = user.get("onboarding_data")
+            if not isinstance(onboarding_data, dict):
+                continue
+            name = onboarding_data.get("user_name")
+            if isinstance(name, str) and "".join(name.split()) == normalized:
+                matched.append(user)
+        return matched
 
     def update_onboarding_progress(
         self,
@@ -370,6 +468,36 @@ class RecordingSessionStore:
         return None
 
 
+class LocalMailboxStore:
+    """Minimal mailbox store fake for internal resolver route tests."""
+
+    def __init__(self) -> None:
+        """Initialize active owner state."""
+
+        self.owners: set[tuple[str, str]] = set()
+
+    async def activate(self, *, user_id: str, session_id: str) -> None:
+        """Mark one mailbox owner active."""
+
+        self.owners.add((user_id, session_id))
+
+    async def refresh(self, *, user_id: str, session_id: str) -> bool:
+        """Return whether one mailbox owner is still active."""
+
+        return (user_id, session_id) in self.owners
+
+    async def release(self, *, user_id: str, session_id: str) -> int:
+        """Remove one mailbox owner and report zero discarded messages."""
+
+        self.owners.discard((user_id, session_id))
+        return 0
+
+    async def send(self, mail) -> str:  # noqa: ANN001
+        """Accept mailbox sends without persisting them."""
+
+        return "delivered"
+
+
 class FakePushWebSocket:
     """Minimal WebSocket-like object that records JSON payloads sent by tests."""
 
@@ -391,6 +519,32 @@ class FailingPushWebSocket(FakePushWebSocket):
         """Raise a deterministic send failure."""
 
         raise RuntimeError("socket closed")
+
+
+def test_websocket_send_logged_blocks_pseudo_tool_text() -> None:
+    """Verify direct WebSocket sends cannot leak pseudo tool-call payload text."""
+
+    async def scenario() -> list[dict[str, object]]:
+        from orange_gateway.api.websocket.handler import _send_logged
+
+        websocket = FakePushWebSocket()
+        await _send_logged(
+            websocket,  # type: ignore[arg-type]
+            {
+                "type": "chat.delta",
+                "trace_id": "trace-1",
+                "session_id": "session-1",
+                "content": '<tool_call>{"tool": "lookup", "arguments": {}}</tool_call>',
+            },
+        )
+        return websocket.sent
+
+    sent = asyncio.run(scenario())
+
+    assert len(sent) == 1
+    assert sent[0]["type"] == "chat.error"
+    assert sent[0]["trace_id"] == "trace-1"
+    assert "tool_call" not in str(sent[0])
 
 
 class RecordingSchedulerNotificationListener:
@@ -423,7 +577,13 @@ class RecordingKafkaProducer:
         self.messages: list[dict[str, object]] = []
         self.stopped = False
 
-    async def send(self, topic: str, *, key: str, value: dict[str, object]) -> None:
+    async def send(
+        self,
+        topic: str | None = None,
+        *,
+        key: str,
+        value: dict[str, object],
+    ) -> None:
         """Record one Kafka publish call."""
 
         self.messages.append({"topic": topic, "key": key, "value": value})
@@ -432,6 +592,27 @@ class RecordingKafkaProducer:
         """Record producer cleanup."""
 
         self.stopped = True
+
+
+class FailingKafkaProducer(RecordingKafkaProducer):
+    """Kafka producer test double that raises a configured send exception."""
+
+    def __init__(self, exception: Exception) -> None:
+        """Store the exception raised for every publish attempt."""
+
+        super().__init__()
+        self.exception = exception
+
+    async def send(
+        self,
+        topic: str | None = None,
+        *,
+        key: str,
+        value: dict[str, object],
+    ) -> None:
+        """Raise the configured exception instead of recording a publish."""
+
+        raise self.exception
 
 
 class IdleChannelEgressWorker:
@@ -501,7 +682,7 @@ class FakeSchedulerRedisClient:
 
 
 class StartupProducer:
-    """Kafka producer test double for Gateway startup readiness tests."""
+    """Ingress producer test double for Gateway startup readiness tests."""
 
     def __init__(self, *, fail: bool = False) -> None:
         """Configure optional startup failure and initialize lifecycle counters."""
@@ -515,7 +696,7 @@ class StartupProducer:
 
         self.started += 1
         if self.fail:
-            raise RuntimeError("kafka unavailable")
+            raise RuntimeError("ingress unavailable")
 
     async def send(self, topic, *, key, value):  # noqa: ANN001
         """Satisfy the producer interface for tests that do not publish."""
@@ -528,13 +709,69 @@ class StartupProducer:
         self.stopped += 1
 
 
-def _kafka_gateway_config() -> GatewayConfig:
-    """Return Gateway config with Kafka enabled and optional loops disabled."""
+class IdleConversationWorker:
+    """Conversation worker test double that records lifecycle and idleness."""
 
-    config = GatewayConfig(
-        agent_url="http://agent.test",
-        conversation={"kafka": {"enabled": True}},
-    )
+    def __init__(self) -> None:
+        """Initialize lifecycle counters for the injected worker."""
+
+        self.started = 0
+        self.stopped = 0
+
+    async def run_forever(self) -> None:
+        """Record startup and wait until the test shutdown path cancels the task."""
+
+        self.started += 1
+        await asyncio.Event().wait()
+
+    async def close(self) -> None:
+        """Record worker cleanup."""
+
+        self.stopped += 1
+
+
+class CrashingConversationWorker(IdleConversationWorker):
+    """Conversation worker test double that exits with a deterministic failure."""
+
+    async def run_forever(self) -> None:
+        """Record startup and raise so supervisor restart behavior can be asserted."""
+
+        self.started += 1
+        raise RuntimeError("worker crashed")
+
+
+class FailedIngressConversationWorker(IdleConversationWorker):
+    """Conversation worker fake whose live health reports a failed ingress loop."""
+
+    def health_snapshot(self) -> dict[str, object]:
+        """Expose failed ingress loop state for readiness assertions."""
+
+        return {
+            "worker_id": "worker-failed",
+            "loops": {"ingress": "failed", "recovery": "running"},
+            "ingress_consumer": {"status": "idle"},
+        }
+
+
+class RecoveringConversationWorker(IdleConversationWorker):
+    """Conversation worker fake whose live health reports recovery retrying."""
+
+    def health_snapshot(self) -> dict[str, object]:
+        """Expose recovery retry state for readiness assertions."""
+
+        return {
+            "worker_id": "worker-recovering",
+            "loops": {"ingress": "running", "recovery": "recovering"},
+            "last_recovery_error": "OperationCancelled: operation cancelled",
+            "recovery_failure_count": 1,
+            "ingress_consumer": {"status": "idle"},
+        }
+
+
+def _gateway_config_with_disabled_loops() -> GatewayConfig:
+    """Return Gateway config with optional loops disabled for readiness tests."""
+
+    config = GatewayConfig(agent_url="http://agent.test")
     config.heartbeat.enabled = False
     config.scheduler.notification.enabled = False
     return config
@@ -549,13 +786,16 @@ def test_health_endpoint() -> None:
     assert response.json() == {"status": "ok", "service": "orange-gateway"}
 
 
-def test_gateway_ready_reports_kafka_ingress_started() -> None:
-    """Verify Kafka enabled Gateway starts ingress producer before readiness is ok."""
+def test_gateway_ready_reports_ingress_producer_started() -> None:
+    """Verify Gateway starts the Redis ingress producer before readiness is ok."""
 
     producer = StartupProducer()
+    worker = IdleConversationWorker()
+    config = _gateway_config_with_disabled_loops()
     app = create_app(
-        _kafka_gateway_config(),
+        config,
         channel_ingress_producer=producer,
+        conversation_worker_factory=lambda: worker,
         channel_egress_worker_factory=IdleChannelEgressWorker,
     )
 
@@ -563,27 +803,137 @@ def test_gateway_ready_reports_kafka_ingress_started() -> None:
         payload = client.get("/ready").json()
 
     assert producer.started == 1
-    assert producer.stopped == 1
-    assert payload["components"]["kafka_ingress_producer"]["status"] == "ok"
+    assert worker.started == 1
+    assert worker.stopped == 1
+    assert payload["components"]["channel_ingress_producer"]["status"] == "ok"
+    assert payload["components"]["conversation_worker"]["status"] == "ok"
 
 
-def test_gateway_kafka_ingress_startup_failure_marks_unready() -> None:
-    """Verify required Kafka producer startup failure blocks Gateway startup."""
+def test_gateway_ready_reports_failed_conversation_worker_loop() -> None:
+    """Verify live worker health can override the startup readiness marker."""
 
-    producer = StartupProducer(fail=True)
+    worker = FailedIngressConversationWorker()
+    config = _gateway_config_with_disabled_loops()
     app = create_app(
-        _kafka_gateway_config(),
-        channel_ingress_producer=producer,
+        config,
+        conversation_worker_factory=lambda: worker,
         channel_egress_worker_factory=IdleChannelEgressWorker,
     )
 
-    with pytest.raises(RuntimeError, match="kafka unavailable"):
+    with TestClient(app) as client:
+        response = client.get("/ready")
+        payload = response.json()
+
+    assert response.status_code == 503
+    component = payload["components"]["conversation_worker"]
+    assert payload["status"] == "unready"
+    assert component["status"] == "unready"
+    assert component["message"] == "ingress loop failed"
+    assert component["details"]["loops"]["ingress"] == "failed"
+
+
+def test_gateway_ready_degrades_when_conversation_recovery_is_retrying() -> None:
+    """Verify recovery retry state is visible without marking ingress dead."""
+
+    worker = RecoveringConversationWorker()
+    config = _gateway_config_with_disabled_loops()
+    app = create_app(
+        config,
+        conversation_worker_factory=lambda: worker,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/ready")
+        payload = response.json()
+
+    assert response.status_code == 200
+    component = payload["components"]["conversation_worker"]
+    assert payload["status"] == "degraded"
+    assert component["status"] == "degraded"
+    assert component["message"] == "recovery loop retrying"
+    assert component["details"]["last_recovery_error"] == "OperationCancelled: operation cancelled"
+
+
+def test_gateway_default_conversation_worker_factory_uses_lazy_store_helpers() -> None:
+    """Verify the default worker factory can resolve app stores during startup."""
+
+    app = create_app(
+        _gateway_config_with_disabled_loops(),
+        conversation_store=object(),
+        session_store=object(),
+    )
+
+    worker = app.state.conversation_worker_factory()
+
+    assert worker.health_snapshot()["command_bus"] == "redis_session_actor_execution"
+
+
+def test_gateway_supervises_failed_conversation_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a crashed conversation worker is replaced by the process supervisor."""
+
+    created_workers: list[IdleConversationWorker] = []
+
+    def worker_factory() -> IdleConversationWorker:
+        """Return one crashing worker followed by stable idle workers."""
+
+        worker: IdleConversationWorker
+        if not created_workers:
+            worker = CrashingConversationWorker()
+        else:
+            worker = IdleConversationWorker()
+        created_workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(
+        "orange_gateway.api.factory.DAEMON_RESTART_INITIAL_DELAY_SECONDS",
+        0.01,
+    )
+    monkeypatch.setattr(
+        "orange_gateway.api.factory.DAEMON_RESTART_MAX_DELAY_SECONDS",
+        0.01,
+    )
+    app = create_app(
+        _gateway_config_with_disabled_loops(),
+        conversation_worker_factory=worker_factory,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+
+    with TestClient(app) as client:
+        deadline = time.monotonic() + 1.0
+        while (
+            len(created_workers) < 2 or created_workers[1].started < 1
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        response = client.get("/ready")
+
+    assert len(created_workers) >= 2
+    assert created_workers[0].stopped == 1
+    assert created_workers[1].started == 1
+    assert response.status_code == 200
+    assert response.json()["components"]["conversation_worker"]["status"] == "ok"
+
+
+def test_gateway_ingress_startup_failure_marks_unready() -> None:
+    """Verify required ingress producer startup failure blocks Gateway startup."""
+
+    producer = StartupProducer(fail=True)
+    app = create_app(
+        _gateway_config_with_disabled_loops(),
+        channel_ingress_producer=producer,
+        conversation_worker_factory=IdleConversationWorker,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+
+    with pytest.raises(RuntimeError, match="ingress unavailable"):
         with TestClient(app):
             pass
 
     snapshot = app.state.runtime_health.snapshot()
     assert snapshot["status"] == "unready"
-    assert snapshot["components"]["kafka_ingress_producer"]["status"] == "unready"
+    assert snapshot["components"]["channel_ingress_producer"]["status"] == "unready"
 
 
 def test_gateway_daemon_background_loops_do_not_starve_finite_jobs() -> None:
@@ -654,6 +1004,96 @@ def test_capabilities_endpoint() -> None:
     }
 
 
+def test_session_mailbox_resolve_target_routes_identity_inputs() -> None:
+    """Verify internal mailbox target resolution handles session, user, and name inputs."""
+
+    session_store = RecordingSessionStore()
+    session_store.users["user-1"] = {
+        "user_id": "user-1",
+        "onboarding_data": {"user_name": "张 三"},
+    }
+    session_store.users["user-2"] = {
+        "user_id": "user-2",
+        "onboarding_data": {"user_name": "张三"},
+    }
+    session_store.session_documents = {
+        "session-1": {"user_id": "user-1", "session_id": "session-1", "status": "active"},
+        "session-2": {"user_id": "user-1", "session_id": "session-2", "status": "active"},
+        "session-3": {"user_id": "user-2", "session_id": "session-3", "status": "invalid"},
+    }
+    client = TestClient(
+        create_app(
+            GatewayConfig(
+                agent_url="http://agent.test",
+                session_mailbox={"enabled": True},
+                heartbeat={"enabled": False},
+                scheduler={"notification": {"enabled": False}},
+            ),
+            session_store=session_store,
+            session_mailbox_store=LocalMailboxStore(),
+            channel_egress_worker_factory=IdleChannelEgressWorker,
+        )
+    )
+
+    by_session = client.post(
+        "/v1/internal/session-mailbox/resolve-target",
+        json={"session_id": "session-1"},
+    )
+    by_user = client.post(
+        "/v1/internal/session-mailbox/resolve-target",
+        json={"user_id": "user-1"},
+    )
+    by_name = client.post(
+        "/v1/internal/session-mailbox/resolve-target",
+        json={"user_name": " 张 三 "},
+    )
+    conflict = client.post(
+        "/v1/internal/session-mailbox/resolve-target",
+        json={"session_id": "session-1", "user_id": "user-2"},
+    )
+
+    assert by_session.status_code == 200
+    assert by_session.json() == {
+        "candidates": [
+            {
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "user_name": "张三",
+                "source": "session_id",
+            }
+        ],
+        "detail": "resolved",
+    }
+    assert by_user.status_code == 200
+    assert [item["session_id"] for item in by_user.json()["candidates"]] == [
+        "session-1",
+        "session-2",
+    ]
+    assert by_name.status_code == 200
+    assert [item["session_id"] for item in by_name.json()["candidates"]] == [
+        "session-1",
+        "session-2",
+    ]
+    assert conflict.status_code == 200
+    assert conflict.json() == {
+        "candidates": [],
+        "detail": "session_id and user_id point to different users.",
+    }
+
+
+def test_session_mailbox_resolve_target_returns_404_when_disabled() -> None:
+    """Verify the internal target resolver stays hidden when session mailbox is off."""
+
+    client = TestClient(create_app(GatewayConfig(agent_url="http://agent.test")))
+
+    response = client.post(
+        "/v1/internal/session-mailbox/resolve-target",
+        json={"user_id": "user-1"},
+    )
+
+    assert response.status_code == 404
+
+
 def test_langchain_web_messages_returns_404_when_disabled() -> None:
     """Verify the LangChain Web channel is opt-in through Gateway config."""
 
@@ -674,15 +1114,14 @@ def test_langchain_web_messages_returns_404_when_disabled() -> None:
     assert response.status_code == 404
 
 
-def test_langchain_web_messages_kafka_mode_enqueues_canonical_ingress() -> None:
-    """Verify LangChain Web POST uses the same Kafka ingress as other channels."""
+def test_langchain_web_messages_queue_mode_enqueues_canonical_ingress() -> None:
+    """Verify LangChain Web POST uses the shared Redis ingress queue without queue echo."""
 
     producer = RecordingKafkaProducer()
     app = create_app(
         GatewayConfig(
             agent_url="http://agent.test",
             langchain_web={"enabled": True},
-            conversation={"kafka": {"enabled": True}},
             heartbeat={"enabled": False},
             scheduler={"notification": {"enabled": False}},
         ),
@@ -708,10 +1147,10 @@ def test_langchain_web_messages_kafka_mode_enqueues_canonical_ingress() -> None:
     body = response.json()
     assert body["status"] == "accepted"
     assert body["idempotency_key"] == "langchain-web:tenant-1:ui-message-1"
-    assert [event["event"] for event in body["events"]] == ["delivery_ack", "queued"]
+    assert [event["event"] for event in body["events"]] == ["delivery_ack"]
     assert len(producer.messages) == 1
     published = producer.messages[0]
-    assert published["topic"] == "channel.ingress"
+    assert published["topic"] is None
     assert published["key"] == "langchain-web:tenant-1:conversation-1"
     value = published["value"]
     assert value["channel"] == "langchain-web"
@@ -721,8 +1160,8 @@ def test_langchain_web_messages_kafka_mode_enqueues_canonical_ingress() -> None:
     assert value["body"] == "hello"
 
 
-def test_langchain_web_messages_local_mode_returns_standard_events() -> None:
-    """Verify local mode streams Agent events into LangChain Web event payloads."""
+def test_langchain_web_messages_queue_mode_returns_accepted_response() -> None:
+    """Verify queue mode accepts LangChain Web messages without streaming Agent events."""
 
     agent_payloads: list[dict[str, object]] = []
 
@@ -762,41 +1201,61 @@ def test_langchain_web_messages_local_mode_returns_standard_events() -> None:
 
     assert response.status_code == 200
     body = response.json()
-    assert body["status"] == "completed"
-    assert [event["event"] for event in body["events"]] == ["started", "delta", "done"]
-    assert body["events"][1]["payload"] == {"content": "Echo: hello"}
-    assert agent_payloads == [
-        {
-            "session_id": "session-1",
+    assert body["status"] == "accepted"
+    assert [event["event"] for event in body["events"]] == ["delivery_ack"]
+    assert agent_payloads == []
+
+
+def test_internal_channel_messages_queue_full_returns_429() -> None:
+    """Verify internal channel ingress exposes queue saturation as retryable pressure."""
+
+    producer = FailingKafkaProducer(
+        ConversationQueueFullError(
+            conversation_key="tui:user-1:session-1",
+            max_messages=1,
+        )
+    )
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/internal/channels/messages",
+        json={
+            "type": "chat.message",
+            "source": "tui",
             "user_id": "user-1",
-            "trace_id": "trace-1",
-            "message": "hello",
-            "source": "langchain-web",
-        }
-    ]
+            "session_id": "session-1",
+            "content": "hello",
+        },
+    )
+
+    assert response.status_code == 429
+    assert "Conversation session queue is full" in response.json()["detail"]
 
 
 def test_langchain_web_cancel_reuses_chat_cancel_semantics() -> None:
-    """Verify local LangChain Web cancel proxies active-run Agent cancellation."""
+    """Verify LangChain Web cancel accepts the request and enqueues cancellation."""
 
-    calls: list[tuple[str, dict[str, object]]] = []
-
-    async def fake_agent_canceler(agent_url, payload):  # noqa: ANN001
-        calls.append((agent_url, payload))
-        return {
-            "status": "canceled",
-            "session_id": "session-1",
-            "canceled_count": 1,
-            "trace_id": "trace-1",
-        }
+    producer = RecordingKafkaProducer()
 
     client = TestClient(
         create_app(
             GatewayConfig(
                 agent_url="http://agent.test",
                 langchain_web={"enabled": True},
+                heartbeat={"enabled": False},
+                scheduler={"notification": {"enabled": False}},
             ),
-            agent_canceler=fake_agent_canceler,
+            channel_ingress_producer=producer,
+            channel_egress_worker_factory=IdleChannelEgressWorker,
         )
     )
 
@@ -812,28 +1271,23 @@ def test_langchain_web_cancel_reuses_chat_cancel_semantics() -> None:
 
     assert response.status_code == 200
     assert response.json() == {
-        "status": "canceled",
+        "status": "accepted",
         "session_id": "session-1",
-        "canceled_count": 1,
+        "canceled_count": 0,
         "trace_id": "trace-1",
     }
-    assert calls == [
-        (
-            "http://agent.test/",
-            {"session_id": "session-1", "user_id": "user-1", "trace_id": "trace-1"},
-        )
-    ]
+    assert len(producer.messages) == 1
+    assert producer.messages[0]["key"] == "langchain-web:user-1:session-1"
 
 
-def test_langchain_web_cancel_kafka_mode_uses_channel_conversation_key() -> None:
-    """Verify LangChain Web Kafka cancel preserves tenant and conversation identity."""
+def test_langchain_web_cancel_queue_mode_uses_channel_conversation_key() -> None:
+    """Verify LangChain Web cancel preserves tenant and conversation identity."""
 
     producer = RecordingKafkaProducer()
     app = create_app(
         GatewayConfig(
             agent_url="http://agent.test",
             langchain_web={"enabled": True},
-            conversation={"kafka": {"enabled": True}},
             heartbeat={"enabled": False},
             scheduler={"notification": {"enabled": False}},
         ),
@@ -863,31 +1317,25 @@ def test_langchain_web_cancel_kafka_mode_uses_channel_conversation_key() -> None
     }
     assert len(producer.messages) == 1
     published = producer.messages[0]
-    assert published["key"] == "langchain-web:tenant-1:conversation-1"
+    assert published["key"] == "langchain-web:user-1:session-1"
     value = published["value"]
-    assert value["conversation_key"] == "langchain-web:tenant-1:conversation-1"
+    assert value["conversation_key"] == "langchain-web:user-1:session-1"
     assert value["channel"] == "langchain-web"
-    assert value["tenant_id"] == "tenant-1"
-    assert value["conversation_id"] == "conversation-1"
+    assert value["tenant_id"] == "user-1"
+    assert value["conversation_id"] == "session-1"
     assert value["metadata"]["agent_payload"]["source"] == "langchain-web"
 
 
 def test_cancel_endpoint_proxies_to_agent() -> None:
-    calls: list[tuple[str, dict[str, object]]] = []
+    """Verify chat cancel accepts the request and enqueues cancellation."""
 
-    async def fake_agent_canceler(agent_url, payload):  # noqa: ANN001
-        calls.append((agent_url, payload))
-        return {
-            "status": "canceled",
-            "session_id": "abc",
-            "canceled_count": 2,
-            "trace_id": "trace-1",
-        }
+    producer = RecordingKafkaProducer()
 
     client = TestClient(
         create_app(
             GatewayConfig(agent_url="http://agent.test"),
-            agent_canceler=fake_agent_canceler,
+            channel_ingress_producer=producer,
+            channel_egress_worker_factory=IdleChannelEgressWorker,
         )
     )
 
@@ -898,27 +1346,22 @@ def test_cancel_endpoint_proxies_to_agent() -> None:
 
     assert response.status_code == 200
     assert response.json() == {
-        "status": "canceled",
+        "status": "accepted",
         "session_id": "abc",
-        "canceled_count": 2,
+        "canceled_count": 0,
         "trace_id": "trace-1",
     }
-    assert calls == [
-        (
-            "http://agent.test/",
-            {"session_id": "abc", "user_id": "user-1", "trace_id": "trace-1"},
-        )
-    ]
+    assert len(producer.messages) == 1
+    assert producer.messages[0]["key"] == "tui:user-1:abc"
 
 
-def test_cancel_endpoint_kafka_mode_uses_request_source_for_conversation_key() -> None:
-    """Verify Kafka cancel ingress targets the same source-specific conversation key."""
+def test_cancel_endpoint_queue_mode_uses_request_source_for_conversation_key() -> None:
+    """Verify cancel ingress targets the same source-specific conversation key."""
 
     producer = RecordingKafkaProducer()
     app = create_app(
         GatewayConfig(
             agent_url="http://agent.test",
-            conversation={"kafka": {"enabled": True}},
             heartbeat={"enabled": False},
             scheduler={"notification": {"enabled": False}},
         ),
@@ -947,9 +1390,95 @@ def test_cancel_endpoint_kafka_mode_uses_request_source_for_conversation_key() -
     assert len(producer.messages) == 1
     assert producer.messages[0]["key"] == "slack:user-1:abc"
     value = producer.messages[0]["value"]
+    assert value["idempotency_key"] == "cancel:trace-1"
     assert value["conversation_key"] == "slack:user-1:abc"
     assert value["channel"] == "slack"
+    assert value["metadata"]["idempotency_key"] == "cancel:trace-1"
     assert value["metadata"]["agent_payload"]["source"] == "slack"
+
+
+def test_websocket_chat_cancel_enqueues_conversation_cancel() -> None:
+    """Verify WebSocket chat.cancel enters the same conversation queue as chat turns."""
+
+    producer = RecordingKafkaProducer()
+    client = TestClient(
+        create_app(
+            GatewayConfig(agent_url="http://agent.test"),
+            channel_ingress_producer=producer,
+            channel_egress_worker_factory=IdleChannelEgressWorker,
+        )
+    )
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.cancel",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "target_trace_id": "active-trace-1",
+                "source": "web-ui",
+            }
+        )
+        deadline = time.monotonic() + 1
+        while not producer.messages and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    assert len(producer.messages) == 1
+    published = producer.messages[0]
+    assert published["key"] == "web-ui:user-1:abc"
+    value = published["value"]
+    assert value["conversation_key"] == "web-ui:user-1:abc"
+    assert value["idempotency_key"] == "cancel:trace-1"
+    assert value["message_kind"] == "cancel_requested"
+    assert value["body"] == "cancel"
+    assert value["metadata"]["idempotency_key"] == "cancel:trace-1"
+    assert value["metadata"]["cancel_scope"] == "active_only"
+    assert value["metadata"]["target_trace_id"] == "active-trace-1"
+    assert value["metadata"]["agent_payload"] == {
+        "session_id": "abc",
+        "user_id": "user-1",
+        "trace_id": "trace-1",
+        "target_trace_id": "active-trace-1",
+        "source": "web-ui",
+    }
+
+
+def test_cancel_endpoint_web_ui_source_uses_web_ui_conversation_key() -> None:
+    """Verify Web UI cancel requests do not target the TUI conversation queue."""
+
+    producer = RecordingKafkaProducer()
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/chat/cancel",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "source": "web-ui",
+            "trace_id": "trace-1",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "accepted"
+    assert len(producer.messages) == 1
+    value = producer.messages[0]["value"]
+    assert producer.messages[0]["key"] == "web-ui:user-1:abc"
+    assert value["conversation_key"] == "web-ui:user-1:abc"
+    assert value["channel"] == "web-ui"
+    assert value["idempotency_key"] == "cancel:trace-1"
+    assert value["metadata"]["idempotency_key"] == "cancel:trace-1"
+    assert value["metadata"]["agent_payload"]["source"] == "web-ui"
 
 
 def test_websocket_chat_message_streams_agent_events() -> None:
@@ -2348,20 +2877,25 @@ def test_websocket_chat_message_forwards_interrupt_reply_id() -> None:
     assert session_store.input_records[1]["status"] == "succeeded"
 
 
-def test_websocket_chat_message_validates_and_forwards_attachment() -> None:
+def test_websocket_chat_message_validates_and_enqueues_attachment(tmp_path) -> None:  # noqa: ANN001
+    """Verify WebSocket attachments are stored in workspace before queueing."""
+
     session_store = RecordingSessionStore()
+    producer = RecordingKafkaProducer()
     attachment = {
         "filename": "note.txt",
         "mime_type": "text/plain",
         "size_bytes": 5,
         "content_base64": "aGVsbG8=",
     }
-
-    async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
-        assert payload["attachments"] == [attachment]
-        yield "done", {"session_id": "abc", "trace_id": "trace-1"}
-
-    client = TestClient(create_app(agent_streamer=fake_agent_streamer, session_store=session_store))
+    client = TestClient(
+        create_app(
+            config=GatewayConfig(attachment_workspace_dir=tmp_path),
+            session_store=session_store,
+            channel_ingress_producer=producer,
+            channel_egress_worker_factory=IdleChannelEgressWorker,
+        )
+    )
 
     with client.websocket_connect("/v1/ws") as websocket:
         websocket.send_json(
@@ -2375,17 +2909,60 @@ def test_websocket_chat_message_validates_and_forwards_attachment() -> None:
                 "attachments": [attachment],
             }
         )
+        deadline = time.monotonic() + 1.0
+        while len(producer.messages) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
 
-        assert websocket.receive_json() == {
-            "type": "chat.started",
-            "trace_id": "trace-1",
-            "session_id": "abc",
-        }
-        assert websocket.receive_json() == {
-            "type": "chat.done",
-            "trace_id": "trace-1",
-            "session_id": "abc",
-        }
+    assert len(producer.messages) == 1
+    published = producer.messages[0]
+    assert published["key"] == "tui:user-1:abc"
+    value = published["value"]
+    expected_attachment = {
+        "filename": "note.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 5,
+    }
+    assert len(value["attachments"]) == 1
+    attachment_meta = value["attachments"][0]
+    assert attachment_meta["filename"] == expected_attachment["filename"]
+    assert attachment_meta["mime_type"] == expected_attachment["mime_type"]
+    assert attachment_meta["size_bytes"] == expected_attachment["size_bytes"]
+    assert attachment_meta["temporary_relative_path"].startswith("user-1/upload/")
+    assert attachment_meta["temporary_relative_path"].endswith("/note.txt")
+    assert value["metadata"]["agent_payload"]["attachments"] == value["attachments"]
+    stored_path = tmp_path / attachment_meta["temporary_relative_path"]
+    assert stored_path.read_text(encoding="utf-8") == "hello"
+    conversation_message = CanonicalInboundMessage.from_dict(value).to_conversation_message()
+    assert conversation_message.metadata["attachments"] == value["attachments"]
+    assert "content_base64" not in conversation_message.metadata["attachments"][0]
+    assert conversation_message.metadata["agent_payload"]["attachments"] == value["attachments"]
+
+
+def test_store_base64_attachment_uses_unique_upload_paths(tmp_path) -> None:
+    """Verify same-name attachments do not overwrite each other on disk."""
+
+    attachment = {
+        "filename": "note.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 5,
+        "content_base64": "aGVsbG8=",
+    }
+    first = store_base64_attachment(
+        attachment=attachment,
+        user_id="user-1",
+        workspace_dir=tmp_path,
+    )
+    second = store_base64_attachment(
+        attachment={**attachment, "content_base64": "d29ybGQ=", "size_bytes": 5},
+        user_id="user-1",
+        workspace_dir=tmp_path,
+    )
+
+    assert first.relative_path != second.relative_path
+    assert first.absolute_path.read_text(encoding="utf-8") == "hello"
+    assert second.absolute_path.read_text(encoding="utf-8") == "world"
+    assert first.absolute_path.parent.parent.name == "upload"
+    assert second.absolute_path.parent.parent.name == "upload"
 
 
 @pytest.mark.parametrize(
@@ -2431,12 +3008,47 @@ def test_websocket_chat_message_validates_and_forwards_attachment() -> None:
             ],
             "Attachment MIME type is not supported.",
         ),
+        (
+            [
+                {
+                    "filename": "a.exe",
+                    "mime_type": "text/plain",
+                    "size_bytes": 1,
+                    "content_base64": "YQ==",
+                }
+            ],
+            "Attachment file extension is not supported.",
+        ),
+        (
+            [
+                {
+                    "filename": "a.txt",
+                    "mime_type": "image/png",
+                    "size_bytes": 1,
+                    "content_base64": "YQ==",
+                }
+            ],
+            "Attachment MIME type does not match file extension.",
+        ),
+        (
+            [
+                {
+                    "filename": "a.txt",
+                    "mime_type": "text/plain",
+                    "size_bytes": MAX_ATTACHMENT_BYTES + 1,
+                    "content_base64": "YQ==",
+                }
+            ],
+            "Attachment exceeds the 10 MiB limit.",
+        ),
     ],
 )
 def test_websocket_rejects_invalid_attachments(
     attachments: list[dict[str, object]],
     message: str,
 ) -> None:
+    """Reject malformed or oversized WebSocket attachment payloads."""
+
     session_store = RecordingSessionStore()
     agent_called = False
 
@@ -2553,6 +3165,7 @@ def test_websocket_forwards_agent_trace_without_auditing_result() -> None:
         assert _receive_without_trace(websocket) == {
             "type": "chat.trace",
             "session_id": "abc",
+            "group": "",
             "kind": "planning",
             "message": "1. Inspect files",
         }
@@ -2565,6 +3178,32 @@ def test_websocket_forwards_agent_trace_without_auditing_result() -> None:
 
     assert session_store.input_records[0]["status"] == "succeeded"
     assert session_store.input_records[0]["result"] == "before after"
+
+
+def test_gateway_trace_payload_preserves_plan_update_fields() -> None:
+    payload = {
+        "kind": "plan_update",
+        "message": "执行计划更新：进行中：Inspect files",
+        "group": "plan",
+        "todos": [{"content": "Inspect files", "status": "in_progress"}],
+        "total": 1,
+        "raw": "ignored",
+    }
+
+    assert websocket_trace_payload(payload) == {
+        "kind": "plan_update",
+        "message": "执行计划更新：进行中：Inspect files",
+        "group": "plan",
+        "todos": [{"content": "Inspect files", "status": "in_progress"}],
+        "total": 1,
+    }
+    assert worker_trace_payload(payload) == {
+        "kind": "plan_update",
+        "message": "执行计划更新：进行中：Inspect files",
+        "group": "plan",
+        "todos": [{"content": "Inspect files", "status": "in_progress"}],
+        "total": 1,
+    }
 
 
 def test_websocket_ignores_trace_after_terminal_agent_event() -> None:
@@ -2751,6 +3390,7 @@ def test_websocket_sends_wait_trace_while_agent_stream_is_quiet() -> None:
             "type": "chat.trace",
             "trace_id": "trace-1",
             "session_id": "abc",
+            "group": "",
             "kind": "waiting_for_model",
             "message": "正在等待模型响应...",
         }
@@ -2876,22 +3516,35 @@ def test_websocket_switches_to_explicit_fresh_session_id() -> None:
     assert session_store.invalid_sessions == ["abc"]
 
 
-def test_websocket_kafka_enabled_enqueues_message_without_agent_call() -> None:
-    """Verify Kafka mode turns WebSocket chat into canonical ingress and returns queued."""
+def test_websocket_queue_enabled_enqueues_message_without_agent_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify queue mode turns WebSocket chat into canonical ingress without queued UI echo."""
 
     session_store = RecordingSessionStore()
     producer = RecordingKafkaProducer()
     agent_called = False
+    sent_payloads: list[dict[str, object]] = []
 
     async def fake_agent_streamer(agent_url, payload):  # noqa: ANN001, ARG001
         nonlocal agent_called
         agent_called = True
         yield "done", {}  # pragma: no cover
 
+    async def record_send_logged(websocket, payload):  # noqa: ANN001
+        """Record gateway WebSocket output without relying on blocking receives."""
+
+        sent_payloads.append(dict(payload))
+        await websocket.send_json(payload)
+
+    monkeypatch.setattr(
+        "orange_gateway.api.websocket.handler._send_logged",
+        record_send_logged,
+    )
+
     app = create_app(
         GatewayConfig(
             agent_url="http://agent.test",
-            conversation={"kafka": {"enabled": True}},
             heartbeat={"enabled": False},
             scheduler={"notification": {"enabled": False}},
         ),
@@ -2913,21 +3566,17 @@ def test_websocket_kafka_enabled_enqueues_message_without_agent_call() -> None:
                 "source": "tui",
             }
         )
+        deadline = time.monotonic() + 1.0
+        while len(producer.messages) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
 
-        queued = websocket.receive_json()
-
-    assert queued["type"] == "chat.queued"
-    assert queued["trace_id"] == "trace-1"
-    assert queued["session_id"] == "abc"
-    assert queued["queue_position"] == 0
-    assert queued["message_id"]
     assert not agent_called
+    assert all(payload.get("type") != "chat.queued" for payload in sent_payloads)
     assert len(producer.messages) == 1
     published = producer.messages[0]
-    assert published["topic"] == "channel.ingress"
+    assert published["topic"] is None
     assert published["key"] == "tui:user-1:abc"
     value = published["value"]
-    assert value["message_id"] == queued["message_id"]
     assert value["idempotency_key"] == "trace-1"
     assert value["conversation_key"] == "tui:user-1:abc"
     assert value["channel"] == "tui"
@@ -2936,6 +3585,136 @@ def test_websocket_kafka_enabled_enqueues_message_without_agent_call() -> None:
     assert value["session_id"] == "abc"
     assert value["body"] == "hello"
     assert session_store.input_records[0]["status"] == "queued"
+
+
+def test_websocket_queue_enabled_uses_client_idempotency_key() -> None:
+    """Verify WebSocket ingress can dedupe by client id independently from trace IDs."""
+
+    session_store = RecordingSessionStore()
+    producer = RecordingKafkaProducer()
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        session_store=session_store,
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "idempotency_key": "client-message-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+        deadline = time.monotonic() + 1.0
+        while len(producer.messages) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    value = producer.messages[0]["value"]
+    assert value["idempotency_key"] == "client-message-1"
+    assert value["metadata"]["trace_id"] == "trace-1"
+    assert value["metadata"]["idempotency_key"] == "client-message-1"
+    assert "idempotency_key" not in value["metadata"]["agent_payload"]
+    assert "client_message_id" not in value["metadata"]["agent_payload"]
+
+
+def test_websocket_queue_enqueue_failure_marks_audit_failed() -> None:
+    """Verify transient ingress failures return chat.error without leaving queued audit."""
+
+    session_store = RecordingSessionStore()
+    producer = FailingKafkaProducer(TimeoutError("redis timed out"))
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        session_store=session_store,
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-1",
+                "content": "hello",
+                "source": "tui",
+            }
+        )
+
+        assert websocket.receive_json() == {
+            "type": "chat.error",
+            "trace_id": "trace-1",
+            "session_id": "abc",
+            "message": "服务暂时遇到问题，请稍后重试。",
+        }
+
+    assert session_store.input_records[0]["status"] == "failed"
+    assert "TimeoutError" in str(session_store.input_records[0]["error_message"])
+
+
+def test_websocket_queue_enabled_preserves_web_ui_source() -> None:
+    """Verify Web UI WebSocket chat is enqueued under a web-ui conversation key."""
+
+    session_store = RecordingSessionStore()
+    producer = RecordingKafkaProducer()
+    app = create_app(
+        GatewayConfig(
+            agent_url="http://agent.test",
+            heartbeat={"enabled": False},
+            scheduler={"notification": {"enabled": False}},
+        ),
+        session_store=session_store,
+        channel_ingress_producer=producer,
+        channel_egress_worker_factory=IdleChannelEgressWorker,
+    )
+    client = TestClient(app)
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "trace_id": "trace-web-1",
+                "content": "hello",
+                "source": "web-ui",
+                "terminal": {"client": "orange-channel-web-ui", "platform": "web"},
+            }
+        )
+        deadline = time.monotonic() + 1.0
+        while len(producer.messages) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    assert len(producer.messages) == 1
+    published = producer.messages[0]
+    value = published["value"]
+    assert published["key"] == "web-ui:user-1:abc"
+    assert value["conversation_key"] == "web-ui:user-1:abc"
+    assert value["channel"] == "web-ui"
+    assert value["metadata"]["source"] == "web-ui"
+    assert value["metadata"]["agent_payload"]["source"] == "web-ui"
+    assert session_store.terminal_infos == [
+        {
+            "source": "web-ui",
+            "terminal": {"client": "orange-channel-web-ui", "platform": "web"},
+        }
+    ]
 
 
 def test_websocket_new_session_command_creates_session_without_agent_call() -> None:
@@ -2972,6 +3751,76 @@ def test_websocket_new_session_command_creates_session_without_agent_call() -> N
     assert session_store.input_records[0]["status"] == "succeeded"
     assert session_store.input_records[0]["session_id"] == "new-session-1"
     assert session_store.input_records[0]["input"] == "/new-session"
+
+
+def test_websocket_new_session_command_clears_invalidated_session_queue() -> None:
+    """Verify explicit new-session commands schedule Redis cleanup for the old session."""
+
+    session_store = RecordingSessionStore()
+    session_store.active_sessions["user-1"] = "abc"
+    producer = RecordingCleanupIngressProducer()
+
+    client = TestClient(
+        create_app(
+            session_store=session_store,
+            channel_ingress_producer=producer,
+        )
+    )
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "content": "/new-session",
+                "source": "tui",
+            }
+        )
+
+        assert _receive_without_trace(websocket) == {
+            "type": "session.created",
+            "session_id": "new-session-1",
+            "user_id": "user-1",
+        }
+        assert producer.cleanup_event.wait(timeout=1.0)
+
+    assert producer.cleared_sessions == ["tui:user-1:abc"]
+
+
+def test_websocket_new_session_command_clears_web_ui_session_queue() -> None:
+    """Verify Web UI new-session cleanup uses the web-ui source, not the TUI source."""
+
+    session_store = RecordingSessionStore()
+    session_store.active_sessions["user-1"] = "abc"
+    producer = RecordingCleanupIngressProducer()
+
+    client = TestClient(
+        create_app(
+            session_store=session_store,
+            channel_ingress_producer=producer,
+        )
+    )
+
+    with client.websocket_connect("/v1/ws") as websocket:
+        websocket.send_json(
+            {
+                "type": "chat.message",
+                "session_id": "abc",
+                "user_id": "user-1",
+                "content": "/new-session",
+                "source": "web-ui",
+            }
+        )
+
+        assert _receive_without_trace(websocket) == {
+            "type": "session.created",
+            "session_id": "new-session-1",
+            "user_id": "user-1",
+        }
+        assert producer.cleanup_event.wait(timeout=1.0)
+
+    assert producer.cleared_sessions == ["web-ui:user-1:abc"]
 
 
 def test_websocket_stores_terminal_info() -> None:

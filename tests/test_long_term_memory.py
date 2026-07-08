@@ -7,7 +7,9 @@ from typing import Any
 from orange_agent.config import AgentConfig
 from orange_agent.long_term_memory import (
     EXPLICIT_MEMORIES_KEY,
+    LONG_TERM_RULES_KEY,
     RECENT_INTERESTS_KEY,
+    RECENT_INTERESTS_LIMIT,
     USER_IDENTITY_KEY,
     USER_PREFERENCES_KEY,
     LongTermMemoryTurn,
@@ -252,6 +254,75 @@ def test_long_term_memory_updater_no_ops_on_sse_non_json_without_writing(
     assert "agent.memory.long_term.no_op" in caplog.text
 
 
+def test_long_term_memory_updater_rule_fallback_writes_assistant_alias(caplog) -> None:  # noqa: ANN001
+    """Verify deterministic fallback still stores alias preference after LLM failure."""
+
+    chat = FakeChatModel(
+        [
+            'data: {"choices":[{"delta":{"content":"not json"}}]}\n\ndata: [DONE]',
+            'data: {"choices":[{"delta":{"content":"still not json"}}]}\n\ndata: [DONE]',
+        ]
+    )
+    store = FakeFilesystemStore()
+    updater = LongTermMemoryUpdater(config=_config(), memory_store=store, chat_model=chat)
+
+    with caplog.at_level(WARNING, logger="orange_agent"):
+        asyncio.run(
+            updater.update_from_turn(
+                LongTermMemoryTurn(
+                    user_id="user-1",
+                    session_id="session-1",
+                    user_message="以后你就叫可爱的橘橘橘",
+                    mentioned_at="2026-06-03T12:00:00+00:00",
+                    source_turn_id="session-1:trace-1",
+                )
+            )
+        )
+
+    content = _stored_content(store, USER_PREFERENCES_KEY)
+    assert content["entries"][0]["semantic_key"] == "assistant_alias"
+    assert content["entries"][0]["text"] == "用户希望助手称为“可爱的橘橘橘”。"
+    assert content["entries"][0]["source_turn_id"] == "session-1:trace-1"
+    assert (("orange-agent", "user-1", "filesystem"), USER_IDENTITY_KEY) not in store.values
+    assert "agent.memory.long_term.rule_fallback" in caplog.text
+
+
+def test_long_term_memory_updater_skips_duplicate_entry_source_turn_id() -> None:
+    """Verify duplicate post-turn delivery is detected inside list entries."""
+
+    store = FakeFilesystemStore()
+    _seed_memory(
+        store,
+        USER_PREFERENCES_KEY,
+        memory_type="user_preferences",
+        entries=[
+            {
+                "id": "entry-1",
+                "text": "User prefers pytest for Python tests.",
+                "category": "testing",
+                "source_turn_ids": ["session-1:trace-1"],
+            }
+        ],
+    )
+    chat = FakeChatModel([{"memories": {"user_preferences": {"action": "append"}}}])
+    updater = LongTermMemoryUpdater(config=_config(), memory_store=store, chat_model=chat)
+
+    asyncio.run(
+        updater.update_from_turn(
+            LongTermMemoryTurn(
+                user_id="user-1",
+                session_id="session-1",
+                user_message="I prefer pytest today.",
+                mentioned_at="2026-06-03T12:00:00+00:00",
+                source_turn_id="session-1:trace-1",
+            )
+        )
+    )
+
+    assert chat.prompts == []
+    assert store.puts == []
+
+
 def test_long_term_memory_updater_append_keeps_existing_entries() -> None:
     store = FakeFilesystemStore()
     _seed_memory(
@@ -323,6 +394,123 @@ def test_long_term_memory_updater_no_op_does_not_write() -> None:
     asyncio.run(updater.update_from_turn(_turn("hello")))
 
     assert store.puts == []
+
+
+def test_long_term_memory_updater_uses_configured_llm_timeout(monkeypatch) -> None:  # noqa: ANN001
+    """Verify post-turn memory extraction takes its LLM timeout from config."""
+
+    observed_timeouts: list[float | None] = []
+
+    class CapturingTaskRunner:
+        """Minimal LLM task runner that records timeout options passed by the updater."""
+
+        def __init__(self, chat_model) -> None:  # noqa: ANN001
+            """Accept the configured chat model without invoking it."""
+
+            self.chat_model = chat_model
+
+        async def ainvoke_json(self, *, options, **kwargs):  # noqa: ANN001, ANN003
+            """Return a no-op memory update while capturing the per-attempt timeout."""
+
+            del kwargs
+            observed_timeouts.append(options.timeout_seconds)
+            return SimpleNamespace(
+                value={
+                    "memories": {
+                        "user_preferences": {"action": "no_op", "entries": []},
+                        "recent_interests": {"action": "no_op", "entries": []},
+                        "explicit_memories": {"action": "no_op", "entries": []},
+                    }
+                },
+                used_fallback=False,
+                error_type=None,
+            )
+
+    monkeypatch.setattr("orange_agent.long_term_memory.LlmTaskRunner", CapturingTaskRunner)
+    config = AgentConfig(
+        provider_name="gpt1",
+        api_key="secret-key",
+        base_url="https://example.test/v1",
+        model="fake-model",
+        memory={
+            "enabled": True,
+            "namespace_prefix": "orange-agent",
+            "long_term_update": {"llm_timeout_seconds": 12.5},
+        },
+    )
+    updater = LongTermMemoryUpdater(
+        config=config,
+        memory_store=FakeFilesystemStore(),
+        chat_model=object(),
+    )
+
+    asyncio.run(updater.update_from_turn(_turn("Please remember pytest.")))
+
+    assert observed_timeouts == [12.5]
+
+
+def test_long_term_memory_updater_builds_chat_model_with_long_term_timeout(
+    monkeypatch,
+) -> None:  # noqa: ANN001
+    """Verify lazy long-term updates do not inherit the short-term SDK timeout."""
+
+    observed_build_timeouts: list[float | None] = []
+
+    def fake_build_chat_model(config: AgentConfig, *, timeout_seconds: float | None = None) -> str:
+        """Capture the timeout used for the lazy chat model build."""
+
+        del config
+        observed_build_timeouts.append(timeout_seconds)
+        return "long-term-chat-model"
+
+    class CapturingTaskRunner:
+        """Minimal task runner that records the lazily built chat model."""
+
+        def __init__(self, chat_model: Any) -> None:
+            """Store the model passed by the updater for assertion."""
+
+            self.chat_model = chat_model
+
+        async def ainvoke_json(self, *, options, **kwargs):  # noqa: ANN001, ANN003
+            """Return a no-op update without invoking a provider."""
+
+            del options, kwargs
+            assert self.chat_model == "long-term-chat-model"
+            return SimpleNamespace(
+                value={
+                    "memories": {
+                        "user_preferences": {"action": "no_op", "entries": []},
+                        "recent_interests": {"action": "no_op", "entries": []},
+                        "explicit_memories": {"action": "no_op", "entries": []},
+                    }
+                },
+                used_fallback=False,
+                error_type=None,
+            )
+
+    monkeypatch.setattr("orange_agent.long_term_memory._build_chat_model", fake_build_chat_model)
+    monkeypatch.setattr("orange_agent.long_term_memory.LlmTaskRunner", CapturingTaskRunner)
+    config = AgentConfig(
+        provider_name="gpt1",
+        api_key="secret-key",
+        base_url="https://example.test/v1",
+        model="fake-model",
+        memory={
+            "enabled": True,
+            "namespace_prefix": "orange-agent",
+            "short_term": {"llm_timeout_seconds": 8},
+            "long_term_update": {"llm_timeout_seconds": 45},
+        },
+    )
+    updater = LongTermMemoryUpdater(
+        config=config,
+        memory_store=FakeFilesystemStore(),
+        lazy_dependencies=True,
+    )
+
+    asyncio.run(updater.update_from_turn(_turn("Please remember pytest.")))
+
+    assert observed_build_timeouts == [45]
 
 
 def test_long_term_memory_updater_updates_existing_memory() -> None:
@@ -559,6 +747,9 @@ def test_long_term_memory_updater_merge_removes_conflicting_old_entries() -> Non
 
 
 def test_long_term_memory_updater_applies_retention_limits() -> None:
+    """Recent interests retain only the default last 20 entries."""
+
+    assert RECENT_INTERESTS_LIMIT == 20
     entries = [
         {
             "id": f"topic-{index}",
@@ -587,7 +778,7 @@ def test_long_term_memory_updater_applies_retention_limits() -> None:
     asyncio.run(updater.update_from_turn(_turn("I am interested in many topics.")))
 
     content = _stored_content(store, RECENT_INTERESTS_KEY)
-    assert len(content["entries"]) == 20
+    assert len(content["entries"]) == RECENT_INTERESTS_LIMIT
     assert content["entries"][0]["id"] == "topic-5"
     assert content["entries"][-1]["id"] == "topic-24"
 
@@ -620,6 +811,22 @@ def test_load_and_render_long_term_memory_context() -> None:
             }
         ],
     )
+    _seed_memory(
+        store,
+        LONG_TERM_RULES_KEY,
+        memory_type="long_term_rules",
+        entries=[
+            {
+                "id": "rule-1",
+                "text": "Always use pytest.",
+                "category": "testing",
+                "mentioned_at": "2026-06-03T12:00:00+00:00",
+                "text_dates": [],
+                "evidence": "stable rule",
+                "updated_at": "2026-06-03T12:00:00+00:00",
+            }
+        ],
+    )
 
     documents = asyncio.run(
         load_long_term_memory_documents(
@@ -634,6 +841,7 @@ def test_load_and_render_long_term_memory_context() -> None:
     assert any("assistant_name: 小橘子" in line for line in lines)
     assert not any("speaking_style:" in line for line in lines)
     assert any("User prefers concise answers." in line for line in lines)
+    assert any("Always use pytest." in line for line in lines)
 
 
 def test_render_long_term_memory_context_omits_overwritten_conflict() -> None:

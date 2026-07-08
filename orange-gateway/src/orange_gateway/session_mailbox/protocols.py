@@ -6,6 +6,8 @@ from typing import Protocol
 
 from orange_gateway.session_mailbox.models import (
     SessionMail,
+    SessionMailboxAckRequest,
+    SessionMailboxAckResponse,
     SessionMailboxSendStatus,
 )
 
@@ -34,6 +36,9 @@ class SessionMailboxStore(Protocol):
         timeout_seconds: float,
     ) -> list[SessionMail]:
         """Receive a bounded FIFO batch for one active session mailbox."""
+
+    async def ack(self, request: SessionMailboxAckRequest) -> SessionMailboxAckResponse:
+        """Acknowledge one or more claimed mailbox messages."""
 
     async def release(self, *, user_id: str, session_id: str) -> int:
         """Release this process owner lease and return discarded queue count."""

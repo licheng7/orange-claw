@@ -1,0 +1,4 @@
+本次变更：
+1. 计划新增 agent.async_subagents 配置，映射 DeepAgents AsyncSubAgent。
+2. 计划新增 common Kafka completion middleware，供异步 SubAgent 回调复用。
+3. 计划补充构建逻辑与回归测试。

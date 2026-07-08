@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+import time
 import types
 from types import SimpleNamespace
 from typing import Any
@@ -103,17 +104,28 @@ class FakeCompressedMemoryStore:
     def __init__(self) -> None:
         self.documents: list[dict[str, Any]] = []
         self.status_updates: list[tuple[str, str]] = []
+        self.vector_status_updates: list[tuple[str, str, str | None]] = []
 
     def insert_compressed_memory(self, **kwargs) -> str:  # noqa: ANN003
         document_id = f"doc-{len(self.documents) + 1}"
         self.documents.append({"_id": document_id, **kwargs})
         return document_id
 
-    def update_compressed_memory_vector_status(self, document_id: str, vector_status: str) -> None:
+    def update_compressed_memory_vector_status(
+        self,
+        document_id: str,
+        vector_status: str,
+        vector_id: str | None = None,
+    ) -> None:
+        """Record vector lifecycle updates issued by the compressor."""
+
         self.status_updates.append((document_id, vector_status))
+        self.vector_status_updates.append((document_id, vector_status, vector_id))
         for document in self.documents:
             if document["_id"] == document_id:
                 document["vector_status"] = vector_status
+                if vector_id is not None:
+                    document["vector_id"] = vector_id
 
 
 class FakeEmbeddings:
@@ -266,9 +278,9 @@ def test_invoke_json_repairs_non_json_response_with_second_call() -> None:
 
     assert parsed == {"ok": True}
     assert len(chat_model.prompts) == 2
-    assert "Original instruction:\nReturn JSON with ok." in chat_model.prompts[1]
-    assert "Invalid response:\nHere is the JSON" in chat_model.prompts[1]
-    assert "Return only a valid JSON object" in chat_model.prompts[1]
+    assert "原始指令：\nReturn JSON with ok." in chat_model.prompts[1]
+    assert "无效响应：\nHere is the JSON" in chat_model.prompts[1]
+    assert "只返回一个与原始请求形状一致的有效 JSON 对象" in chat_model.prompts[1]
 
 
 def test_invoke_json_invalid_original_and_repair_raise_with_diagnostics() -> None:
@@ -373,7 +385,7 @@ def test_build_chat_model_uses_openai_compatible_json_adapter(monkeypatch) -> No
 
     assert parsed == {"ok": True}
     assert created_clients == [
-        {"api_key": "secret-key", "base_url": "https://example.test/v1"}
+        {"api_key": "secret-key", "base_url": "https://example.test/v1", "timeout": 8.0}
     ]
     assert completion_calls == [
         {
@@ -493,6 +505,67 @@ def test_openai_compatible_json_chat_model_invoke_plain_omits_response_format(
             "reasoning_effort": "low",
         }
     ]
+
+
+def test_build_chat_model_uses_short_term_llm_timeout(monkeypatch) -> None:  # noqa: ANN001
+    """Verify compression chat client inherits the short-term LLM timeout."""
+
+    client_kwargs: list[dict[str, Any]] = []
+
+    class FakeCompletions:
+        def create(self, **kwargs: Any) -> dict[str, Any]:  # noqa: ARG002
+            return {"choices": [{"message": {"content": '{"ok": true}'}}]}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            client_kwargs.append(kwargs)
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
+
+    _build_chat_model(
+        _config(
+            memory={
+                "short_term": {
+                    "enabled": True,
+                    "llm_timeout_seconds": 2.5,
+                }
+            }
+        )
+    )
+
+    assert client_kwargs[0]["timeout"] == 2.5
+
+
+def test_build_chat_model_accepts_timeout_override(monkeypatch) -> None:  # noqa: ANN001
+    """Verify non-compression memory callers can override the SDK timeout."""
+
+    client_kwargs: list[dict[str, Any]] = []
+
+    class FakeCompletions:
+        def create(self, **kwargs: Any) -> dict[str, Any]:  # noqa: ARG002
+            return {"choices": [{"message": {"content": '{"ok": true}'}}]}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            client_kwargs.append(kwargs)
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
+
+    _build_chat_model(
+        _config(
+            memory={
+                "short_term": {
+                    "enabled": True,
+                    "llm_timeout_seconds": 2.5,
+                }
+            }
+        ),
+        timeout_seconds=45,
+    )
+
+    assert client_kwargs[0]["timeout"] == 45
 
 
 def test_openai_compatible_chat_model_structured_output_uses_json_schema(
@@ -664,6 +737,7 @@ def test_build_embeddings_uses_openai_for_non_dashscope_base_url(monkeypatch) ->
         "dimensions": 1536,
         "api_key": config.embedding.api_key,
         "base_url": "https://example-embeddings.test/v1",
+        "request_timeout": 10.0,
     }
 
 
@@ -704,6 +778,7 @@ def test_dashscope_embeddings_embed_documents_success(monkeypatch) -> None:  # n
             "input": ["hello", "world"],
             "dimension": 3,
             "api_key": "embedding-key",
+            "timeout": 10.0,
         }
     ]
     assert vectors == [[0.0, 0.1, 0.2], [0.3, 0.4, 0.5]]
@@ -718,7 +793,12 @@ def test_dashscope_embeddings_raise_for_non_200(monkeypatch) -> None:  # noqa: A
         "dashscope",
         SimpleNamespace(TextEmbedding=SimpleNamespace(call=fake_call)),
     )
-    embeddings = DashScopeEmbeddings(model="text-embedding-v4", dimension=1536, api_key="key")
+    embeddings = DashScopeEmbeddings(
+        model="text-embedding-v4",
+        dimension=1536,
+        api_key="key",
+        timeout_seconds=3.5,
+    )
 
     with pytest.raises(RuntimeError, match="code=InvalidInput message=bad request"):
         embeddings.embed_documents(["hello"])
@@ -736,7 +816,12 @@ def test_dashscope_embeddings_raise_for_count_mismatch(monkeypatch) -> None:  # 
         "dashscope",
         SimpleNamespace(TextEmbedding=SimpleNamespace(call=fake_call)),
     )
-    embeddings = DashScopeEmbeddings(model="text-embedding-v4", dimension=3, api_key="key")
+    embeddings = DashScopeEmbeddings(
+        model="text-embedding-v4",
+        dimension=3,
+        api_key="key",
+        timeout_seconds=3.5,
+    )
 
     with pytest.raises(RuntimeError, match="count mismatch"):
         embeddings.embed_documents(["hello", "world"])
@@ -754,7 +839,12 @@ def test_dashscope_embeddings_raise_for_dimension_mismatch(monkeypatch) -> None:
         "dashscope",
         SimpleNamespace(TextEmbedding=SimpleNamespace(call=fake_call)),
     )
-    embeddings = DashScopeEmbeddings(model="text-embedding-v4", dimension=3, api_key="key")
+    embeddings = DashScopeEmbeddings(
+        model="text-embedding-v4",
+        dimension=3,
+        api_key="key",
+        timeout_seconds=3.5,
+    )
 
     with pytest.raises(RuntimeError, match="dimension mismatch"):
         embeddings.embed_documents(["hello"])
@@ -833,8 +923,77 @@ def test_memory_compressor_compresses_large_topic_with_target_budget() -> None:
     asyncio.run(compressor.compress_and_store(turns))
 
     assert store.documents[0]["summary"] == "compressed summary"
-    assert "about 152 tokens" in chat.prompts[1]
+    assert "大约 152 个 token" in chat.prompts[1]
     assert chat.schemas == [CompressionSummaryOutput]
+
+
+def test_memory_compressor_times_out_slow_summary_and_uses_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify slow structured compression does not win over the configured timeout."""
+
+    class SlowStructuredChatModel:
+        """Structured adapter that responds only after the timeout window."""
+
+        def __init__(self, parent: FakeSequentialRawResponseChatModel) -> None:
+            self.parent = parent
+
+        def invoke(self, prompt: str) -> dict[str, str]:
+            """Record the prompt and sleep long enough to trigger timeout fallback."""
+
+            self.parent.prompts.append(prompt)
+            time.sleep(0.1)
+            return {"summary": "late summary"}
+
+    class SlowSummaryChatModel(FakeSequentialRawResponseChatModel):
+        """Fake model whose topic call is fast but summary call is too slow."""
+
+        def with_structured_output(self, schema: Any) -> SlowStructuredChatModel:
+            self.schemas.append(schema)
+            return SlowStructuredChatModel(self)
+
+    turns = [_turn(1), _turn(2)]
+    turns[0]["user_message"] = "first user detail " + ("x" * 2400)
+    chat = SlowSummaryChatModel(
+        [
+            json.dumps(
+                {
+                    "topics": [
+                        {
+                            "topic": "slow-topic",
+                            "title": "Slow Topic",
+                            "keywords": ["slow"],
+                            "turn_ids": ["turn-1", "turn-2"],
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+    store = FakeCompressedMemoryStore()
+    compressor = MemoryCompressor(
+        config=_config(
+            memory={
+                "short_term": {
+                    "enabled": True,
+                    "min_compression_tokens": 1,
+                    "llm_timeout_seconds": 0.03,
+                }
+            }
+        ),
+        memory_store=store,
+        chat_model=chat,
+        embeddings=FakeEmbeddings([0.1, 0.2, 0.3]),
+        vector_store=FakeVectorStore(),
+    )
+
+    with caplog.at_level("WARNING", logger="orange_agent"):
+        asyncio.run(compressor.compress_and_store(turns))
+
+    assert store.documents[0]["summary"] != "late summary"
+    assert store.documents[0]["summary"].startswith("Conversation memory: Slow Topic")
+    assert "agent.memory.compression.summary_fallback" in caplog.text
+    assert "error_type=TimeoutError" in caplog.text
 
 
 def test_memory_compressor_repairs_structured_summary_failure_with_plain_text(
@@ -1147,7 +1306,7 @@ def test_memory_compressor_respects_configured_max_compressed_tokens() -> None:
 
     asyncio.run(compressor.compress_and_store(turns))
 
-    assert "about 42 tokens" in chat.prompts[1]
+    assert "大约 42 个 token" in chat.prompts[1]
 
 
 def test_memory_compressor_includes_tool_calls_in_topic_prompt_and_source_text() -> None:
@@ -1329,9 +1488,13 @@ def test_milvus_memory_vector_store_uses_configured_database(monkeypatch) -> Non
     class FakeMilvusClient:
         def __init__(self, **kwargs) -> None:  # noqa: ANN003
             created_clients.append(kwargs)
+            self.insert_kwargs = {}
 
         def has_collection(self, collection_name: str) -> bool:  # noqa: ARG002
             return True
+
+        def insert(self, **kwargs):  # noqa: ANN003, ANN201
+            self.insert_kwargs = kwargs
 
     monkeypatch.setitem(
         sys.modules,
@@ -1352,4 +1515,12 @@ def test_milvus_memory_vector_store_uses_configured_database(monkeypatch) -> Non
     )
 
     assert store is not None
-    assert created_clients == [{"uri": "http://10.88.7.104:19530", "db_name": "orange_claw"}]
+    store.insert({"id": 1, "vector": [0.1, 0.2, 0.3]})
+    assert created_clients == [
+        {
+            "uri": "http://10.88.7.104:19530",
+            "db_name": "orange_claw",
+            "timeout": 5.0,
+        }
+    ]
+    assert store._client.insert_kwargs["timeout"] == 5.0

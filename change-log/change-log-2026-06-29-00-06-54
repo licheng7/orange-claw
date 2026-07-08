@@ -1,0 +1,3 @@
+本次变更：
+1. 准备补充 build_agent 方法文档，说明同时注册同步与异步 SubAgent。
+2. 准备补充 Kafka completion middleware 的同步路径回归测试。

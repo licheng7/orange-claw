@@ -1,5 +1,6 @@
 import json
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from orange_agent.config import AgentConfig
@@ -159,6 +160,28 @@ class FakePredictionVectorStore:
         ]
 
 
+class FakePredictionSearchStore:
+    def __init__(self, rows: list[dict[str, Any]], *, fail: bool = False) -> None:
+        self.rows = rows
+        self.fail = fail
+        self.calls = []
+
+    def search(
+        self,
+        *,
+        vector: list[float],
+        user_id: str,
+        session_id: str,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        self.calls.append(
+            {"vector": vector, "user_id": user_id, "session_id": session_id, "top_k": top_k}
+        )
+        if self.fail:
+            raise RuntimeError("prediction milvus unavailable")
+        return self.rows[:top_k]
+
+
 def _config(**overrides) -> AgentConfig:  # noqa: ANN003
     values = {
         "provider_name": "gpt1",
@@ -189,6 +212,28 @@ async def test_memory_search_rejects_blank_runtime_user_id() -> None:
             query="pytest?",
             runtime={"configurable": {"user_id": "   ", "session_id": "session-1"}},
         )
+
+
+@pytest.mark.asyncio
+async def test_memory_search_tool_returns_safe_error_for_missing_runtime_user_id() -> None:
+    """DeepAgents-visible tool calls should not crash when runtime identity is absent."""
+
+    tool = MemorySearchTool(
+        config=_config(),
+        memory_store=FakeMemoryStore(),
+        short_term_queue=FakeQueue(),
+        chat_model=FakeChatModel([json.dumps({"subqueries": []})]),
+    ).as_tool()
+
+    raw = await tool.ainvoke(
+        {"query": "pytest?"},
+        config={"configurable": {"user_id": "   ", "session_id": "session-1"}},
+    )
+    parsed = json.loads(raw)
+
+    assert parsed["error"] == "missing_user_id"
+    assert parsed["results"] == []
+    assert "skipped" in parsed["instruction"]
 
 
 @pytest.mark.asyncio
@@ -550,6 +595,7 @@ def test_milvus_memory_search_store_filters_by_user_id() -> None:
     results = store.search(vector=[0.1, 0.2, 0.3], user_id='user-"1', top_k=5)
 
     assert client.search_kwargs["filter"] == 'user_id == "user-\\"1"'
+    assert client.search_kwargs["timeout"] == 5.0
     assert client.search_kwargs["limit"] == 5
     assert "document_id" in client.search_kwargs["output_fields"]
     assert results[0]["document_id"] == "doc-1"
@@ -583,6 +629,7 @@ def test_milvus_memory_search_store_can_filter_by_session() -> None:
         client.search_kwargs["filter"]
         == 'user_id == "user-\\"1" && session_id == "session-1"'
     )
+    assert client.search_kwargs["timeout"] == 5.0
 
 
 def test_memory_search_exposes_only_memory_search_tool_name() -> None:

@@ -1,0 +1,4 @@
+本次变更计划：
+1. 收口长期记忆加载职责，把稳定 long_term_rules 固定改为由 resident 侧读取，不再从 reflection_candidates 临时组装。
+2. 补齐 long_term_rules 的持久文档读取、渲染和相关测试，确保 /memories/long_term_rules.json 成为唯一稳定来源。
+3. 调整长期记忆回灌、消息上下文和服务测试，让回灌节点只承担召回记忆，不再伪装稳定规则来源。

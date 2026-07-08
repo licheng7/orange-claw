@@ -1,0 +1,4 @@
+本次变更计划：
+1. 收尾服务级生命周期测试，把 query_rewrite/intent_split 的旧节点列表改成 query_analysis。
+2. 保持 long_term_rules 只从 resident 进入上下文，并继续验证 message_context_compose 的自然语言输出。
+3. 再跑一轮聚焦测试，确认整体边界已经闭合。

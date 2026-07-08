@@ -1,0 +1,6 @@
+本次变更：
+
+1. 修复 ExperienceLessonMemory 对自定义向量存储的兼容问题，list_recent 仅作为可选的预检查能力使用。
+2. 当注入的 vector_store 不支持 list_recent 时，继续走原有 search 去重流程，避免带 source_turn_id 的经验存储直接抛 AttributeError。
+3. 修复 query_analysis 对未知 memory_route_result.mode 的兜底逻辑，和运行时路由保持一致，统一回落到 full_recall。
+4. 补充回归测试，覆盖无 list_recent 的经验存储去重，以及未知 route mode 下 query_analysis 仍执行分析模型。

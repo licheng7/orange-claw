@@ -1,0 +1,5 @@
+本次变更：
+1. 新增长期记忆回合后写入配置 memory.long_term_update.llm_timeout_seconds，默认值为 90 秒。
+2. long_term_memory_update 不再使用硬编码 8 秒超时，改为读取 memory.long_term_update.llm_timeout_seconds。
+3. 调整本地 fallback 记忆调度，保留成功回合的一次长期记忆更新，并在 memory_plan.write_user_preferences 命中时跳过第二次调度，避免同一 trace 重复写长期记忆。
+4. 补充配置解析、配置校验和本地 fallback 长期记忆调度测试。

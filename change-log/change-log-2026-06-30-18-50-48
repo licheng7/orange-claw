@@ -1,0 +1,4 @@
+本次修改：
+- 开始把工具调用前的 Pydantic 预校验接入 DeepAgents 工具执行链路。
+- 采用 middleware 统一拦截 ToolCallRequest，避免逐个改工具执行体。
+- 目标是让现有内置工具和三方工具都能共享同一套校验入口。

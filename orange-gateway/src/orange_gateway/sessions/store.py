@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -28,6 +29,14 @@ from orange_gateway.sessions.utils import (
     _truncate_input_text,
     _utc_now,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class NewSessionResult:
+    """Describe a freshly created active session and sessions it invalidated."""
+
+    session_id: str
+    invalidated_session_ids: tuple[str, ...] = ()
 
 
 class MongoSessionStore:
@@ -76,6 +85,10 @@ class MongoSessionStore:
         """Create lookup and uniqueness indexes required by gateway session rules."""
 
         self._users.create_index([("user_id", 1)], unique=True, name="user_id_unique")
+        self._users.create_index(
+            [("onboarding_data.user_name", 1)],
+            name="user_onboarding_user_name",
+        )
         self._sessions.create_index(
             [("session_id", 1)],
             unique=True,
@@ -189,10 +202,32 @@ class MongoSessionStore:
         )
         return list(cursor)
 
+    def list_active_sessions_for_user(self, *, user_id: str) -> list[dict[str, Any]]:
+        """Return active sessions for one user without mutating session state."""
+
+        cursor = self._sessions.find(
+            {"status": ACTIVE_SESSION_STATUS, "user_id": user_id.strip()},
+            {"user_id": 1, "session_id": 1, "updated_at": 1},
+        )
+        return list(cursor)
+
     def get_session(self, *, session_id: str) -> dict[str, Any] | None:
         """Return one session document by ID without changing active session state."""
 
         return self._sessions.find_one({"session_id": session_id.strip()})
+
+    def list_users_by_name(self, user_name: str) -> list[dict[str, Any]]:
+        """Return user documents whose normalized onboarding name matches exactly."""
+
+        normalized = "".join(str(user_name).split())
+        if not normalized:
+            return []
+        cursor = self._users.find({}, {"user_id": 1, "onboarding_data": 1, "user_name": 1})
+        matched: list[dict[str, Any]] = []
+        for user in cursor:
+            if _normalized_user_name(user) == normalized:
+                matched.append(user)
+        return matched
 
     def list_pending_onboarding_normalization_users(self, *, limit: int) -> list[dict[str, Any]]:
         """Return a bounded batch of users awaiting background onboarding cleanup."""
@@ -414,11 +449,20 @@ class MongoSessionStore:
         user_id: str,
         terminal_info: dict[str, Any],
         session_id: str | None = None,
-    ) -> str:
-        """Invalidate the user's current sessions and create a fresh active session."""
+    ) -> NewSessionResult:
+        """Invalidate current active sessions and report them with the fresh session."""
 
         self.upsert_user(user_id)
         now = _utc_now()
+        active_sessions = self._sessions.find(
+            {"user_id": user_id, "status": ACTIVE_SESSION_STATUS},
+            {"session_id": 1},
+        )
+        invalidated_session_ids = tuple(
+            str(session["session_id"]).strip()
+            for session in active_sessions
+            if str(session.get("session_id", "")).strip()
+        )
         self._sessions.update_many(
             {"user_id": user_id, "status": ACTIVE_SESSION_STATUS},
             {"$set": {"status": INVALID_SESSION_STATUS, "updated_at": now}},
@@ -430,7 +474,10 @@ class MongoSessionStore:
             terminal_info=terminal_info,
             now=now,
         )
-        return resolved_session_id
+        return NewSessionResult(
+            session_id=resolved_session_id,
+            invalidated_session_ids=invalidated_session_ids,
+        )
 
     def create_input_record(
         self,
@@ -615,3 +662,21 @@ class MongoSessionStore:
                 "status": ACTIVE_SESSION_STATUS,
             }
         )
+
+
+def _normalized_user_name(user: dict[str, Any]) -> str | None:
+    """Return a whitespace-stripped user name from a session user document."""
+
+    onboarding_data = user.get("onboarding_data")
+    if isinstance(onboarding_data, dict):
+        value = onboarding_data.get("user_name")
+        if isinstance(value, str):
+            normalized = "".join(value.split())
+            if normalized:
+                return normalized
+    value = user.get("user_name")
+    if isinstance(value, str):
+        normalized = "".join(value.split())
+        if normalized:
+            return normalized
+    return None

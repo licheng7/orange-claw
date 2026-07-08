@@ -1,0 +1,4 @@
+本次修改：
+- 将 MongoDB 短期记忆恢复为完整原文存储，新增 raw_tool_calls 持久化字段。
+- 新增完整短记忆召回工具，支持按 Redis 短记忆 ID 回查 Mongo 原始工具调用。
+- 同步修复服务写入、post-turn job 写入和 DeepAgents 工具注册路径的 ID 透传。

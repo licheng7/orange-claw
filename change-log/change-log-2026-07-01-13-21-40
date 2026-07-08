@@ -1,0 +1,3 @@
+本次变更：
+1. 开启 Agent 上下文组装节点的短期历史摘要注入，将 config/orange-agent.yaml 中 message_context_compose.include_short_term_history 调整为 true。
+2. 排查长期记忆更新超时问题，确认当前长记忆更新任务使用固定 8 秒单次 LLM 调用超时，重试后总耗时约 16 秒并回退为 no_op。

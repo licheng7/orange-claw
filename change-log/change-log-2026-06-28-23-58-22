@@ -1,0 +1,3 @@
+本次变更：
+1. 修正同步 SubAgent 仍保持原有 model 继承语义。
+2. 准备补充 async_subagents 配置模板、导出与回归测试。

@@ -1,0 +1,18 @@
+本次变更：当前任务契约 LLM 抽取与最终回复硬门禁
+
+变更内容：
+1. 升级 current_task_contract 节点，新增可选 LLM 结构化抽取能力；模型只读取本轮用户输入和本轮附件元信息，不读取历史记忆或召回结果。
+2. current_task_contract 保留旧版 must_answer 字符串列表，同时新增 contract_version、must_answer_items、must_not、tool_policy、missing_info_policy 等结构化字段。
+3. 新增 current_task_contract_gate 节点，在 DeepAgents 候选回复输出前逐项核对当前任务契约；未通过时先内部重跑，达到上限后 fail-closed 输出确定性缺口说明。
+4. 流式路径在 hard gate 开启时先缓冲候选回复，gate 通过后才回放给用户，避免偏题回复已经发出后再发现问题。
+5. 非流式 StateGraph 路径接入同一套 hard gate 路由，确保 ainvoke 与 astream_events 行为一致。
+6. DeepAgents runtime metadata 增加当前任务 tool_policy，后续工具策略中间件可据此禁止简单闲聊乱调工具。
+7. message_context_compose 注入当前任务契约时增加 must_not 和 tool_policy 展示。
+8. 更新 graph/orange-agent 配置模板，补充 current_task_contract LLM 字段与 current_task_contract_gate 配置注释。
+9. 新增并更新测试，覆盖 LLM 契约抽取、坏 JSON 回退、hard gate 通过/失败/安全回复、流式与非流式重跑，以及旧 response relevance 行为兼容。
+
+验证结果：
+1. 已运行 `python -m pytest tests/test_current_task_contract_node.py tests/test_current_task_contract_gate_node.py tests/test_graph_config.py tests/test_agent_config.py -q`，204 个测试通过。
+2. 已运行 `python -m pytest tests/test_agent_build.py tests/test_agent_service_streaming.py tests/test_message_context_compose_node.py tests/test_graph_config.py tests/test_agent_config.py -q`，424 个测试通过。
+3. 已运行 `python -m pytest tests/test_response_relevance_runtime.py tests/test_current_task_contract_node.py tests/test_current_task_contract_gate_node.py -q`，18 个测试通过。
+4. 已运行针对本次改动文件的 `python -m ruff check ...`，检查通过。

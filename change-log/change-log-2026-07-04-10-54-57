@@ -1,0 +1,8 @@
+本次变更：优化 memory_route_gate 模型路由提示词。
+
+1. 重写 memory_route_gate system prompt 的 mode 说明，明确 fast_path、rewrite_only、full_recall、clarify 的适用边界。
+2. 补充说明路由模型只看当前单轮输入，不能假设可见完整历史。
+3. 明确 fast_path 仍会由系统自动加载短期记忆，附件场景仍会自动解析附件，避免模型误解为完全无上下文。
+4. 增加 confidence 置信度校准规则，使低置信输出和代码中的低置信 fast_path 降级策略一致。
+5. 将单一 clarify 示例改为四种 mode 都有示例，降低模型被 clarify 示例诱导的概率。
+6. 更新 prompt 单测，固定上述提示词契约。

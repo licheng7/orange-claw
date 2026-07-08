@@ -15,7 +15,12 @@ from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
 from orange_agent.config import AgentConfig, AgentDocumentsConfig
-from orange_agent.workspace import UserWorkspaceError, UserWorkspaceManager
+from orange_agent.workspace import (
+    UserWorkspaceError,
+    UserWorkspaceManager,
+    normalize_workspace_mode,
+    workspace_mode_allows_writes,
+)
 
 logger = logging.getLogger("orange_agent")
 
@@ -83,17 +88,25 @@ def build_document_tools(config: AgentConfig) -> list[BaseTool]:
         The path must be relative to the user workspace under the shared
         agent.sandbox.workspace_dir root. Do not pass /memories/... here; that
         namespace is MongoDB-backed virtual memory, not a local document path.
+        Only call this during attachment, deliverable, or coding workspace tasks;
+        ordinary chat and memory updates must use the MongoDB/Redis memory flow.
         """
 
-        return _call_tool(
-            "write_document",
-            lambda: _write_document(
+        def action() -> str:
+            """Validate workspace write policy and create the requested document."""
+
+            _ensure_workspace_write_allowed(config)
+            return _write_document(
                 path,
                 content,
                 sheet_rows,
                 sheet_name,
                 _workspace_from_config(config, workspace_manager),
-            ),
+            )
+
+        return _call_tool(
+            "write_document",
+            action,
         )
 
     def edit_document(
@@ -113,11 +126,15 @@ def build_document_tools(config: AgentConfig) -> list[BaseTool]:
         The path must be relative to the user workspace under the shared
         agent.sandbox.workspace_dir root. Do not pass /memories/... here; that
         namespace is MongoDB-backed virtual memory, not a local document path.
+        Only call this during attachment, deliverable, or coding workspace tasks;
+        ordinary chat and memory updates must use the MongoDB/Redis memory flow.
         """
 
-        return _call_tool(
-            "edit_document",
-            lambda: _edit_document(
+        def action() -> str:
+            """Validate workspace write policy and edit the requested document."""
+
+            _ensure_workspace_write_allowed(config)
+            return _edit_document(
                 path=path,
                 operation=operation,
                 text=text,
@@ -128,7 +145,11 @@ def build_document_tools(config: AgentConfig) -> list[BaseTool]:
                 cell=cell,
                 value=value,
                 workspace_dir=_workspace_from_config(config, workspace_manager),
-            ),
+            )
+
+        return _call_tool(
+            "edit_document",
+            action,
         )
 
     return [
@@ -217,6 +238,19 @@ def _workspace_from_config(
         return workspace_manager.workspace_for(user_id)
     except UserWorkspaceError as exc:
         raise DocumentToolError(f"Invalid user_id for document workspace: {exc}") from exc
+
+
+def _ensure_workspace_write_allowed(config: RunnableConfig | None) -> None:
+    """Raise a tool error when the current turn is not allowed to persist workspace files."""
+
+    workspace_mode = _config_value(config, "workspace_mode")
+    if workspace_mode_allows_writes(workspace_mode):
+        return
+    normalized = normalize_workspace_mode(workspace_mode)
+    raise DocumentToolError(
+        "Workspace writes are allowed only for attachment, deliverable, or coding tasks; "
+        f"current workspace_mode={normalized}. Use memory tools for /memories/... data."
+    )
 
 
 def _config_value(config: RunnableConfig | None, key: str) -> object:

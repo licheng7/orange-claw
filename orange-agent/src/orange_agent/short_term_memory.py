@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from copy import deepcopy
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -40,6 +41,14 @@ class ShortTermTurn:
     source: str
     created_at: str
     tool_calls: list[ToolCallSummary] = field(default_factory=list)
+    raw_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    memory_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Keep a raw tool-call copy available for MongoDB recall if none was provided."""
+
+        if not self.raw_tool_calls and self.tool_calls:
+            object.__setattr__(self, "raw_tool_calls", deepcopy(self.tool_calls))
 
     @classmethod
     def create(
@@ -51,18 +60,26 @@ class ShortTermTurn:
         agent_message: str,
         source: str,
         tool_calls: list[ToolCallSummary] | None = None,
+        raw_tool_calls: list[dict[str, Any]] | None = None,
+        memory_id: str | None = None,
     ) -> ShortTermTurn:
-        """Build a new queued turn with a generated identifier and timestamp."""
+        """Build a queued turn with a stable memory identifier and timestamp.
+
+        The turn keeps a raw copy of tool calls for MongoDB recall while the queue
+        later stores a compressed summary in Redis.
+        """
 
         return cls(
-            turn_id=str(uuid.uuid4()),
+            turn_id=memory_id or str(uuid.uuid4()),
             session_id=session_id,
             user_id=user_id,
             user_message=user_message,
             agent_message=agent_message,
             tool_calls=list(tool_calls or []),
+            raw_tool_calls=deepcopy(raw_tool_calls if raw_tool_calls is not None else tool_calls or []),
             source=source,
             created_at=datetime.now(UTC).isoformat(),
+            memory_id=memory_id,
         )
 
     def to_dict(self) -> ShortTermTurnPayload:
@@ -70,11 +87,12 @@ class ShortTermTurn:
 
         return {
             "turn_id": self.turn_id,
+            "memory_id": self.memory_id or self.turn_id,
             "session_id": self.session_id,
             "user_id": self.user_id,
             "user_message": self.user_message,
             "agent_message": self.agent_message,
-            "tool_calls": [dict(tool_call) for tool_call in self.tool_calls],
+            "tool_calls": [normalize_tool_call_summary(tool_call) for tool_call in self.tool_calls],
             "source": self.source,
             "created_at": self.created_at,
         }
@@ -292,13 +310,21 @@ def create_tool_call_summary(
 
     return {
         "name": str(name),
-        "input": serialize_tool_call_input(input_value),
         "output": truncate_tool_output(output_value, output_line_limit, output_char_limit),
     }
 
 
+def normalize_tool_call_summary(tool_call: dict[str, Any]) -> ToolCallSummary:
+    """Normalize one tool-call record to the Redis short-term memory summary shape."""
+
+    return {
+        "name": str(tool_call.get("name", "")),
+        "output": str(tool_call.get("output", "")),
+    }
+
+
 def serialize_tool_call_input(value: Any) -> str:
-    """Serialize tool input for memory storage, favoring JSON when possible."""
+    """Serialize tool input for runtime logging, favoring JSON when possible."""
 
     if isinstance(value, str):
         return value
@@ -430,13 +456,13 @@ def _normalize_turn_payload(value: dict[str, Any]) -> ShortTermTurnPayload:
         normalized_tool_calls.append(
             {
                 "name": str(item.get("name", "")),
-                "input": str(item.get("input", "")),
                 "output": str(item.get("output", "")),
             }
         )
 
     return {
         "turn_id": str(value.get("turn_id", "")),
+        "memory_id": str(value.get("memory_id", value.get("turn_id", ""))),
         "session_id": str(value.get("session_id", "")),
         "user_id": str(value.get("user_id", "")),
         "user_message": str(value.get("user_message", "")),

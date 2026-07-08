@@ -1,0 +1,7 @@
+本次变更修复外层图澄清中断恢复后 DeepAgents 看不到用户选项值的问题：
+
+1. 为 Orange 外层图生成的澄清中断增加稳定前缀，便于恢复时区分它和 DeepAgents 内部 checkpoint interrupt。
+2. Agent 服务在收到外层图澄清回复时，将回复内容重新作为用户消息进入外层图，而不是发送裸 Command 给 DeepAgents。
+3. 保留 DeepAgents 内部审批/工具中断的 Command 恢复行为，不把 approve/reject 类回复误当成新用户消息。
+4. 兼容已发出的旧版 32 位 uuid 澄清中断，当用户选择默认澄清选项时按外层图澄清回复处理。
+5. 增加回归测试，覆盖外层澄清回复可见、旧版澄清 id 兼容、审批中断仍走 Command。

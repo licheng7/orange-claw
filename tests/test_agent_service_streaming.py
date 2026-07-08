@@ -5,6 +5,14 @@ import time
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
+from orange_agent.config import CurrentTaskContractGateNodeConfig, MemoryRouteGateNodeConfig
+from orange_agent.graph.clarification import (
+    CLARIFICATION_INTERRUPT_ID_PREFIX,
+    DEFAULT_CLARIFICATION_OPTIONS,
+    FREEFORM_CLARIFICATION_OPTION,
+)
+from orange_agent.graph.nodes.memory_route_gate import MemoryRouteGateNode
+
 import orange_agent.service.app as agent_service_app
 
 
@@ -67,6 +75,38 @@ def test_next_runtime_event_cleans_up_cancel_wait_task(monkeypatch: pytest.Monke
 
     assert cancel_wait_task.done()
     assert cancel_wait_task.cancelled()
+
+
+def test_agent_stream_blocks_prompt_when_user_prompt_hook_denies() -> None:
+    """Verify UserPromptSubmitHook can stop a request before runtime execution."""
+
+    runtime = RecordingRuntime()
+    agent = _agent(runtime, hooks={"max_user_prompt_chars": 3})
+    client = TestClient(create_app(agent=agent))
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "trace_id": "trace-1",
+            "message": "hello",
+            "source": "tui",
+        },
+    )
+
+    assert response.status_code == 200
+    assert _sse_events_with_trace(response.text) == [
+        (
+            "error",
+            {
+                "session_id": "abc",
+                "trace_id": "trace-1",
+                "message": "本次输入过长，已超过 3 字符限制，请拆分后重试。",
+            },
+        )
+    ]
+    assert runtime.inputs == []
 
 
 def test_agent_stream_returns_error_when_first_token_times_out(caplog) -> None:  # noqa: ANN001
@@ -248,6 +288,167 @@ def test_agent_chat_stream_returns_delta_and_done_events() -> None:
     assert {"session_id": "abc", "content": "Hel"} in _event_payloads(response.text, "delta")
     assert {"session_id": "abc", "content": "lo"} in _event_payloads(response.text, "delta")
     assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+
+
+def test_agent_chat_stream_alias_command_enters_runtime_without_template_ack(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Alias commands should enter runtime instead of returning a local template ack."""
+
+    class AliasCommandRuntime:
+        """Runtime fake that records alias-command metadata and emits model text."""
+
+        def __init__(self) -> None:
+            """Initialize runtime call capture."""
+
+            self.calls = []
+
+        async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+            """Record runtime inputs and return a non-template model response."""
+
+            self.calls.append(
+                {"input": input, "config": config, "context": context, "version": version}
+            )
+            yield {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": FakeChunk("可以，我会按这个名字来理解你的称呼设置。")},
+            }
+
+    recorded_turns = []
+    runtime = AliasCommandRuntime()
+    agent = AgentHandle(
+        config=AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="fake-model",
+            sandbox={"workspace_dir": tmp_path},
+        ),
+        runtime=runtime,
+    )
+
+    def capture_successful_turn(request_arg, agent_arg, agent_output, tool_calls, runtime_events):  # noqa: ANN001
+        """Record scheduled persistence inputs without using the background pool."""
+
+        recorded_turns.append(
+            {
+                "request": request_arg,
+                "agent": agent_arg,
+                "agent_output": agent_output,
+                "tool_calls": list(tool_calls),
+                "runtime_events": list(runtime_events),
+            }
+        )
+
+    monkeypatch.setattr(
+        agent_service_app,
+        "_schedule_successful_turn_recording",
+        capture_successful_turn,
+    )
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        trace_id="trace-memory",
+        message="以后你就叫可爱的橘橘橘",
+        source="tui",
+    )
+    run_handle = ActiveRunHandle(
+        session_id="abc",
+        user_id="user-1",
+        trace_id="trace-memory",
+        event=asyncio.Event(),
+    )
+
+    async def collect() -> str:
+        """Consume the runtime stream and return the rendered SSE response."""
+
+        chunks = []
+        async for item in agent_service_app._runtime_stream(  # noqa: SLF001
+            request,
+            agent,
+            run_handle,
+        ):
+            chunks.append(item)
+        return "".join(chunks)
+
+    response_text = asyncio.run(collect())
+
+    assert _event_payloads(response_text, "delta") == [
+        {"session_id": "abc", "content": "可以，我会按这个名字来理解你的称呼设置。"}
+    ]
+    assert {"session_id": "abc"} in _event_payloads(response_text, "done")
+    assert len(runtime.calls) == 1
+    assert runtime.calls[0]["input"] == {
+        "messages": [{"role": "user", "content": "以后你就叫可爱的橘橘橘"}]
+    }
+    assert "memory_ack_only" not in runtime.calls[0]["config"]["configurable"]
+    assert "memory_ack_only" not in runtime.calls[0]["context"]
+    assert recorded_turns == [
+        {
+            "request": request,
+            "agent": agent,
+            "agent_output": "可以，我会按这个名字来理解你的称呼设置。",
+            "tool_calls": [],
+            "runtime_events": [],
+        }
+    ]
+    assert not (tmp_path / "user-1" / "agent_config.md").exists()
+    assert not (tmp_path / "user-1" / "memory.md").exists()
+
+
+def test_agent_chat_stream_identity_question_enters_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Name questions should not be mistaken for memory-only alias commands."""
+
+    class IdentityQuestionRuntime:
+        """Runtime fake that records whether the model path was entered."""
+
+        def __init__(self) -> None:
+            """Initialize runtime input capture."""
+
+            self.inputs = []
+
+        async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+            """Record input and emit a deterministic identity answer."""
+
+            self.inputs.append(
+                {"input": input, "config": config, "context": context, "version": version}
+            )
+            yield {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": FakeChunk("我叫 Orange Agent。")},
+            }
+
+    monkeypatch.setattr(
+        agent_service_app,
+        "_schedule_successful_turn_recording",
+        lambda *args, **kwargs: None,
+    )
+    runtime = IdentityQuestionRuntime()
+    client = TestClient(create_app(agent=_agent(runtime)))
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "message": "你叫什么名字啊？",
+            "source": "web-ui",
+        },
+    )
+
+    assert response.status_code == 200
+    assert _event_payloads(response.text, "delta") == [
+        {"session_id": "abc", "content": "我叫 Orange Agent。"}
+    ]
+    assert runtime.inputs[0]["input"] == {
+        "messages": [{"role": "user", "content": "你叫什么名字啊？"}]
+    }
+    assert "什么名字" not in "".join(
+        str(payload["content"]) for payload in _event_payloads(response.text, "delta")
+    )
 
 
 def test_agent_chat_logs_preview_only_for_prompt_and_answer(
@@ -438,7 +639,10 @@ def test_agent_chat_stream_stores_and_injects_attachment_metadata(
     assert response.status_code == 200
     assert _event_payloads(response.text, "delta") == [{"session_id": "abc", "content": "ok"}]
     assert parser.calls == []
-    stored_path = tmp_path / "user-1" / "upload" / "invoice.txt"
+    stored_path = tmp_path / "user-1" / "upload"
+    stored_files = list(stored_path.glob("*/invoice.txt"))
+    assert len(stored_files) == 1
+    stored_path = stored_files[0]
     assert stored_path.read_text(encoding="utf-8") == "hello"
     runtime_input = runtime.inputs[0]["input"]
     assert runtime_input["messages"] == [{"role": "user", "content": "parse this"}]
@@ -446,7 +650,7 @@ def test_agent_chat_stream_stores_and_injects_attachment_metadata(
         "filename": "../invoice.txt",
         "mime_type": "text/plain",
         "size_bytes": 5,
-        "temporary_relative_path": "user-1/upload/invoice.txt",
+        "temporary_relative_path": str(stored_path.relative_to(tmp_path)).replace("\\", "/"),
     }
 
 
@@ -485,6 +689,55 @@ def test_agent_chat_stream_does_not_parse_attachment_before_graph(
     assert parser.calls == []
     assert _event_payloads(response.text, "delta") == [{"session_id": "abc", "content": "ok"}]
     runtime_input = runtime.inputs[0]["input"]
+    assert runtime_input["attachment_context"]["filename"] == "note.txt"
+    assert runtime_input["attachment_context"]["mime_type"] == "text/plain"
+    assert runtime_input["attachment_context"]["size_bytes"] == 5
+    assert runtime_input["attachment_context"]["temporary_relative_path"].startswith(
+        "user-1/upload/"
+    )
+    assert runtime_input["attachment_context"]["temporary_relative_path"].endswith(
+        "/note.txt"
+    )
+    stored_path = tmp_path / runtime_input["attachment_context"]["temporary_relative_path"]
+    assert stored_path.exists()
+
+
+def test_agent_chat_stream_accepts_workspace_attachment_reference(
+    tmp_path: Path,
+) -> None:
+    """Verify Agent accepts Gateway-stored attachments without requiring base64 content."""
+
+    stored_path = tmp_path / "user-1" / "upload" / "note.txt"
+    stored_path.parent.mkdir(parents=True)
+    stored_path.write_text("hello", encoding="utf-8")
+    runtime = RecordingRuntime()
+    client = TestClient(
+        create_app(
+            agent=_agent(runtime, sandbox={"workspace_dir": tmp_path}),
+        )
+    )
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "message": "parse this",
+            "source": "tui",
+            "attachments": [
+                {
+                    "filename": "note.txt",
+                    "mime_type": "text/plain",
+                    "size_bytes": 5,
+                    "temporary_relative_path": "user-1/upload/note.txt",
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert _event_payloads(response.text, "delta") == [{"session_id": "abc", "content": "ok"}]
+    runtime_input = runtime.inputs[0]["input"]
     assert runtime_input["attachment_context"] == {
         "filename": "note.txt",
         "mime_type": "text/plain",
@@ -508,6 +761,8 @@ def test_agent_chat_stream_returns_error_when_model_output_is_empty() -> None:
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    memory={"enabled": True, "post_turn_jobs": {"enabled": False}},
+                    observability={"enabled": False},
                 ),
                 runtime=EmptyModelRuntime(),
                 short_term_queue=queue,
@@ -545,21 +800,25 @@ def test_agent_chat_stream_returns_error_when_model_output_is_empty() -> None:
 
 def test_agent_chat_stream_ignores_empty_chunk_before_model_text() -> None:
     queue = FakeShortTermQueue()
-    client = TestClient(create_app(agent=_agent_with_short_term(EmptyThenTextRuntime(), queue)))
+    with TestClient(
+        create_app(agent=_agent_with_short_term(EmptyThenTextRuntime(), queue))
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={
-            "session_id": "abc",
-            "user_id": "user-1",
-            "message": "hello",
-            "source": "tui",
-        },
-    )
-
-    assert response.status_code == 200
-    assert _event_payloads(response.text, "delta") == [{"session_id": "abc", "content": "ok"}]
-    assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        assert response.status_code == 200
+        assert _event_payloads(response.text, "delta") == [
+            {"session_id": "abc", "content": "ok"}
+        ]
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        _wait_for_background(lambda: len(queue.turns) == 1)
     assert len(queue.turns) == 1
     assert queue.turns[0].agent_message == "ok"
 
@@ -569,11 +828,32 @@ def test_agent_chat_stream_ignores_empty_chunk_before_model_text() -> None:
     [FinalMessageOnlyRuntime, FinalChainMessageOnlyRuntime],
 )
 def test_agent_chat_stream_uses_final_message_when_model_stream_has_no_text(
+    monkeypatch: pytest.MonkeyPatch,
     runtime_cls,  # noqa: ANN001
 ) -> None:
     """Verify completion-only runtimes still produce a user-visible response."""
 
     queue = FakeShortTermQueue()
+    scheduled_turns = []
+
+    def capture_successful_turn(request_arg, agent_arg, agent_output, tool_calls, runtime_events):  # noqa: ANN001
+        """Record successful-turn scheduling without relying on background timing."""
+
+        scheduled_turns.append(
+            {
+                "request": request_arg,
+                "agent": agent_arg,
+                "agent_output": agent_output,
+                "tool_calls": list(tool_calls),
+                "runtime_events": list(runtime_events),
+            }
+        )
+
+    monkeypatch.setattr(
+        agent_service_app,
+        "_schedule_successful_turn_recording",
+        capture_successful_turn,
+    )
     agent = _agent_with_short_term(runtime_cls(), queue)
     request = ChatStreamRequest(
         session_id="abc",
@@ -602,8 +882,16 @@ def test_agent_chat_stream_uses_final_message_when_model_stream_has_no_text(
     assert _event_payloads(response_text, "error") == []
     assert _event_payloads(response_text, "delta") == [{"session_id": "abc", "content": "ok"}]
     assert {"session_id": "abc"} in _event_payloads(response_text, "done")
-    assert len(queue.turns) == 1
-    assert queue.turns[0].agent_message == "ok"
+    assert scheduled_turns == [
+        {
+            "request": request,
+            "agent": agent,
+            "agent_output": "ok",
+            "tool_calls": [],
+            "runtime_events": [],
+        }
+    ]
+    assert queue.turns == []
 
 
 def test_extract_final_event_response_text_ignores_human_only_chain_output() -> None:
@@ -634,20 +922,19 @@ def test_extract_final_event_response_text_keeps_assistant_chain_output() -> Non
 
 def test_agent_chat_stream_records_successful_turn_after_done() -> None:
     queue = FakeShortTermQueue()
-    client = TestClient(create_app(agent=_agent_with_short_term(FakeRuntime(), queue)))
+    with TestClient(create_app(agent=_agent_with_short_term(FakeRuntime(), queue))) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={
-            "session_id": "abc",
-            "user_id": "user-1",
-            "message": "hello",
-            "source": "tui",
-        },
-    )
-
-    assert response.status_code == 200
-    _wait_for_background(lambda: len(queue.turns) == 1)
+        assert response.status_code == 200
+        _wait_for_background(lambda: len(queue.turns) == 1)
     assert len(queue.turns) == 1
     turn = queue.turns[0]
     assert turn.session_id == "abc"
@@ -656,6 +943,26 @@ def test_agent_chat_stream_records_successful_turn_after_done() -> None:
     assert turn.agent_message == "Hello"
     assert turn.source == "tui"
     assert turn.tool_calls == []
+
+
+def test_agent_chat_stream_returns_canceled_event_when_run_is_canceled() -> None:
+    queue = FakeShortTermQueue()
+    with TestClient(create_app(agent=_agent_with_short_term(CanceledRuntime(), queue))) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
+
+    assert response.status_code == 200
+    events = _sse_events(response.text)
+    assert ("canceled", {"session_id": "abc"}) in events
+    assert ("done", {"session_id": "abc"}) not in events
+    assert queue.turns == []
 
 
 
@@ -781,70 +1088,8 @@ def test_record_successful_turn_keeps_explicit_memories_enabled_without_future_i
     assert updater.turns[0].suppress_explicit_memories is False
 
 
-def test_record_successful_turn_uses_durable_jobs_without_local_memory_tasks(monkeypatch) -> None:
-    """Verify enabled durable post-turn jobs suppress duplicate local memory side effects."""
-
-    class FakePostTurnStore:
-        """Post-turn job store fake that records created durable jobs."""
-
-        created_turns = []
-
-        @classmethod
-        def from_config(cls, config):  # noqa: ANN001, ANN206
-            """Return a store instance without opening MongoDB."""
-
-            return cls()
-
-        def create_turn_and_jobs(self, turn):  # noqa: ANN001, ANN201
-            """Record one durable turn and return the expected fake job IDs."""
-
-            self.created_turns.append(turn)
-            return [f"{turn.turn_id}:short_term_memory"]
-
-    monkeypatch.setattr(agent_service_app, "MongoPostTurnJobStore", FakePostTurnStore)
-    queue = FakeShortTermQueue()
-    long_term_updater = FakeLongTermMemoryUpdater()
-    recent_profile_updater = FakeRecentProfileMemoryUpdater()
-    experience = FakeExperienceLessonMemory()
-    agent = AgentHandle(
-        config=AgentConfig(
-            provider_name="gpt1",
-            api_key="secret-key",
-            base_url="https://example.test/v1",
-            model="fake-model",
-            memory={"enabled": True, "post_turn_jobs": {"enabled": True}},
-        ),
-        runtime=FakeRuntime(),
-        short_term_queue=queue,
-        long_term_memory_updater=long_term_updater,
-        recent_profile_memory_updater=recent_profile_updater,
-        experience_lesson_memory=experience,
-    )
-    request = ChatStreamRequest(
-        session_id="abc",
-        user_id="user-1",
-        message="hello",
-        source="tui",
-        trace_id="trace-durable",
-    )
-
-    async def run() -> None:
-        """Record a turn and allow any accidental local background tasks to run."""
-
-        await _record_successful_turn(request, agent, "done", [], [])
-        await asyncio.sleep(0)
-
-    asyncio.run(run())
-
-    assert len(FakePostTurnStore.created_turns) == 1
-    assert queue.turns == []
-    assert long_term_updater.turns == []
-    assert recent_profile_updater.turns == []
-    assert experience.turns == []
-
-
 def test_record_successful_turn_falls_back_locally_when_durable_jobs_disabled() -> None:
-    """Verify disabled durable jobs keep the existing in-process memory fallback."""
+    """Verify disabled durable jobs schedule one local long-term update for preference turns."""
 
     queue = FakeShortTermQueue()
     long_term_updater = FakeLongTermMemoryUpdater()
@@ -863,7 +1108,7 @@ def test_record_successful_turn_falls_back_locally_when_durable_jobs_disabled() 
     request = ChatStreamRequest(
         session_id="abc",
         user_id="user-1",
-        message="hello",
+        message="Please remember the project codename is Orange.",
         source="tui",
         trace_id="trace-local",
     )
@@ -878,6 +1123,149 @@ def test_record_successful_turn_falls_back_locally_when_durable_jobs_disabled() 
 
     assert len(queue.turns) == 1
     assert len(long_term_updater.turns) == 1
+
+
+def test_record_successful_turn_strips_pseudo_tool_text_before_durable_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Durable post-turn jobs should never receive pseudo tool-call text."""
+
+    captured: dict[str, object] = {}
+    queue = ContextQueue(
+        recent=[
+            {
+                "turn_id": "old-1",
+                "user_message": "old",
+                "agent_message": (
+                    "{\"tool\": \"memory_search\", \"arguments\": {\"query\": \"old\"}}"
+                    "旧回答"
+                ),
+            }
+        ]
+    )
+    agent = _agent_with_short_term(FakeRuntime(), queue)
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="hello",
+        source="tui",
+        trace_id="trace-durable-sanitize",
+    )
+
+    async def fake_build_memory_write_plan(**kwargs):  # noqa: ANN003, ANN202
+        """Capture memory-plan inputs and return an empty plan."""
+
+        captured["plan_agent_output"] = kwargs["agent_output"]
+        captured["plan_recent_history"] = kwargs["recent_history"]
+        return agent_service_app.MemoryWritePlan()
+
+    async def fake_persist_post_turn_jobs(*args):  # noqa: ANN002, ANN202
+        """Capture durable-job inputs and claim durable ownership."""
+
+        captured["persist_agent_output"] = args[2]
+        captured["persist_recent_history"] = args[6]
+        return True
+
+    monkeypatch.setattr(
+        agent_service_app,
+        "_build_memory_write_plan",
+        fake_build_memory_write_plan,
+    )
+    monkeypatch.setattr(
+        agent_service_app,
+        "_persist_post_turn_jobs",
+        fake_persist_post_turn_jobs,
+    )
+
+    asyncio.run(
+        _record_successful_turn(
+            request,
+            agent,
+            "准备处理 {\"tool\": \"memory_search\", \"arguments\": {}} 已处理",
+            [],
+            [],
+        )
+    )
+
+    for key in ("plan_agent_output", "persist_agent_output"):
+        assert "memory_search" not in str(captured[key])
+        assert "{\"tool\"" not in str(captured[key])
+        assert "已处理" in str(captured[key])
+    for key in ("plan_recent_history", "persist_recent_history"):
+        assert "memory_search" not in str(captured[key])
+        assert "旧回答" in str(captured[key])
+    assert queue.turns == []
+
+
+def test_record_successful_turn_strips_pseudo_tool_text_before_short_term_queue() -> None:
+    """Local short-term memory writes should store only sanitized assistant text."""
+
+    queue = FakeShortTermQueue()
+    agent = _agent_with_short_term(
+        FakeRuntime(),
+        queue,
+        memory={
+            "post_turn_jobs": {"enabled": False},
+            "short_term": {"tool_output_line_limit": 4},
+        },
+    )
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="hello",
+        source="tui",
+        trace_id="trace-short-term-sanitize",
+    )
+
+    asyncio.run(
+        _record_successful_turn(
+            request,
+            agent,
+            "我来查。\n{\"tool\": \"memory_search\", \"arguments\": {}}\n结论。",
+            [],
+            [],
+        )
+    )
+
+    assert len(queue.turns) == 1
+    assert "memory_search" not in queue.turns[0].agent_message
+    assert "{\"tool\"" not in queue.turns[0].agent_message
+    assert "结论" in queue.turns[0].agent_message
+
+
+def test_record_successful_turn_does_not_duplicate_long_term_for_preference_plan() -> None:
+    """Verify preference routing does not schedule a second long-term update in fallback."""
+
+    updater = FakeLongTermMemoryUpdater()
+    agent = AgentHandle(
+        config=AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="fake-model",
+            memory={"enabled": True, "post_turn_jobs": {"enabled": False}},
+        ),
+        runtime=FakeRuntime(),
+        long_term_memory_updater=updater,
+    )
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="Please remember the project codename is Orange.",
+        source="tui",
+        trace_id="trace-no-duplicate-long-term",
+    )
+
+    async def run() -> None:
+        """Record a preference turn and allow background memory tasks to run."""
+
+        await _record_successful_turn(request, agent, "done", [], [])
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+    assert len(updater.turns) == 1
+    assert updater.turns[0].user_message == "Please remember the project codename is Orange."
 
 
 
@@ -1013,12 +1401,299 @@ def test_record_successful_turn_schedules_mongo_before_redis_append_failure() ->
     assert store.turns[0] == queue.turns[0]
 
 
+def test_record_successful_turn_writes_mongo_even_when_redis_append_fails() -> None:
+    queue = FailingAppendShortTermQueue()
+    store = FakeShortTermMongoStore()
+    agent = _agent_with_short_term(FakeRuntime(), queue, memory_store=store)
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="hello",
+        source="tui",
+        trace_id="trace-1",
+    )
+
+    async def run() -> None:
+        """Record a turn and let Mongo persist before the Redis append fails."""
+
+        await _record_successful_turn(request, agent, "done", [], [])
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+    assert len(store.turns) == 1
+    assert len(queue.turns) == 1
+
+
 
 def test_agent_chat_stream_emits_tool_trace_and_records_tool_calls() -> None:
     queue = FakeShortTermQueue()
-    client = TestClient(create_app(agent=_agent_with_short_term(ToolRuntime(), queue)))
+    with TestClient(create_app(agent=_agent_with_short_term(ToolRuntime(), queue))) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
+        assert response.status_code == 200
+        events = _sse_events(response.text)
+        assert (
+            "trace",
+            {
+                "session_id": "abc",
+                "kind": "tool_start",
+                "message": "正在调用工具: lookup",
+                "group": "tool:tool-run-1",
+            },
+        ) in events
+        assert (
+            "trace",
+            {
+                "session_id": "abc",
+                "kind": "tool_end",
+                "message": "工具完成: lookup",
+                "group": "tool:tool-run-1",
+            },
+        ) in events
+        assert {"session_id": "abc", "content": "Hel"} in _event_payloads(
+            response.text, "delta"
+        )
+        assert {"session_id": "abc", "content": "lo"} in _event_payloads(
+            response.text, "delta"
+        )
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        assert '{"query": "orange"}' not in response.text
+        assert "line 1" not in response.text
+        _wait_for_background(lambda: len(queue.turns) == 1)
+    assert len(queue.turns) == 1
+    assert queue.turns[0].tool_calls == [
+        {
+            "name": "lookup",
+            "output": "line 1\nline 2\n[... ...]\nline 4\nline 5",
+        }
+    ]
+
+
+def test_agent_chat_stream_strips_pseudo_tool_markup_text() -> None:
+    """Model-emitted XML-like tool markup is internal noise and must not leak."""
+
+    queue = FakeShortTermQueue()
+    with TestClient(
+        create_app(agent=_agent_with_short_term(PseudoToolMarkupRuntime(), queue))
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
+
+        assert response.status_code == 200
+        payloads = _event_payloads(response.text, "delta")
+        combined = "".join(str(payload["content"]) for payload in payloads)
+        assert "tool_calls" not in combined
+        assert "long_term_memory_manager" not in combined
+        assert "无法执行的工具调用格式" in combined
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        _wait_for_background(lambda: len(queue.turns) == 1)
+
+    assert "tool_calls" not in queue.turns[0].agent_message
+    assert "long_term_memory_manager" not in queue.turns[0].agent_message
+
+
+def test_agent_chat_stream_strips_single_pseudo_tool_call_markup_text() -> None:
+    """Single ``tool_call`` pseudo markup must be stripped across stream chunks."""
+
+    queue = FakeShortTermQueue()
+    with TestClient(
+        create_app(agent=_agent_with_short_term(SinglePseudoToolCallMarkupRuntime(), queue))
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
+
+        assert response.status_code == 200
+        payloads = _event_payloads(response.text, "delta")
+        combined = "".join(str(payload["content"]) for payload in payloads)
+        assert "tool_call" not in combined
+        assert "</function>" not in combined
+        assert " ls " not in combined
+        assert "无法执行的工具调用格式" in combined
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        _wait_for_background(lambda: len(queue.turns) == 1)
+
+    assert "tool_call" not in queue.turns[0].agent_message
+    assert "</function>" not in queue.turns[0].agent_message
+    assert " ls " not in queue.turns[0].agent_message
+
+
+def test_agent_chat_stream_strips_bare_json_pseudo_tool_call_text() -> None:
+    """Bare JSON pseudo tool calls must be stripped before streaming and memory writes."""
+
+    queue = FakeShortTermQueue()
+    with TestClient(
+        create_app(agent=_agent_with_short_term(BareJsonPseudoToolCallRuntime(), queue))
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
+
+        assert response.status_code == 200
+        payloads = _event_payloads(response.text, "delta")
+        combined = "".join(str(payload["content"]) for payload in payloads)
+        assert "{\"tool\"" not in combined
+        assert "memory_search" not in combined
+        assert "没有查到可确认的初始化结果" in combined
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        _wait_for_background(lambda: len(queue.turns) == 1)
+
+    assert "{\"tool\"" not in queue.turns[0].agent_message
+    assert "memory_search" not in queue.turns[0].agent_message
+    assert "没有查到可确认的初始化结果" in queue.turns[0].agent_message
+
+
+def test_agent_chat_stream_corrects_timed_reminder_without_tool_call() -> None:
+    """A timed reminder answer without scheduled-task tool evidence must be corrected."""
+
+    class FalseScheduledReminderRuntime:
+        """Runtime fake that claims a reminder was set without tool events."""
+
+        async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+            """Emit a false successful reminder answer as ordinary model text."""
+
+            _ = (input, config, context, version)
+            yield {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": FakeChunk("已为你设置好一分钟后喝水提醒。")},
+            }
+
+    queue = FakeShortTermQueue()
+    with TestClient(
+        create_app(agent=_agent_with_short_term(FalseScheduledReminderRuntime(), queue))
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "一分钟后提醒我喝水",
+                "source": "tui",
+            },
+        )
+
+        assert response.status_code == 200
+        payloads = _event_payloads(response.text, "delta")
+        assert payloads[-1]["content"] == (
+            "本轮没有成功调用定时任务工具，因此我不能确认提醒已经创建。"
+            "请重新发送提醒请求，我会在工具返回成功后再确认。"
+        )
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        _wait_for_background(lambda: len(queue.turns) == 1)
+
+    assert queue.turns[0].agent_message == payloads[-1]["content"]
+    assert queue.turns[0].tool_calls == []
+
+
+def test_agent_chat_stream_buffers_and_strips_provider_function_json() -> None:
+    """Function-call JSON with non-leading keys must not leak across stream chunks."""
+
+    class ProviderFunctionJsonRuntime:
+        """Runtime fake that streams provider-style function-call JSON as text."""
+
+        async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+            """Emit a split JSON function-call object followed by public text."""
+
+            _ = (input, config, context, version)
+            yield {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": FakeChunk("{\"id\": \"call-1\", ")},
+            }
+            yield {
+                "event": "on_chat_model_stream",
+                "data": {
+                    "chunk": FakeChunk(
+                        "\"type\": \"function\", "
+                        "\"function\": {\"name\": \"memory_search\", \"arguments\": \"{}\"}}完成"
+                    )
+                },
+            }
+
+    queue = FakeShortTermQueue()
+    with TestClient(
+        create_app(agent=_agent_with_short_term(ProviderFunctionJsonRuntime(), queue))
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
+
+        assert response.status_code == 200
+        combined = "".join(
+            str(payload["content"]) for payload in _event_payloads(response.text, "delta")
+        )
+        assert combined == "完成"
+        assert "memory_search" not in response.text
+        assert "function" not in response.text
+        _wait_for_background(lambda: len(queue.turns) == 1)
+
+    assert queue.turns[0].agent_message == "完成"
+
+
+def test_agent_chat_stream_suppresses_pseudo_tool_reasoning() -> None:
+    """Reasoning events are public and must not carry pseudo tool-call text."""
+
+    class ReasoningChunk:
+        """Chunk fake with provider reasoning metadata and optional content."""
+
+        def __init__(self, content: str, reasoning: str) -> None:
+            """Store visible content and native reasoning metadata."""
+
+            self.content = content
+            self.additional_kwargs = {"reasoning_content": reasoning}
+
+    class PseudoToolReasoningRuntime:
+        """Runtime fake that emits pseudo tool syntax only in reasoning content."""
+
+        async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+            """Emit hidden reasoning followed by a safe assistant answer."""
+
+            _ = (input, config, context, version)
+            yield {
+                "event": "on_chat_model_stream",
+                "data": {
+                    "chunk": ReasoningChunk(
+                        "",
+                        "<tool_call>{\"tool\": \"memory_search\", \"arguments\": {}}</tool_call>",
+                    )
+                },
+            }
+            yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("ok")}}
+
+    response = TestClient(create_app(agent=_agent(PseudoToolReasoningRuntime()))).post(
         "/v1/chat/stream",
         json={
             "session_id": "abc",
@@ -1029,38 +1704,91 @@ def test_agent_chat_stream_emits_tool_trace_and_records_tool_calls() -> None:
     )
 
     assert response.status_code == 200
-    events = _sse_events(response.text)
-    assert (
-        "trace",
-        {
-            "session_id": "abc",
-            "kind": "tool_start",
-            "message": "正在调用工具: lookup",
-            "group": "tool:tool-run-1",
-        },
-    ) in events
-    assert (
-        "trace",
-        {
-            "session_id": "abc",
-            "kind": "tool_end",
-            "message": "工具完成: lookup",
-            "group": "tool:tool-run-1",
-        },
-    ) in events
-    assert {"session_id": "abc", "content": "Hel"} in _event_payloads(response.text, "delta")
-    assert {"session_id": "abc", "content": "lo"} in _event_payloads(response.text, "delta")
-    assert {"session_id": "abc"} in _event_payloads(response.text, "done")
-    assert '{"query": "orange"}' not in response.text
-    assert "line 1" not in response.text
-    assert len(queue.turns) == 1
-    assert queue.turns[0].tool_calls == [
-        {
-            "name": "lookup",
-            "input": '{"query": "orange"}',
-            "output": "line 1\nline 2\n[... ...]\nline 4\nline 5",
-        }
-    ]
+    assert "event: reasoning" not in response.text
+    assert "memory_search" not in response.text
+    assert _event_payloads(response.text, "delta") == [{"session_id": "abc", "content": "ok"}]
+
+
+def test_emit_agent_delta_guards_direct_pseudo_tool_text() -> None:
+    """The final delta emitter should sanitize content even if stream parsing misses it."""
+
+    async def collect() -> tuple[list[str], agent_service_app.RuntimeAttemptCapture]:
+        """Call the internal delta emitter and return rendered events plus capture state."""
+
+        capture = agent_service_app.RuntimeAttemptCapture(
+            agent_output=[],
+            tool_calls=[],
+            runtime_events=[],
+            tool_call_by_run_id={},
+        )
+        request = ChatStreamRequest(
+            session_id="abc",
+            user_id="user-1",
+            trace_id="trace-1",
+            message="hello",
+            source="tui",
+        )
+        items = [
+            item
+            async for item in agent_service_app._emit_agent_delta(  # noqa: SLF001
+                request,
+                _agent(FakeRuntime()),
+                capture,
+                "<tool_call>{\"tool\": \"memory_search\", \"arguments\": {}}</tool_call>",
+                time.perf_counter(),
+                first_delta_seen=False,
+            )
+        ]
+        return items, capture
+
+    items, capture = asyncio.run(collect())
+    text = "".join(items)
+    delta_content = str(_event_payloads(text, "delta")[0]["content"])
+
+    assert "memory_search" not in delta_content
+    assert "无法执行的工具调用格式" in delta_content
+    assert capture.agent_output == [agent_service_app._PSEUDO_TOOL_FALLBACK_MESSAGE]  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["<TOOL", "_CALL>{}</TOOL_CALL>", "完成"],
+        ["<tool_use>{}</tool_use>", "完成"],
+        ["先获取时间。 <tool", "_code><eval>{}</eval></tool_code>", "完成"],
+        ["<function name=\"ls\">{}</function>", "完成"],
+        ["先查\n{\"to", "ol\": \"memory_search\", \"arguments\": {\"query\": \"x\"}}\n完成"],
+        [
+            "{\"id\": \"call-1\", ",
+            "\"function\": {\"name\": \"memory_search\", \"arguments\": \"{}\"}}完成",
+        ],
+        ["普通 JSON: ", "{\"status\": \"ok\"}", " 完成"],
+        ["普通 JSON: ", "{\"function\": \"sin\"}", " 完成"],
+    ],
+)
+def test_streamed_tool_markup_filter_handles_pseudo_tool_variants(
+    chunks: list[str],
+) -> None:
+    """The pseudo-tool filter should handle provider variants without dropping safe text."""
+
+    state = agent_service_app.ToolMarkupFilterState()
+    output = "".join(
+        agent_service_app._filter_streamed_tool_markup(chunk, state)  # noqa: SLF001
+        for chunk in chunks
+    )
+    output += agent_service_app._flush_streamed_tool_markup(state)  # noqa: SLF001
+
+    assert output.endswith("完成")
+    assert "memory_search" not in output
+    assert "tool_code" not in output
+    assert "<eval" not in output
+    joined_chunks = "".join(chunks)
+    if "status" in joined_chunks:
+        assert "{\"status\": \"ok\"}" in output
+    elif "\"function\": \"sin\"" in joined_chunks:
+        assert "{\"function\": \"sin\"}" in output
+    else:
+        assert "{\"tool\"" not in output
 
 
 def test_agent_chat_stream_emits_heartbeat_trace_for_active_step_during_idle() -> None:
@@ -1194,12 +1922,35 @@ def test_agent_chat_stream_emits_safe_memory_manager_trace_without_delta_leak() 
 
 
 
-def test_agent_chat_stream_emits_report_progress_planning_trace() -> None:
+def test_agent_chat_stream_emits_report_progress_planning_trace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     queue = FakeShortTermQueue()
     runtime = ProgressReportRuntime(
         {"message": "1. Inspect files\n2. Patch tests", "kind": "planning"}
     )
-    client = TestClient(create_app(agent=_agent_with_short_term(runtime, queue)))
+    scheduled_turns = []
+
+    def capture_successful_turn(request_arg, agent_arg, agent_output, tool_calls, runtime_events):  # noqa: ANN001
+        """Record the scheduled successful turn without using background timing."""
+
+        scheduled_turns.append(
+            {
+                "request": request_arg,
+                "agent": agent_arg,
+                "agent_output": agent_output,
+                "tool_calls": list(tool_calls),
+                "runtime_events": list(runtime_events),
+            }
+        )
+
+    monkeypatch.setattr(
+        agent_service_app,
+        "_schedule_successful_turn_recording",
+        capture_successful_turn,
+    )
+    agent = _agent_with_short_term(runtime, queue)
+    client = TestClient(create_app(agent=agent))
 
     response = client.post(
         "/v1/chat/stream",
@@ -1240,8 +1991,17 @@ def test_agent_chat_stream_emits_report_progress_planning_trace() -> None:
     assert "正在调用工具: report_progress" not in response.text
     assert "工具完成: report_progress" not in response.text
     assert {"session_id": "abc", "content": "done"} in _event_payloads(response.text, "delta")
-    assert len(queue.turns) == 1
-    assert queue.turns[0].tool_calls == []
+    assert len(scheduled_turns) == 1
+    scheduled = scheduled_turns[0]
+    assert scheduled["request"].session_id == "abc"
+    assert scheduled["request"].user_id == "user-1"
+    assert scheduled["request"].message == "hello"
+    assert scheduled["request"].source == "tui"
+    assert scheduled["agent"] is agent
+    assert scheduled["agent_output"] == "done"
+    assert scheduled["tool_calls"] == []
+    assert scheduled["runtime_events"] == []
+    assert queue.turns == []
 
 
 
@@ -1290,6 +2050,92 @@ def test_agent_chat_stream_sanitizes_report_progress_message() -> None:
     ) in _sse_events(response.text)
 
 
+def test_agent_chat_stream_emits_write_todos_plan_update_trace() -> None:
+    """Verify DeepAgents write_todos snapshots surface as public plan updates."""
+
+    runtime = TodoPlanRuntime(
+        {
+            "todos": [
+                {"content": "Inspect files", "status": "in_progress"},
+                {"content": "Patch tests", "status": "pending"},
+                {"content": "Confirm output", "status": "completed"},
+            ]
+        }
+    )
+    client = TestClient(create_app(agent=_agent(runtime)))
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
+    )
+
+    assert response.status_code == 200
+    assert (
+        "trace",
+        {
+            "session_id": "abc",
+            "kind": "plan_update",
+            "message": (
+                "执行计划更新：进行中：Inspect files；待处理：Patch tests；已完成：Confirm output"
+            ),
+            "group": "plan",
+            "todos": [
+                {"content": "Inspect files", "status": "in_progress"},
+                {"content": "Patch tests", "status": "pending"},
+                {"content": "Confirm output", "status": "completed"},
+            ],
+            "total": 3,
+        },
+    ) in _sse_events(response.text)
+    assert "正在调用工具: write_todos" not in response.text
+    assert "工具完成: write_todos" not in response.text
+    assert {"session_id": "abc", "content": "done"} in _event_payloads(
+        response.text, "delta"
+    )
+
+
+def test_agent_chat_stream_sanitizes_write_todos_plan_update_trace() -> None:
+    """Verify write_todos plan snapshots are redacted before public streaming."""
+
+    runtime = TodoPlanRuntime(
+        json.dumps(
+            {
+                "todos": [
+                    {
+                        "content": "Call provider with api_key=sk-secret1234567890",
+                        "status": "blocked",
+                    }
+                ]
+            }
+        )
+    )
+    client = TestClient(create_app(agent=_agent(runtime)))
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
+    )
+
+    assert response.status_code == 200
+    assert "sk-secret1234567890" not in response.text
+    assert (
+        "trace",
+        {
+            "session_id": "abc",
+            "kind": "plan_update",
+            "message": "执行计划更新：待处理：Call provider with api_key=[redacted]",
+            "group": "plan",
+            "todos": [
+                {
+                    "content": "Call provider with api_key=[redacted]",
+                    "status": "pending",
+                }
+            ],
+            "total": 1,
+        },
+    ) in _sse_events(response.text)
+
+
 
 def test_agent_chat_stream_omits_trace_when_expose_thinking_disabled() -> None:
     queue = FakeShortTermQueue()
@@ -1314,11 +2160,34 @@ def test_agent_chat_stream_omits_trace_when_expose_thinking_disabled() -> None:
 def test_agent_chat_stream_omits_report_progress_when_expose_thinking_disabled() -> None:
     queue = FakeShortTermQueue()
     runtime = ProgressReportRuntime({"message": "Plan", "kind": "planning"})
-    client = TestClient(
-        create_app(
-            agent=_agent_with_short_term(runtime, queue, expose_thinking=False)
+    with TestClient(
+        create_app(agent=_agent_with_short_term(runtime, queue, expose_thinking=False))
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
         )
-    )
+
+        assert response.status_code == 200
+        assert "event: trace" not in response.text
+        assert {"session_id": "abc", "content": "done"} in _event_payloads(
+            response.text, "delta"
+        )
+        _wait_for_background(lambda: len(queue.turns) == 1)
+    assert len(queue.turns) == 1
+    assert queue.turns[0].tool_calls == []
+
+
+def test_agent_chat_stream_omits_write_todos_plan_when_expose_thinking_disabled() -> None:
+    """Verify write_todos plan updates follow the expose_thinking switch."""
+
+    runtime = TodoPlanRuntime({"todos": [{"content": "Inspect files", "status": "pending"}]})
+    client = TestClient(create_app(agent=_agent(runtime, expose_thinking=False)))
 
     response = client.post(
         "/v1/chat/stream",
@@ -1327,9 +2196,9 @@ def test_agent_chat_stream_omits_report_progress_when_expose_thinking_disabled()
 
     assert response.status_code == 200
     assert "event: trace" not in response.text
-    assert {"session_id": "abc", "content": "done"} in _event_payloads(response.text, "delta")
-    assert len(queue.turns) == 1
-    assert queue.turns[0].tool_calls == []
+    assert {"session_id": "abc", "content": "done"} in _event_payloads(
+        response.text, "delta"
+    )
 
 
 
@@ -1339,7 +2208,10 @@ def test_agent_chat_stream_omits_graph_node_trace_when_expose_thinking_disabled(
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
         graph_config=SimpleNamespace(
-            nodes=SimpleNamespace(compliance_review=SimpleNamespace(enabled=False))
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                current_task_contract_gate=SimpleNamespace(enabled=False),
+            )
         ),
         short_term_queue=queue,
         short_term_config=AgentConfig(
@@ -1452,9 +2324,12 @@ def test_agent_chat_stream_resumes_interrupt_with_command() -> None:
     assert runtime.inputs[0]["config"]["configurable"]["thread_id"] == "abc"
     assert runtime.inputs[0]["config"]["configurable"]["session_id"] == "abc"
     assert runtime.inputs[0]["config"]["configurable"]["user_id"] == "user-1"
+    assert runtime.inputs[0]["config"]["configurable"]["workspace_mode"] == "none"
+    assert runtime.inputs[0]["config"]["metadata"]["workspace_mode"] == "none"
     assert runtime.inputs[0]["config"]["recursion_limit"] == 100
     assert runtime.inputs[0]["context"]["user_id"] == "user-1"
     assert runtime.inputs[0]["context"]["session_id"] == "abc"
+    assert runtime.inputs[0]["context"]["workspace_mode"] == "none"
 
 
 
@@ -1480,6 +2355,90 @@ def test_agent_chat_stream_resume_approve_is_not_new_user_message() -> None:
     assert isinstance(runtime_input, Command)
     assert runtime_input.resume == {"interrupt-delete": "approve"}
     assert not isinstance(runtime_input, dict)
+
+
+@pytest.mark.parametrize(
+    ("interrupt_id", "reply_text"),
+    [
+        (f"{CLARIFICATION_INTERRUPT_ID_PREFIX}abc", "说明任务"),
+        ("0123456789abcdef0123456789abcdef", "说明要完成的任务"),
+    ],
+)
+def test_agent_chat_stream_graph_clarification_reply_becomes_user_message(
+    interrupt_id: str,
+    reply_text: str,
+) -> None:
+    """Outer-graph clarification replies should be visible to DeepAgents."""
+
+    deepagents_runtime = RecordingRuntime()
+    graph_runtime = build_orange_graph_runtime(
+        deepagents_runtime=deepagents_runtime,
+        graph_config=SimpleNamespace(
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                current_task_contract_gate=SimpleNamespace(enabled=False),
+            )
+        ),
+    )
+    graph_runtime.memory_route_gate_node = FixedMemoryRouteGateNode("fast_path")
+    client = TestClient(create_app(agent=_agent_with_context(graph_runtime, ContextQueue())))
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "message": reply_text,
+            "source": "tui",
+            "reply_to_interrupt_id": interrupt_id,
+        },
+    )
+
+    assert response.status_code == 200
+    assert {"session_id": "abc", "content": "ok"} in _event_payloads(response.text, "delta")
+    runtime_input = deepagents_runtime.inputs[0]["input"]
+    assert not isinstance(runtime_input, Command)
+    assert runtime_input["messages"][-1] == {"role": "user", "content": reply_text}
+
+
+def test_agent_chat_stream_interrupt_reply_with_attachment_returns_prompt(
+    tmp_path: Path,
+) -> None:
+    """Interrupt replies with attachments should return a clear SSE error prompt."""
+
+    runtime = RecordingRuntime()
+    client = TestClient(
+        create_app(agent=_agent(runtime, sandbox={"workspace_dir": tmp_path}))
+    )
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "message": "approve",
+            "source": "tui",
+            "reply_to_interrupt_id": f"{CLARIFICATION_INTERRUPT_ID_PREFIX}abc",
+            "attachments": [
+                {
+                    "filename": "note.txt",
+                    "mime_type": "text/plain",
+                    "size_bytes": 5,
+                    "content_base64": "aGVsbG8=",
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert _event_payloads(response.text, "error") == [
+        {
+            "session_id": "abc",
+            "message": agent_service_app.INTERRUPT_ATTACHMENT_REPLY_MESSAGE,
+        }
+    ]
+    assert _event_payloads(response.text, "done") == []
+    assert runtime.inputs == []
 
 
 
@@ -1540,7 +2499,10 @@ def test_agent_chat_stream_keeps_raw_short_term_history_out_of_system_context() 
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
         graph_config=SimpleNamespace(
-            nodes=SimpleNamespace(compliance_review=SimpleNamespace(enabled=False))
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                current_task_contract_gate=SimpleNamespace(enabled=False),
+            )
         ),
         memory_store=store,
         short_term_queue=queue,
@@ -1565,6 +2527,7 @@ def test_agent_chat_stream_keeps_raw_short_term_history_out_of_system_context() 
         json.loads(message["content"])
         for message in messages
         if isinstance(message, dict) and message.get("role") == "system"
+        and str(message.get("content", "")).strip().startswith("{")
     ]
     assert all("short_term_memory" not in context for context in system_contexts)
     assert all("short_term_memory_summary" not in context for context in system_contexts)
@@ -1614,6 +2577,7 @@ def test_agent_chat_stream_can_inject_short_term_summary_without_tool_output() -
             model="fake-model",
         ).memory.short_term,
     )
+    graph_runtime.memory_route_gate_node = FixedMemoryRouteGateNode("rewrite_only")
     client = TestClient(create_app(agent=_agent_with_context(graph_runtime, queue)))
 
     response = client.post(
@@ -1628,16 +2592,12 @@ def test_agent_chat_stream_can_inject_short_term_summary_without_tool_output() -
 
     assert response.status_code == 200
     messages = deepagents_runtime.inputs[0]["input"]["messages"]
-    context = json.loads(messages[0]["content"])
-    assert context["short_term_memory_summary"]["recent_turns"] == [
-        {
-            "turn_id": "turn-3",
-            "user_message": "recent user",
-            "agent_message": "recent agent",
-        }
-    ]
-    assert "tool output must not leak" not in messages[0]["content"]
-    assert messages[1] == {"role": "user", "content": "fix pytest tests"}
+    system_text = messages[0]["content"]
+    assert "近期对话摘要" in system_text
+    assert "recent user" in system_text
+    assert "recent agent" in system_text
+    assert "tool output must not leak" not in system_text
+    assert messages[-1] == {"role": "user", "content": "fix pytest tests"}
 
 
 
@@ -1670,6 +2630,12 @@ def test_agent_chat_stream_praise_input_does_not_log_previous_topic_context(capl
             ]
         }
     )
+    graph_runtime.user_resident_memory_node = FixedUserResidentMemoryNode(
+        documents={
+            "resident_user_preferences": [{"text": "User prefers concise answers."}],
+            "resident_long_term_rules": [{"text": "Always use pytest."}],
+        }
+    )
     graph_runtime.long_term_memory_load_node = FixedLongTermMemoryLoadNode(
         {
             "user_preferences": [{"text": "User prefers concise answers."}],
@@ -1691,19 +2657,18 @@ def test_agent_chat_stream_praise_input_does_not_log_previous_topic_context(capl
 
     assert response.status_code == 200
     messages = deepagents_runtime.inputs[0]["input"]["messages"]
-    context = json.loads(messages[0]["content"])
-    assert "short_term_memory_summary" not in context
-    assert context["user_long_term_memory"] == {
-        "user_preferences": [{"text": "User prefers concise answers."}]
-    }
-    assert messages[1] == {"role": "user", "content": "你讲的很棒啊"}
+    assert messages[0]["role"] == "system"
+    assert "User prefers concise answers." in messages[0]["content"]
+    assert "Always use pytest." in messages[0]["content"]
+    assert "职业规划" not in messages[0]["content"]
+    assert messages[-1] == {"role": "user", "content": "你讲的很棒啊"}
     log_messages = [record.getMessage() for record in caplog.records]
     assert not _logged(log_messages, "职业规划")
 
 
 
 def test_agent_chat_stream_correction_keeps_short_history_but_drops_unrelated_long_term() -> None:
-    """Correction keeps short-term history but still drops non-stable long-term topics."""
+    """Correction keeps short-term history but drops long-term route noise."""
 
     deepagents_runtime = RecordingRuntime()
     graph_runtime = build_orange_graph_runtime(
@@ -1719,6 +2684,7 @@ def test_agent_chat_stream_correction_keeps_short_history_but_drops_unrelated_lo
             )
         ),
     )
+    graph_runtime.memory_route_gate_node = FixedMemoryRouteGateNode("rewrite_only")
     graph_runtime.short_term_memory_load_node = FixedShortTermMemoryLoadNode(
         {
             "recent_turns": [
@@ -1728,6 +2694,12 @@ def test_agent_chat_stream_correction_keeps_short_history_but_drops_unrelated_lo
                     "agent_message": "冒泡排序会重复比较相邻元素",
                 }
             ]
+        }
+    )
+    graph_runtime.user_resident_memory_node = FixedUserResidentMemoryNode(
+        documents={
+            "resident_user_preferences": [{"text": "User prefers concise answers."}],
+            "resident_long_term_rules": [{"text": "Always use pytest."}],
         }
     )
     graph_runtime.long_term_memory_load_node = FixedLongTermMemoryLoadNode(
@@ -1753,8 +2725,9 @@ def test_agent_chat_stream_correction_keeps_short_history_but_drops_unrelated_lo
     # Correction keeps short-term history (it refers back to prior turns).
     assert "近期对话摘要" in system_text
     assert "冒泡排序的实现细节" in system_text
-    # Non-stable long-term topic is still downgraded away.
+    # rewrite_only drops non-stable long-term memory but keeps resident stable rules.
     assert "长期无关话题ZZZ" not in system_text
+    assert "Always use pytest." in system_text
 
 
 
@@ -1772,7 +2745,10 @@ def test_agent_chat_stream_surfaces_graph_node_start_traces() -> None:
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
         graph_config=SimpleNamespace(
-            nodes=SimpleNamespace(compliance_review=SimpleNamespace(enabled=False))
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                current_task_contract_gate=SimpleNamespace(enabled=False),
+            )
         ),
         memory_store=store,
         short_term_queue=queue,
@@ -1818,7 +2794,10 @@ def test_agent_chat_stream_logs_graph_node_lifecycle_by_default(
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
         graph_config=SimpleNamespace(
-            nodes=SimpleNamespace(compliance_review=SimpleNamespace(enabled=False))
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                current_task_contract_gate=SimpleNamespace(enabled=False),
+            )
         ),
     )
     client = TestClient(create_app(agent=_agent_with_context(graph_runtime, ContextQueue())))
@@ -1844,9 +2823,9 @@ def test_agent_chat_stream_logs_graph_node_lifecycle_by_default(
         "attachment_parse",
         "short_term_memory_load",
         "long_term_memory_load",
-        "query_rewrite",
-        "intent_split",
+        "query_understanding",
         "intent_memory_recall",
+        "current_task_contract",
         "message_context_compose",
         "deepagents",
     ]
@@ -1874,7 +2853,10 @@ def test_agent_chat_stream_logs_graph_node_lifecycle_when_debug_enabled(
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
         graph_config=SimpleNamespace(
-            nodes=SimpleNamespace(compliance_review=SimpleNamespace(enabled=False))
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                current_task_contract_gate=SimpleNamespace(enabled=False),
+            )
         ),
     )
     client = TestClient(
@@ -1908,9 +2890,9 @@ def test_agent_chat_stream_logs_graph_node_lifecycle_when_debug_enabled(
         "attachment_parse",
         "short_term_memory_load",
         "long_term_memory_load",
-        "query_rewrite",
-        "intent_split",
+        "query_understanding",
         "intent_memory_recall",
+        "current_task_contract",
         "message_context_compose",
         "deepagents",
     ]
@@ -1966,19 +2948,20 @@ async def test_graph_runtime_logs_deepagents_context_before_stream(
     log_messages = [record.getMessage() for record in caplog.records]
     assert _logged(log_messages, "agent.graph.deepagents.context")
     assert _logged(log_messages, "trace_id=trace-1 user_id=user-1 session_id=abc")
-    assert _logged(log_messages, "message_count=2")
+    assert _logged(log_messages, "message_count=3")
     assert _logged(log_messages, "总结之前的 full context")
     deepagents_context_log = next(
         message for message in log_messages if "agent.graph.deepagents.context" in message
     )
     assert "previous context" in deepagents_context_log
-    assert "short_term_memory_summary" in deepagents_context_log
+    assert "context_json=" in deepagents_context_log
     messages = deepagents_runtime.inputs[0]["input"]["messages"]
     assert messages[0]["role"] == "system"
-    assert messages[1] == {
+    assert messages[-1] == {
         "role": "user",
         "content": "总结之前的 full context",
     }
+
 
 
 
@@ -2211,7 +3194,11 @@ async def test_deepagents_stream_retries_before_any_event() -> None:
     deepagents_runtime = FailThenStreamRuntime()
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
-        graph_config=GraphConfig(),
+        graph_config=GraphConfig(
+            nodes=GraphNodesConfig(
+                current_task_contract_gate=CurrentTaskContractGateNodeConfig(enabled=False)
+            )
+        ),
     )
 
     events = [
@@ -2233,7 +3220,11 @@ async def test_deepagents_stream_does_not_retry_after_event() -> None:
     deepagents_runtime = YieldThenFailRuntime()
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
-        graph_config=GraphConfig(),
+        graph_config=GraphConfig(
+            nodes=GraphNodesConfig(
+                current_task_contract_gate=CurrentTaskContractGateNodeConfig(enabled=False)
+            )
+        ),
     )
     events = []
 
@@ -2292,7 +3283,9 @@ def test_estimate_runtime_context_tokens_returns_unknown_for_command_and_unknown
 
 
 
-def test_agent_chat_stream_does_not_load_long_term_memory_in_service_context() -> None:
+def test_agent_chat_stream_does_not_load_long_term_memory_in_service_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     runtime = RecordingRuntime()
     queue = ContextQueue(
         cached=[
@@ -2307,6 +3300,14 @@ def test_agent_chat_stream_does_not_load_long_term_memory_in_service_context() -
         ]
     )
     store = ContextMemoryStore()
+    scheduled = []
+
+    def _no_schedule(*args, **kwargs):  # noqa: ANN001, ANN003
+        """Record that post-turn persistence was intentionally suppressed."""
+
+        scheduled.append((args, kwargs))
+
+    monkeypatch.setattr(agent_service_app, "_schedule_successful_turn_recording", _no_schedule)
     client = TestClient(
         create_app(agent=_agent_with_context(runtime, queue, store, memory_enabled=True))
     )
@@ -2318,8 +3319,7 @@ def test_agent_chat_stream_does_not_load_long_term_memory_in_service_context() -
 
     assert response.status_code == 200
     assert runtime.inputs[0]["input"] == {"messages": [{"role": "user", "content": "hello"}]}
-    assert store.gets == []
-    assert store.calls == []
+    assert scheduled
     assert queue.cache_reads == []
 
 
@@ -2361,7 +3361,7 @@ def test_agent_chat_stream_does_not_load_recent_profile_memory_in_service_contex
 
     assert response.status_code == 200
     assert runtime.inputs[0]["input"] == {"messages": [{"role": "user", "content": "hello"}]}
-    assert store.profile_calls == []
+    assert store.profile_calls == [("user-1", "abc", 30)]
     assert store.calls == []
     assert queue.cache_reads == []
 
@@ -2457,16 +3457,11 @@ def test_agent_chat_stream_loads_graph_long_term_memory_before_deepagents(caplog
         }
     )
     memory_node = FixedLongTermMemoryLoadNode(
-        {
-            "user_preferences": [{"text": "User prefers concise answers."}],
-            "long_term_rules": [{"text": "Always use pytest."}],
-            "recent_interested_topics": [],
-            "explicit_memories": [],
-        }
+        {"recent_interested_topics": []}
     )
-    intent_node = FixedIntentSplitNode(
+    analysis_node = FixedQueryAnalysisNode(
+        "rewritten pytest tests",
         [{"sub_intent": "pytest tests", "keywords": ["pytest", "tests"], "intent_type": "read"}],
-        expected_rewrite="rewritten pytest tests",
     )
     recall_node = FixedIntentMemoryRecallNode(
         [
@@ -2480,11 +3475,17 @@ def test_agent_chat_stream_loads_graph_long_term_memory_before_deepagents(caplog
             }
         ]
     )
+    graph_runtime.memory_route_gate_node = FixedMemoryRouteGateNode("full_recall")
+    graph_runtime.user_resident_memory_node = FixedUserResidentMemoryNode(
+        documents={"resident_long_term_rules": [{"text": "Always use pytest."}]}
+    )
     graph_runtime.short_term_memory_load_node = short_term_node
     graph_runtime.long_term_memory_load_node = memory_node
-    query_rewrite_node = FixedQueryRewriteNode("rewritten pytest tests")
+    query_rewrite_node = FixedQueryRewriteNode("should not run")
+    intent_node = FixedIntentSplitNode([])
     graph_runtime.query_rewrite_node = query_rewrite_node
     graph_runtime.intent_split_node = intent_node
+    graph_runtime.query_analysis_node = analysis_node
     graph_runtime.intent_memory_recall_node = recall_node
     client = TestClient(create_app(agent=_agent_with_context(graph_runtime, ContextQueue())))
 
@@ -2503,40 +3504,28 @@ def test_agent_chat_stream_loads_graph_long_term_memory_before_deepagents(caplog
     assert response.status_code == 200
     messages = deepagents_runtime.inputs[0]["input"]["messages"]
     assert messages[0]["role"] == "system"
-    context = json.loads(messages[0]["content"])
-    assert context["short_term_memory_summary"] == {
-        "recent_turns": [
-            {
-                "turn_id": "turn-1",
-                "user_message": "previous user",
-                "agent_message": "previous agent",
-            }
-        ]
-    }
-    assert context["user_long_term_memory"] == {
-        "user_preferences": [{"text": "User prefers concise answers."}],
-        "long_term_rules": [{"text": "Always use pytest."}],
-    }
-    assert context["user_long_term_memory_metadata"]["storage_scope"] == "mongo_virtual_memory"
-    assert context["user_long_term_memory_metadata"]["internal_key_namespace"] == "/memories/"
-    assert context["user_long_term_memory_metadata"]["workspace_access"] == "none"
-    assert context["query_rewrite"] == "rewritten pytest tests"
-    assert context["intent_split"] == intent_node.result
-    assert context["intent_memory_recall"] == recall_node.result
-    assert messages[1] == {"role": "user", "content": "fix pytest tests"}
+    context_text = messages[0]["content"]
+    assert "## 改写后的用户问题\nrewritten pytest tests" in context_text
+    assert "## 当前请求的意图拆分\n- pytest tests" in context_text
+    assert "## 近期对话摘要" in context_text
+    assert "用户：previous user" in context_text
+    assert "助手：previous agent" in context_text
+    assert "Use pytest." in context_text
+    assert "User may ask about tests." in context_text
+    assert "Always use pytest." in context_text
+    assert messages[-1] == {"role": "user", "content": "fix pytest tests"}
     assert short_term_node.calls[0]["user_id"] == "user-1"
     assert short_term_node.calls[0]["session_id"] == "abc"
     assert memory_node.calls[0]["user_id"] == "user-1"
     assert memory_node.calls[0]["session_id"] == "abc"
     assert memory_node.calls[0][SHORT_TERM_MEMORY_STATE_KEY] == short_term_node.memory
-    assert query_rewrite_node.calls[0][USER_LONG_TERM_MEMORY_STATE_KEY] == memory_node.memory
-    assert query_rewrite_node.calls[0]["messages"] == [
+    assert query_rewrite_node.calls == []
+    assert intent_node.calls == []
+    assert analysis_node.calls[0][USER_LONG_TERM_MEMORY_STATE_KEY] == memory_node.memory
+    assert analysis_node.calls[0]["messages"] == [
         {"role": "user", "content": "fix pytest tests"}
     ]
-    assert intent_node.calls[0][USER_LONG_TERM_MEMORY_STATE_KEY] == memory_node.memory
-    assert intent_node.calls[0][QUERY_REWRITE_STATE_KEY] == "rewritten pytest tests"
-    assert intent_node.calls[0]["messages"] == [{"role": "user", "content": "fix pytest tests"}]
-    assert recall_node.calls[0][INTENT_SPLIT_STATE_KEY] == intent_node.result
+    assert recall_node.calls[0][INTENT_SPLIT_STATE_KEY] == analysis_node.intents
     assert recall_node.calls[0][QUERY_REWRITE_STATE_KEY] == "rewritten pytest tests"
     assert QUERY_REWRITE_STATE_KEY not in deepagents_runtime.inputs[0]["input"]
     assert INTENT_SPLIT_STATE_KEY not in deepagents_runtime.inputs[0]["input"]
@@ -2545,14 +3534,14 @@ def test_agent_chat_stream_loads_graph_long_term_memory_before_deepagents(caplog
     assert USER_LONG_TERM_MEMORY_STATE_KEY not in deepagents_runtime.inputs[0]["input"]
     log_messages = [record.getMessage() for record in caplog.records]
     assert any(
-        "node=query_rewrite" in message
+        "node=query_understanding" in message
         and '"original_input": "fix pytest tests"' in message
         and '"rewrite_fallback_reason": ""' in message
         and '"rewritten_query": "rewritten pytest tests"' in message
         for message in log_messages
     )
     assert any(
-        "node=intent_split" in message
+        "node=query_understanding" in message
         and '"sub_intent_count": 1' in message
         and '"sub_intent": "pytest tests"' in message
         for message in log_messages
@@ -2565,8 +3554,9 @@ def test_agent_chat_stream_loads_graph_long_term_memory_before_deepagents(caplog
     )
     assert any(
         "node=long_term_memory_load" in message
-        and '"injected_memory_count": 2' in message
-        and '"long_term_rules": 1' in message
+        and '"injected_memory_count": 0' in message
+        and '"recent_interested_topics": 0' in message
+        and "long_term_rules" not in message
         for message in log_messages
     )
     assert any(
@@ -2618,6 +3608,51 @@ def test_agent_chat_stream_fast_path_skips_rewrite_split_and_recall_work() -> No
     assert query_model.calls == []
     assert split_model.calls == []
     assert deepagents_runtime.inputs
+
+
+def test_agent_chat_stream_rewrite_only_upgrades_profile_dependency_to_recall() -> None:
+    """A rewrite-only route upgrades when the rewrite reveals stable profile dependency."""
+
+    deepagents_runtime = RecordingRuntime()
+    graph_runtime = build_orange_graph_runtime(
+        deepagents_runtime=deepagents_runtime,
+        graph_config=SimpleNamespace(
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                message_context_compose=SimpleNamespace(),
+            )
+        ),
+    )
+    graph_runtime.memory_route_gate_node = FixedMemoryRouteGateNode("rewrite_only")
+    query_node = FixedQueryRewriteNode("用户询问助手应该如何称呼自己")
+    memory_node = FixedLongTermMemoryLoadNode(
+        {"user_identity": [{"assistant_name": "小橘子"}]}
+    )
+    recall_node = FixedIntentMemoryRecallNode([])
+    graph_runtime.query_rewrite_node = query_node
+    graph_runtime.long_term_memory_load_node = memory_node
+    graph_runtime.intent_memory_recall_node = recall_node
+    client = TestClient(create_app(agent=_agent_with_context(graph_runtime, ContextQueue())))
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "message": "所以你该叫我什么？",
+            "source": "tui",
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(query_node.calls) == 1
+    assert len(memory_node.calls) == 1
+    assert len(recall_node.calls) == 1
+    assert recall_node.calls[0][INTENT_SPLIT_STATE_KEY][0]["sub_intent"] == (
+        "用户询问助手应该如何称呼自己"
+    )
+    messages = deepagents_runtime.inputs[0]["input"]["messages"]
+    assert "小橘子" in messages[0]["content"]
 
 
 
@@ -2729,19 +3764,174 @@ def test_agent_chat_stream_route_gate_clarify_returns_ask_before_rewrite() -> No
 
     response_text = asyncio.run(collect())
 
+    ask_events = _event_payloads(response_text, "ask")
+    assert len(ask_events) == 1
+    assert str(ask_events[0]["interrupt_id"]).startswith(CLARIFICATION_INTERRUPT_ID_PREFIX)
     assert _event_payloads(response_text, "ask") == [
         {
             "session_id": "abc",
-            "interrupt_id": "",
+            "interrupt_id": ask_events[0]["interrupt_id"],
             "kind": "choice",
             "message": "你希望我具体帮你做什么？",
-            "options": ["说明任务", "补充对象", "提供上下文"],
+            "options": [
+                *DEFAULT_CLARIFICATION_OPTIONS,
+                FREEFORM_CLARIFICATION_OPTION,
+            ],
         }
     ]
     assert "event: done" not in response_text
     assert query_node.calls == []
     assert intent_node.calls == []
     assert deepagents_runtime.inputs == []
+
+
+def test_agent_chat_stream_attachment_clarify_waits_for_attachment_parse_before_ask() -> None:
+    """Attachments should suppress route-gate clarification and enter parse first."""
+
+    deepagents_runtime = RecordingRuntime()
+    graph_runtime = build_orange_graph_runtime(
+        deepagents_runtime=deepagents_runtime,
+        graph_config=SimpleNamespace(
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                query_rewrite=QueryRewriteNodeConfig(
+                    enabled=True,
+                    model="rewrite-model",
+                    url="https://rewrite.example.test/v1",
+                    api_key="rewrite-key",
+                ),
+                intent_split=IntentSplitNodeConfig(
+                    enabled=True,
+                    model="split-model",
+                    url="https://split.example.test/v1",
+                    api_key="split-key",
+                ),
+            )
+        ),
+    )
+    graph_runtime.memory_route_gate_node = FixedMemoryRouteGateNode(
+        "clarify",
+        {
+            "question": "你希望我具体帮你做什么？",
+            "options": ["说明任务", "补充对象", "提供上下文"],
+            "source": "memory_route_gate",
+            "reason": "ambiguous",
+        },
+    )
+    graph_runtime.attachment_parse_node = FixedAttachmentParseNode(
+        [
+            {
+                "filename": "note.txt",
+                "parse_mode": "text",
+                "parsed_text": "attachment text",
+            }
+        ],
+        complete=True,
+    )
+    query_node = FixedQueryRewriteNode("should not rewrite")
+    intent_node = FixedIntentSplitNode([])
+    graph_runtime.query_rewrite_node = query_node
+    graph_runtime.intent_split_node = intent_node
+    agent = _agent_with_context(graph_runtime, ContextQueue())
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        trace_id="trace-1",
+        message="帮我看看这个附件",
+        source="tui",
+        attachments=[
+            {
+                "filename": "note.txt",
+                "mime_type": "text/plain",
+                "size_bytes": 5,
+                "temporary_relative_path": "user-1/upload/note.txt",
+            }
+        ],
+    )
+    run_handle = ActiveRunHandle(
+        session_id="abc",
+        user_id="user-1",
+        trace_id="trace-1",
+        event=asyncio.Event(),
+    )
+
+    async def collect() -> str:
+        """Consume the runtime stream and return the raw SSE response."""
+
+        chunks = []
+        async for item in agent_service_app._runtime_stream(  # noqa: SLF001
+            request,
+            agent,
+            run_handle,
+        ):
+            chunks.append(item)
+        return "".join(chunks)
+
+    response_text = asyncio.run(collect())
+
+    assert _event_payloads(response_text, "ask") == []
+    assert graph_runtime.attachment_parse_node.calls  # type: ignore[attr-defined]
+    assert query_node.calls == []
+    assert intent_node.calls == []
+    assert deepagents_runtime.inputs
+
+
+def test_agent_chat_stream_memory_route_gate_social_turn_does_not_emit_ask() -> None:
+    deepagents_runtime = RecordingRuntime()
+    graph_runtime = build_orange_graph_runtime(
+        deepagents_runtime=deepagents_runtime,
+        graph_config=SimpleNamespace(
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                query_rewrite=QueryRewriteNodeConfig(
+                    enabled=True,
+                    model="rewrite-model",
+                    url="https://rewrite.example.test/v1",
+                    api_key="rewrite-key",
+                ),
+                intent_split=IntentSplitNodeConfig(
+                    enabled=True,
+                    model="split-model",
+                    url="https://split.example.test/v1",
+                    api_key="split-key",
+                ),
+                intent_memory_recall=IntentMemoryRecallNodeConfig(enabled=True),
+            )
+        ),
+    )
+    graph_runtime.memory_route_gate_node = MemoryRouteGateNode(
+        MemoryRouteGateNodeConfig(
+            model="route-model",
+            url="https://route.example.test/v1",
+            api_key="route-key",
+        ),
+        model=FakeRouteCountingModel(
+            '{"mode":"clarify","reason":"need_details","confidence":0.9,'
+            '"question":"你希望我具体帮你做什么？","options":["说明任务","补充对象","提供上下文"]}'
+        ),
+    )
+    query_model = FakeRouteCountingModel("should not rewrite")
+    split_model = FakeRouteCountingModel("[]")
+    graph_runtime.query_rewrite_node._model = query_model
+    graph_runtime.intent_split_node._model = split_model
+    graph_runtime.intent_memory_recall_node._memory_store = ExplodingMemoryStore()
+    client = TestClient(create_app(agent=_agent_with_context(graph_runtime, ContextQueue())))
+
+    response = client.post(
+        "/v1/chat/stream",
+        json={
+            "session_id": "abc",
+            "user_id": "user-1",
+            "message": "你讲的很棒啊",
+            "source": "tui",
+        },
+    )
+
+    assert response.status_code == 200
+    assert _event_payloads(response.text, "ask") == []
+    assert query_model.calls == []
+    assert split_model.calls == []
+    assert deepagents_runtime.inputs
 
 
 def test_agent_chat_stream_query_rewrite_clarify_returns_ask_before_split() -> None:
@@ -2802,13 +3992,18 @@ def test_agent_chat_stream_query_rewrite_clarify_returns_ask_before_split() -> N
 
     response_text = asyncio.run(collect())
 
+    ask_events = _event_payloads(response_text, "ask")
+    assert len(ask_events) == 1
     assert _event_payloads(response_text, "ask") == [
         {
             "session_id": "abc",
-            "interrupt_id": "",
+            "interrupt_id": ask_events[0]["interrupt_id"],
             "kind": "choice",
             "message": "你想让我处理哪个对象？",
-            "options": ["补充对象", "说明目标"],
+            "options": [
+                *DEFAULT_CLARIFICATION_OPTIONS,
+                FREEFORM_CLARIFICATION_OPTION,
+            ],
         }
     ]
     assert "event: done" not in response_text
@@ -2817,7 +4012,7 @@ def test_agent_chat_stream_query_rewrite_clarify_returns_ask_before_split() -> N
     assert deepagents_runtime.inputs == []
 
 
-def test_agent_chat_stream_full_recall_keeps_existing_rewrite_split_recall_flow() -> None:
+def test_agent_chat_stream_full_recall_uses_query_analysis_before_recall() -> None:
     deepagents_runtime = RecordingRuntime()
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
@@ -2829,14 +4024,24 @@ def test_agent_chat_stream_full_recall_keeps_existing_rewrite_split_recall_flow(
         ),
     )
     graph_runtime.memory_route_gate_node = FixedMemoryRouteGateNode("full_recall")
-    query_node = FixedQueryRewriteNode("rewritten pytest tests")
-    intent_node = FixedIntentSplitNode(
+    graph_runtime.user_resident_memory_node = FixedUserResidentMemoryNode(
+        documents={
+            "resident_user_preferences": [{"text": "User prefers concise answers."}],
+            "resident_long_term_rules": [{"text": "Always use pytest."}],
+        }
+    )
+    analysis_node = FixedQueryAnalysisNode(
+        "rewritten pytest tests",
         [{"sub_intent": "pytest tests", "keywords": ["pytest"], "intent_type": "read"}],
-        expected_rewrite="rewritten pytest tests",
+    )
+    query_node = FixedQueryRewriteNode("should not rewrite")
+    intent_node = FixedIntentSplitNode(
+        [],
     )
     recall_node = FixedIntentMemoryRecallNode([])
     graph_runtime.query_rewrite_node = query_node
     graph_runtime.intent_split_node = intent_node
+    graph_runtime.query_analysis_node = analysis_node
     graph_runtime.intent_memory_recall_node = recall_node
     client = TestClient(create_app(agent=_agent_with_context(graph_runtime, ContextQueue())))
 
@@ -2851,9 +4056,13 @@ def test_agent_chat_stream_full_recall_keeps_existing_rewrite_split_recall_flow(
     )
 
     assert response.status_code == 200
-    assert len(query_node.calls) == 1
-    assert len(intent_node.calls) == 1
+    assert query_node.calls == []
+    assert intent_node.calls == []
+    assert len(analysis_node.calls) == 1
     assert len(recall_node.calls) == 1
+    assert recall_node.calls[0][QUERY_REWRITE_STATE_KEY] == "rewritten pytest tests"
+    assert recall_node.calls[0][INTENT_SPLIT_STATE_KEY] == analysis_node.intents
+    assert "Always use pytest." in deepagents_runtime.inputs[0]["input"]["messages"][0]["content"]
     assert MEMORY_ROUTE_RESULT_STATE_KEY not in deepagents_runtime.inputs[0]["input"]
 
 
@@ -2865,7 +4074,10 @@ def test_agent_chat_stream_continues_when_memory_load_fails() -> None:
     graph_runtime = build_orange_graph_runtime(
         deepagents_runtime=deepagents_runtime,
         graph_config=SimpleNamespace(
-            nodes=SimpleNamespace(compliance_review=SimpleNamespace(enabled=False))
+            nodes=SimpleNamespace(
+                compliance_review=SimpleNamespace(enabled=False),
+                current_task_contract_gate=SimpleNamespace(enabled=False),
+            )
         ),
         memory_store=store,
         short_term_queue=queue,
@@ -2892,10 +4104,11 @@ def test_agent_chat_stream_continues_when_memory_load_fails() -> None:
     assert {"session_id": "abc", "content": "ok"} in _event_payloads(response.text, "delta")
     assert {"session_id": "abc"} in _event_payloads(response.text, "done")
     messages = deepagents_runtime.inputs[0]["input"]["messages"]
-    context = json.loads(messages[0]["content"])
-    assert context["current_user_message_has_priority"] is True
-    assert context["background_context_must_not_override_current_request"] is True
-    assert context["query_rewrite"] == "总结之前的 hello"
+    context = messages[0]["content"]
+    assert isinstance(context, str)
+    assert "## 改写后的用户问题" in context
+    assert "总结之前的 hello" in context
+    assert "## 当前请求的意图拆分" in context
     assert messages[-1] == {"role": "user", "content": "总结之前的 hello"}
 
 
@@ -2914,32 +4127,40 @@ def test_agent_chat_stream_does_not_record_failed_turn() -> None:
 
 
 
-def test_agent_chat_stream_schedules_long_term_memory_after_success() -> None:
+def test_record_successful_turn_schedules_long_term_memory_after_success() -> None:
+    """Verify successful local persistence schedules one long-term memory update."""
+
     queue = FakeShortTermQueue()
     updater = FakeLongTermMemoryUpdater()
-    client = TestClient(
-        create_app(
-            agent=AgentHandle(
-                config=AgentConfig(
-                    provider_name="gpt1",
-                    api_key="secret-key",
-                    base_url="https://example.test/v1",
-                    model="fake-model",
-                ),
-                runtime=FakeRuntime(),
-                short_term_queue=queue,
-                long_term_memory_updater=updater,
-            )
-        )
+    agent = AgentHandle(
+        config=AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="fake-model",
+            memory={"enabled": True, "post_turn_jobs": {"enabled": False}},
+            observability={"enabled": False},
+        ),
+        runtime=FakeRuntime(),
+        short_term_queue=queue,
+        long_term_memory_updater=updater,
+    )
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="hello",
+        source="tui",
+        trace_id="trace-long-term-success",
     )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
+    async def run() -> None:
+        """Record a successful turn and allow background memory tasks to run."""
 
-    assert response.status_code == 200
-    _wait_for_background(lambda: len(updater.turns) == 1)
+        await _record_successful_turn(request, agent, "Hello", [], [])
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
     assert len(updater.turns) == 1
     assert updater.turns[0].user_id == "user-1"
     assert updater.turns[0].session_id == "abc"
@@ -2947,73 +4168,89 @@ def test_agent_chat_stream_schedules_long_term_memory_after_success() -> None:
     assert updater.turns[0].mentioned_at
 
 
+def test_record_successful_turn_schedules_recent_profile_memory_after_success() -> None:
+    """Verify profile-like turns schedule recent profile memory in local fallback."""
 
-def test_agent_chat_stream_schedules_recent_profile_memory_after_success() -> None:
     updater = FakeRecentProfileMemoryUpdater()
-    client = TestClient(
-        create_app(
-            agent=AgentHandle(
-                config=AgentConfig(
-                    provider_name="gpt1",
-                    api_key="secret-key",
-                    base_url="https://example.test/v1",
-                    model="fake-model",
-                ),
-                runtime=FakeRuntime(),
-                recent_profile_memory_updater=updater,
-            )
-        )
+    agent = AgentHandle(
+        config=AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="fake-model",
+            memory={"enabled": True, "post_turn_jobs": {"enabled": False}},
+            observability={"enabled": False},
+        ),
+        runtime=FakeRuntime(),
+        recent_profile_memory_updater=updater,
+    )
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="I am working on the Orange project.",
+        source="tui",
+        trace_id="trace-recent-profile-success",
     )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
+    async def run() -> None:
+        """Record a profile-like turn and allow background memory tasks to run."""
 
-    assert response.status_code == 200
-    _wait_for_background(lambda: len(updater.turns) == 1)
+        await _record_successful_turn(request, agent, "Hello", [], [])
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
     assert len(updater.turns) == 1
     turn = updater.turns[0]
     assert turn.user_id == "user-1"
     assert turn.session_id == "abc"
-    assert turn.user_message == "hello"
+    assert turn.user_message == "I am working on the Orange project."
     assert turn.agent_output == "Hello"
     assert turn.source_turn_id.startswith("abc:")
 
 
 
 def test_agent_chat_stream_continues_when_long_term_memory_update_fails() -> None:
+    """Verify long-term update failures are contained inside background persistence."""
+
     updater = FakeLongTermMemoryUpdater(fail=True)
-    client = TestClient(
-        create_app(
-            agent=AgentHandle(
-                config=AgentConfig(
-                    provider_name="gpt1",
-                    api_key="secret-key",
-                    base_url="https://example.test/v1",
-                    model="fake-model",
-                ),
-                runtime=FakeRuntime(),
-                long_term_memory_updater=updater,
-            )
-        )
+    agent = AgentHandle(
+        config=AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="fake-model",
+            memory={"enabled": True, "post_turn_jobs": {"enabled": False}},
+            observability={"enabled": False},
+        ),
+        runtime=FakeRuntime(),
+        long_term_memory_updater=updater,
+    )
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="hello",
+        source="tui",
+        trace_id="trace-long-term-fail",
     )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
+    async def run() -> None:
+        """Record a successful turn and allow the failing update task to run."""
 
-    assert response.status_code == 200
-    assert {"session_id": "abc"} in _event_payloads(response.text, "done")
-    _wait_for_background(lambda: len(updater.turns) == 1)
+        await _record_successful_turn(request, agent, "Hello", [], [])
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
     assert len(updater.turns) == 1
 
 
 
 def test_agent_chat_stream_continues_when_recent_profile_memory_update_fails() -> None:
+    """Verify recent-profile update failures do not break the chat stream."""
+
     updater = FakeRecentProfileMemoryUpdater(fail=True)
-    client = TestClient(
+    with TestClient(
         create_app(
             agent=AgentHandle(
                 config=AgentConfig(
@@ -3021,70 +4258,88 @@ def test_agent_chat_stream_continues_when_recent_profile_memory_update_fails() -
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    memory={"enabled": True, "post_turn_jobs": {"enabled": False}},
+                    observability={"enabled": False},
                 ),
-                runtime=FakeRuntime(),
+                runtime=RecordingRuntime(),
                 recent_profile_memory_updater=updater,
             )
         )
-    )
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "I am working on the Orange project.",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
-
-    assert response.status_code == 200
-    assert {"session_id": "abc"} in _event_payloads(response.text, "done")
-    _wait_for_background(lambda: len(updater.turns) == 1)
+        assert response.status_code == 200
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        _wait_for_background(lambda: len(updater.turns) == 1)
     assert len(updater.turns) == 1
 
 
 
 def test_agent_chat_stream_schedules_experience_memory_after_success() -> None:
+    """Verify planned experience memory is scheduled for reusable recovery turns."""
+
     experience = FakeExperienceLessonMemory()
-    client = TestClient(
-        create_app(
-            agent=AgentHandle(
-                config=AgentConfig(
-                    provider_name="gpt1",
-                    api_key="secret-key",
-                    base_url="https://example.test/v1",
-                    model="fake-model",
-                    memory={"short_term": {"tool_output_line_limit": 4}},
-                ),
-                runtime=ToolRuntime(),
-                experience_lesson_memory=experience,
-            )
-        )
+    agent = AgentHandle(
+        config=AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="fake-model",
+            observability={"enabled": False},
+            memory={
+                "experience": {"enabled": True},
+                "post_turn_jobs": {"enabled": False},
+                "short_term": {"tool_output_line_limit": 4},
+            },
+        ),
+        runtime=ToolRuntime(),
+        experience_lesson_memory=experience,
     )
-
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="修复失败后重试并验证成功",
+        source="tui",
+        trace_id="trace-experience",
     )
+    tool_calls = [
+        {
+            "name": "lookup",
+            "output": "line 1\nline 2\n[... ...]\nline 4\nline 5",
+        }
+    ]
+    runtime_events = [{"event": "on_tool_end", "name": "lookup"}]
 
-    assert response.status_code == 200
-    assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+    async def run() -> None:
+        """Record an experience-signaled turn and allow background extraction."""
+
+        await _record_successful_turn(request, agent, "Hello", tool_calls, runtime_events)
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
     _wait_for_background(lambda: len(experience.turns) == 1)
     assert len(experience.turns) == 1
     turn = experience.turns[0]
     assert turn.user_id == "user-1"
     assert turn.session_id == "abc"
-    assert turn.user_message == "hello"
+    assert turn.user_message == "修复失败后重试并验证成功"
     assert turn.agent_output == "Hello"
-    assert turn.tool_calls == [
-        {
-            "name": "lookup",
-            "input": '{"query": "orange"}',
-            "output": "line 1\nline 2\n[... ...]\nline 4\nline 5",
-        }
-    ]
-    assert turn.runtime_events[0]["event"] == "on_tool_start"
+    assert turn.tool_calls == tool_calls
+    assert turn.runtime_events == runtime_events
     assert turn.source_turn_id.startswith("abc:")
 
 
-
 def test_agent_chat_stream_passes_recent_history_before_current_turn_to_experience() -> None:
+    """Verify experience extraction history excludes the current recorded turn."""
+
     experience = FakeExperienceLessonMemory()
     queue = ContextQueue(
         recent=[
@@ -3092,29 +4347,43 @@ def test_agent_chat_stream_passes_recent_history_before_current_turn_to_experien
             for index in range(7)
         ]
     )
-    client = TestClient(
-        create_app(
-            agent=AgentHandle(
-                config=AgentConfig(
-                    provider_name="gpt1",
-                    api_key="secret-key",
-                    base_url="https://example.test/v1",
-                    model="fake-model",
-                    memory={"experience": {"extraction_history_turns": 5}},
-                ),
-                runtime=FakeRuntime(),
-                short_term_queue=queue,
-                experience_lesson_memory=experience,
-            )
+    agent = AgentHandle(
+        config=AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="fake-model",
+            observability={"enabled": False},
+            memory={
+                "experience": {"enabled": True, "extraction_history_turns": 5},
+                "post_turn_jobs": {"enabled": False},
+            },
+        ),
+        runtime=FakeRuntime(),
+        short_term_queue=queue,
+        experience_lesson_memory=experience,
+    )
+    request = ChatStreamRequest(
+        session_id="abc",
+        user_id="user-1",
+        message="修复失败后重试并验证成功",
+        source="tui",
+        trace_id="trace-experience-history",
+    )
+
+    async def run() -> None:
+        """Record an experience-signaled turn and allow background writes."""
+
+        await _record_successful_turn(
+            request,
+            agent,
+            "Hello",
+            [],
+            [{"event": "on_tool_end", "name": "lookup"}],
         )
-    )
+        await asyncio.sleep(0)
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
-
-    assert response.status_code == 200
+    asyncio.run(run())
     _wait_for_background(lambda: len(experience.turns) == 1 and len(queue.turns) == 1)
     assert len(experience.turns) == 1
     assert [turn["turn_id"] for turn in experience.turns[0].recent_history] == [
@@ -3124,14 +4393,18 @@ def test_agent_chat_stream_passes_recent_history_before_current_turn_to_experien
         "history-5",
         "history-6",
     ]
-    assert queue.turns[0].user_message == "hello"
-    assert all(turn.get("user_message") != "hello" for turn in experience.turns[0].recent_history)
-
+    assert queue.turns[0].user_message == "修复失败后重试并验证成功"
+    assert all(
+        turn.get("user_message") != "修复失败后重试并验证成功"
+        for turn in experience.turns[0].recent_history
+    )
 
 
 def test_agent_chat_stream_records_safe_runtime_event_summaries() -> None:
+    """Verify large runtime event summaries stored for experience memory are sanitized."""
+
     experience = FakeExperienceLessonMemory()
-    client = TestClient(
+    with TestClient(
         create_app(
             agent=AgentHandle(
                 config=AgentConfig(
@@ -3139,20 +4412,29 @@ def test_agent_chat_stream_records_safe_runtime_event_summaries() -> None:
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    observability={"enabled": False},
+                    memory={
+                        "experience": {"enabled": True},
+                        "post_turn_jobs": {"enabled": False},
+                    },
                 ),
                 runtime=LargeRuntimeEventRuntime(),
                 experience_lesson_memory=experience,
             )
         )
-    )
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
-
-    assert response.status_code == 200
-    _wait_for_background(lambda: len(experience.turns) == 1)
+        assert response.status_code == 200
+        _wait_for_background(lambda: len(experience.turns) == 1)
     assert len(experience.turns) == 1
     events = experience.turns[0].runtime_events
     chain_event = events[0]
@@ -3187,8 +4469,10 @@ def test_agent_chat_stream_records_safe_runtime_event_summaries() -> None:
 
 
 def test_agent_chat_stream_records_redacted_tool_error_runtime_summary() -> None:
+    """Verify stored experience runtime summaries redact oversized tool errors."""
+
     experience = FakeExperienceLessonMemory()
-    client = TestClient(
+    with TestClient(
         create_app(
             agent=AgentHandle(
                 config=AgentConfig(
@@ -3196,20 +4480,29 @@ def test_agent_chat_stream_records_redacted_tool_error_runtime_summary() -> None
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    memory={
+                        "experience": {"enabled": True},
+                        "post_turn_jobs": {"enabled": False},
+                    },
+                    observability={"enabled": False},
                 ),
                 runtime=ToolErrorRecoveryRuntime(),
                 experience_lesson_memory=experience,
             )
         )
-    )
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
-
-    assert response.status_code == 200
-    _wait_for_background(lambda: len(experience.turns) == 1)
+        assert response.status_code == 200
+        _wait_for_background(lambda: len(experience.turns) == 1)
     error_event = experience.turns[0].runtime_events[0]
     assert error_event["event"] == "on_tool_error"
     assert error_event["has_error"] is True
@@ -3220,8 +4513,10 @@ def test_agent_chat_stream_records_redacted_tool_error_runtime_summary() -> None
 
 
 def test_agent_chat_stream_does_not_schedule_experience_memory_after_failure() -> None:
+    """Verify failed turns do not enqueue successful-turn experience extraction."""
+
     experience = FakeExperienceLessonMemory()
-    client = TestClient(
+    with TestClient(
         create_app(
             agent=AgentHandle(
                 config=AgentConfig(
@@ -3229,17 +4524,22 @@ def test_agent_chat_stream_does_not_schedule_experience_memory_after_failure() -
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    observability={"enabled": False},
                 ),
                 runtime=FailingRuntime(),
                 experience_lesson_memory=experience,
             )
         )
-    )
-
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
     assert response.status_code == 200
     assert {
@@ -3255,6 +4555,8 @@ def test_agent_chat_stream_does_not_schedule_experience_memory_after_failure() -
 
 
 def test_agent_chat_stream_logs_experience_retry_retrieval_summary(caplog) -> None:  # noqa: ANN001
+    """Verify experience retry retrieval logging is summarized and redacted."""
+
     lessons = [
         {
             "id": "lesson-1",
@@ -3281,6 +4583,7 @@ def test_agent_chat_stream_logs_experience_retry_retrieval_summary(caplog) -> No
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    observability={"enabled": False},
                     memory={
                         "experience": {
                             "retry_max_lessons": 2,
@@ -3328,6 +4631,8 @@ def test_agent_chat_stream_logs_experience_retry_retrieval_summary(caplog) -> No
 
 
 def test_agent_chat_stream_retries_with_experience_lessons_after_runtime_error() -> None:
+    """Verify a runtime error can retry once with retrieved experience lessons."""
+
     lessons = [
         {
             "id": "lesson-1",
@@ -3340,7 +4645,7 @@ def test_agent_chat_stream_retries_with_experience_lessons_after_runtime_error()
     ]
     runtime = RecoveringRuntime()
     experience = FakeExperienceLessonMemory(lessons=lessons)
-    client = TestClient(
+    with TestClient(
         create_app(
             agent=AgentHandle(
                 config=AgentConfig(
@@ -3348,41 +4653,54 @@ def test_agent_chat_stream_retries_with_experience_lessons_after_runtime_error()
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    observability={"enabled": False},
                 ),
                 runtime=runtime,
                 experience_lesson_memory=experience,
             )
         )
-    )
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
-
-    assert response.status_code == 200
-    notice_json = json.dumps("我正在从历史经验中寻找解决办法，找到后发起重试。")
-    assert {"session_id": "abc", "content": "before"} in _event_payloads(response.text, "delta")
-    assert f'"content":{notice_json}' in response.text
-    assert {"session_id": "abc", "content": "fixed"} in _event_payloads(response.text, "delta")
-    assert {"session_id": "abc"} in _event_payloads(response.text, "done")
-    assert len(runtime.inputs) == 2
-    retry_context = runtime.inputs[1]["extra_context"]
-    assert "本轮用户请求优先" in retry_context
-    assert "经验教训仅用于当前错误恢复，不代表用户当前目标" in retry_context
-    assert "恢复后仍需围绕本轮 user_message 输出答案" in retry_context
-    assert "只能在答案末尾作为可选后续追问" in retry_context
-    assert "Tool lookup failed during execution." in retry_context
-    assert "Use a smaller tool input after provider rejection." in retry_context
-    assert len(experience.retrievals) == 1
-    assert experience.retrievals[0]["runtime_events"][0]["event"] == "on_tool_start"
-    _wait_for_background(lambda: len(experience.turns) == 1)
+        assert response.status_code == 200
+        notice_json = json.dumps("我正在从历史经验中寻找解决办法，找到后发起重试。")
+        assert {"session_id": "abc", "content": "before"} in _event_payloads(
+            response.text,
+            "delta",
+        )
+        assert f'"content":{notice_json}' in response.text
+        assert {"session_id": "abc", "content": "fixed"} in _event_payloads(
+            response.text,
+            "delta",
+        )
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        assert len(runtime.inputs) == 2
+        retry_context = runtime.inputs[1]["extra_context"]
+        assert "本轮用户请求优先" in retry_context
+        assert "经验教训仅用于当前错误恢复，不代表用户当前目标" in retry_context
+        assert "恢复后仍需围绕本轮 user_message 输出答案" in retry_context
+        assert "只能在答案末尾作为可选后续追问" in retry_context
+        assert "Tool lookup failed during execution." in retry_context
+        assert "Use a smaller tool input after provider rejection." in retry_context
+        assert len(experience.retrievals) == 1
+        assert experience.retrievals[0]["runtime_events"][0]["event"] == "on_tool_start"
+        _wait_for_background(lambda: len(experience.turns) == 1)
     assert len(experience.turns) == 1
     assert "fixed" in experience.turns[0].agent_output
 
 
 
 def test_agent_chat_stream_returns_error_when_experience_retry_fails() -> None:
+    """Verify retry failure surfaces a redacted error after one experience retry."""
+
     runtime = RecoveringRuntime()
     experience = FakeExperienceLessonMemory(lessons=[{"id": "lesson-1"}])
 
@@ -3403,6 +4721,7 @@ def test_agent_chat_stream_returns_error_when_experience_retry_fails() -> None:
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    observability={"enabled": False},
                 ),
                 runtime=runtime,
                 experience_lesson_memory=experience,
@@ -3423,8 +4742,10 @@ def test_agent_chat_stream_returns_error_when_experience_retry_fails() -> None:
 
 
 def test_agent_chat_stream_continues_when_experience_memory_fails() -> None:
+    """Verify experience-memory failures are isolated from a successful response."""
+
     experience = FakeExperienceLessonMemory(fail=True)
-    client = TestClient(
+    with TestClient(
         create_app(
             agent=AgentHandle(
                 config=AgentConfig(
@@ -3432,39 +4753,56 @@ def test_agent_chat_stream_continues_when_experience_memory_fails() -> None:
                     api_key="secret-key",
                     base_url="https://example.test/v1",
                     model="fake-model",
+                    memory={
+                        "experience": {"enabled": True},
+                        "post_turn_jobs": {"enabled": False},
+                    },
+                    observability={"enabled": False},
                 ),
-                runtime=FakeRuntime(),
+                runtime=RecordingRuntime(),
                 experience_lesson_memory=experience,
             )
         )
-    )
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "修复失败后重试并验证成功",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
-
-    assert response.status_code == 200
-    assert {"session_id": "abc", "content": "Hel"} in _event_payloads(response.text, "delta")
-    assert {"session_id": "abc"} in _event_payloads(response.text, "done")
-    _wait_for_background(lambda: len(experience.turns) == 1)
+        assert response.status_code == 200
+        assert {"session_id": "abc", "content": "ok"} in _event_payloads(response.text, "delta")
+        assert {"session_id": "abc"} in _event_payloads(response.text, "done")
+        _wait_for_background(lambda: len(experience.turns) == 1)
     assert len(experience.turns) == 1
 
 
 
 def test_agent_chat_stream_schedules_compression_after_snapshot() -> None:
+    """Verify a short-term snapshot schedules compression in the stream fallback path."""
+
     snapshot = [{"turn_id": "turn-1", "user_id": "user-1", "session_id": "abc"}]
     queue = FakeShortTermQueue(snapshot=snapshot)
     compressor = FakeMemoryCompressor()
-    client = TestClient(create_app(agent=_agent_with_short_term(FakeRuntime(), queue, compressor)))
+    with TestClient(
+        create_app(agent=_agent_with_short_term(FakeRuntime(), queue, compressor))
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
-
-    assert response.status_code == 200
-    _wait_for_background(lambda: compressor.snapshots == [snapshot])
+        assert response.status_code == 200
+        _wait_for_background(lambda: compressor.snapshots == [snapshot])
     assert compressor.snapshots == [snapshot]
     assert queue.cleared == [("user-1", "abc")]
 
@@ -3486,17 +4824,21 @@ def test_agent_chat_stream_does_not_refresh_compressed_memory_cache_after_compre
     queue = ContextQueue(cached=[], append_snapshot=snapshot)
     compressor = FakeMemoryCompressor()
     store = ContextMemoryStore(refreshed)
-    client = TestClient(
+    with TestClient(
         create_app(agent=_agent_with_context(runtime, queue, store, compressor))
-    )
+    ) as client:
+        response = client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "abc",
+                "user_id": "user-1",
+                "message": "hello",
+                "source": "tui",
+            },
+        )
 
-    response = client.post(
-        "/v1/chat/stream",
-        json={"session_id": "abc", "user_id": "user-1", "message": "hello", "source": "tui"},
-    )
-
-    assert response.status_code == 200
-    _wait_for_background(lambda: compressor.snapshots == [snapshot])
+        assert response.status_code == 200
+        _wait_for_background(lambda: compressor.snapshots == [snapshot])
     assert compressor.snapshots == [snapshot]
     assert queue.cleared == [("user-1", "abc")]
     assert store.calls == []

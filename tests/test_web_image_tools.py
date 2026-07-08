@@ -197,3 +197,9 @@ def test_append_web_image_tools_registers_nothing_when_disabled() -> None:
     tools: list = []
     _append_web_image_tools(tools, WebImageReaderConfig(enabled=False))
     assert tools == []
+
+
+def test_web_image_reader_config_defaults_timeout_to_180_seconds() -> None:
+    """Verify the web image reader uses the documented 180s default timeout."""
+
+    assert WebImageReaderConfig().fetch_timeout_seconds == 180.0

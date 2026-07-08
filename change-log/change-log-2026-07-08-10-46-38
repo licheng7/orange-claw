@@ -1,0 +1,7 @@
+本次变更：
+
+1. 检查 TUI 的 progress/thinking 渲染链路，确认 Textual TUI 在首个最终回复片段到达后仍可能短暂保留进度行。
+2. 调整 Textual TUI：`chat.delta` 到达时立即移除当前 thinking/progress 行，使最终回复可见后进度提示消失。
+3. 增加对已开始输出最终回复的 trace/reasoning 事件过滤，避免乱序到达的进度事件把 progress 重新显示出来。
+4. 保留纯终端 REPL 的历史行输出行为不变，因为该模式没有可更新/可删除的 UI 行。
+5. 更新 TUI 测试，覆盖最终回复开始前后 progress 清理、后续进度事件不恢复，以及原有完成/错误/取消路径仍能清理进度行。

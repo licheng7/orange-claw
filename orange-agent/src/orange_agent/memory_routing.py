@@ -9,6 +9,7 @@ from typing import Any
 
 from orange_agent.config import AgentConfig
 from orange_agent.long_term_memory import USER_PREFERENCES_KEY, load_long_term_memory_documents
+from orange_agent.memory_intents import detect_memory_intent
 from orange_agent.recent_profile_memory import load_recent_profile_items
 
 _PREFERENCE_MARKERS = (
@@ -201,6 +202,7 @@ async def build_memory_write_plan(
 def _build_memory_write_plan(context: MemoryRoutingContext) -> MemoryWritePlan:
     """Classify one turn into the memory systems that should receive it."""
 
+    memory_intent = detect_memory_intent(context.user_message)
     combined_text = " ".join(
         part.strip()
         for part in (context.user_message, context.agent_output)
@@ -211,7 +213,10 @@ def _build_memory_write_plan(context: MemoryRoutingContext) -> MemoryWritePlan:
     preference_signal = bool(preference_key or _contains_marker(combined_text, _PREFERENCE_MARKERS))
     profile_signal = bool(profile_key or _contains_marker(combined_text, _RECENT_PROFILE_MARKERS))
     experience_signal = _experience_signal(context)
-    stable_preference = _is_stable_preference(context, preference_key, combined_text)
+    stable_preference = (
+        memory_intent.matched
+        or _is_stable_preference(context, preference_key, combined_text)
+    )
     preference_targets_profile = bool(
         preference_signal
         and profile_signal
@@ -219,15 +224,21 @@ def _build_memory_write_plan(context: MemoryRoutingContext) -> MemoryWritePlan:
         and profile_key
         and preference_key == profile_key
     )
-    write_user_preferences = preference_signal and stable_preference
-    write_recent_profile = profile_signal and (not preference_targets_profile or not stable_preference)
+    write_user_preferences = (preference_signal or memory_intent.matched) and stable_preference
+    write_recent_profile = profile_signal and (
+        not preference_targets_profile or not stable_preference
+    )
     if preference_signal and not stable_preference:
         write_recent_profile = True
     if preference_targets_profile and stable_preference:
         write_recent_profile = False
     reasons: list[str] = []
     if write_user_preferences:
-        reasons.append("user_preferences")
+        reasons.append(
+            memory_intent.intent_type
+            if memory_intent.matched
+            else "user_preferences"
+        )
     if write_recent_profile:
         reasons.append("recent_profile")
     if experience_signal:
@@ -253,7 +264,11 @@ def _experience_signal(context: MemoryRoutingContext) -> bool:
                 for event in context.runtime_events
                 if isinstance(event, dict)
             ),
-            " ".join(str(item.get("user_message", "")) for item in context.recent_history if isinstance(item, dict)),
+            " ".join(
+                str(item.get("user_message", ""))
+                for item in context.recent_history
+                if isinstance(item, dict)
+            ),
         )
         if part.strip()
     )
@@ -283,9 +298,13 @@ def _preference_topic_key(text: str) -> str:
             r"(?i)\bprefer(?:s|red|ring)?\b\s*(.*)",
             r"(?i)\bdefault(?:s)?\b\s*(.*)",
             r"(?i)\buse(?:s|d)?\b\s*(.*)",
+            r"(?i)\bcall\s+me\s+(.*)",
+            r"(?i)\bcall\s+(?:yourself|you)\s+(.*)",
             r"喜欢\s*(.*)",
             r"更喜欢\s*(.*)",
             r"偏好\s*(.*)",
+            r"以后(?:你|助手)?(?:就)?叫\s*(.*)",
+            r"(?:以后|从现在起|今后)?(?:叫|称呼)我\s*(.*)",
             r"以后(?:用|使用|回答|保持)\s*(.*)",
             r"从现在起\s*(.*)",
             r"改成\s*(.*)",
@@ -367,7 +386,23 @@ def _is_stable_preference(
 
     if not preference_key:
         return False
-    if _contains_marker(text, (r"(?i)\balways\b", r"(?i)\bfrom now on\b", r"(?i)\bgoing forward\b", r"(?i)\bdefault\b", r"(?i)\bremember\b", r"(?i)\bkeep\b", r"(?i)\buse\b.*\balways\b", r"以后", r"从现在起", r"一直", r"默认", r"记住")):
+    if _contains_marker(
+        text,
+        (
+            r"(?i)\balways\b",
+            r"(?i)\bfrom now on\b",
+            r"(?i)\bgoing forward\b",
+            r"(?i)\bdefault\b",
+            r"(?i)\bremember\b",
+            r"(?i)\bkeep\b",
+            r"(?i)\buse\b.*\balways\b",
+            r"以后",
+            r"从现在起",
+            r"一直",
+            r"默认",
+            r"记住",
+        ),
+    ):
         return True
     existing_keys = {
         _entry_topic_key(entry)
@@ -406,8 +441,16 @@ def _has_reusable_success_pattern(context: MemoryRoutingContext) -> bool:
         for part in (
             context.user_message,
             context.agent_output,
-            " ".join(str(event.get("event", "")) + " " + str(event.get("name", "")) for event in context.runtime_events if isinstance(event, dict)),
-            " ".join(str(item.get("user_message", "")) for item in context.recent_history if isinstance(item, dict)),
+            " ".join(
+                str(event.get("event", "")) + " " + str(event.get("name", ""))
+                for event in context.runtime_events
+                if isinstance(event, dict)
+            ),
+            " ".join(
+                str(item.get("user_message", ""))
+                for item in context.recent_history
+                if isinstance(item, dict)
+            ),
         )
         if part.strip()
     )

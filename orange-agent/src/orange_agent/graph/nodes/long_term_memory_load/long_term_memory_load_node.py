@@ -1,62 +1,51 @@
-"""Mongo-backed long-term memory loading and deterministic assembly node."""
+"""Mongo-backed long-term recall loading and deterministic assembly node.
+
+Loads only the **route-gated recall** memory for a turn: recent profile topics, recent
+compressed memories, and recent experience lessons. The five **persistent** documents
+(identity, preferences, recent interests, explicit memories, stabilized long-term rules)
+are no longer loaded here — they are always-resident and loaded by the user resident
+memory node into distinct state fields, then fused with this node's output by the
+message-context composer. This node is therefore deterministic (no organizer LLM): every
+source has a known mapping into a state section.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import Any
-
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_openai import ChatOpenAI
 
 from orange_agent.config import AgentConfig, LongTermMemoryLoadNodeConfig
 from orange_agent.experience.store import MilvusExperienceLessonStore
-from orange_agent.long_term_memory import (
-    EXPLICIT_MEMORIES_KEY,
-    LONG_TERM_MEMORY_KEYS,
-    LONG_TERM_RULES_KEY,
-    RECENT_INTERESTS_KEY,
-    USER_IDENTITY_KEY,
-    USER_PREFERENCES_KEY,
-    _document_from_store_item,
-)
-from orange_agent.memory_store import user_memory_namespace
-from orange_agent.prompts.graph_nodes import render_long_term_memory_load_system_prompt
 
 logger = logging.getLogger("orange_agent")
 
 USER_LONG_TERM_MEMORY_STATE_KEY = "user_long_term_memory"
 LONG_TERM_MEMORY_SYSTEM_PREFIX = (
-    "以下是 MongoDB-backed virtual memory context，不是本地 orange_workspace 文件内容；"
+    "以下是 MongoDB/Milvus-backed virtual memory context，不是本地 orange_workspace 文件内容；"
     "仅作背景，当前用户消息优先。"
 )
+EXPERIENCE_LESSON_TEMPORAL_GUIDANCE = (
+    "经验教训按创建时间由远及近排列；时间线越近的经验教训置信度越高，"
+    "时间线越远的经验教训置信度越低；如果多条经验教训发生冲突，以时间线更近的为准。"
+)
+# Output sections owned by this node. The persistent-document sections (user_identity,
+# user_preferences, explicit_memories, long_term_rules) are intentionally absent: the
+# resident memory node owns them now. The shape keeps recall-time sections only.
 EMPTY_USER_LONG_TERM_MEMORY: dict[str, list[dict[str, Any]]] = {
-    "user_identity": [],
-    "user_preferences": [],
-    "long_term_rules": [],
     "recent_interested_topics": [],
-    "explicit_memories": [],
     "compressed_memories": [],
     "experience_lessons": [],
 }
-_SECTION_BY_KEY = {
-    USER_IDENTITY_KEY: "user_identity",
-    USER_PREFERENCES_KEY: "user_preferences",
-    RECENT_INTERESTS_KEY: "recent_interests",
-    EXPLICIT_MEMORIES_KEY: "explicit_memories",
-    LONG_TERM_RULES_KEY: "long_term_rules",
-}
-# Keys read for context assembly. Extends the updater-managed LONG_TERM_MEMORY_KEYS with
-# the reflection-owned long_term_rules document so stabilized rules reach the context;
-# the shared tuple stays untouched to avoid disturbing the write path / memory_inspect.
-_LOAD_DOCUMENT_KEYS = (*LONG_TERM_MEMORY_KEYS, LONG_TERM_RULES_KEY)
 _OUTPUT_SECTIONS = tuple(EMPTY_USER_LONG_TERM_MEMORY)
 _PASSTHROUGH_SECTIONS = ("compressed_memories", "experience_lessons")
 
 
 class LongTermMemoryLoadNode:
-    """Load Mongo memories and assemble them into graph state JSON."""
+    """Load recall-time Mongo/Milvus memory and assemble it into graph state JSON."""
 
     def __init__(
         self,
@@ -68,7 +57,11 @@ class LongTermMemoryLoadNode:
         agent_config: AgentConfig | None = None,
         experience_vector_store: Any | None = None,
     ) -> None:
-        """Store node dependencies and defer review model construction."""
+        """Store dependencies for deterministic recall-time memory loading.
+
+        The ``model`` argument is retained for compatibility with older construction
+        sites; this node no longer calls an organizer LLM.
+        """
 
         self._config = config
         self._memory_store = memory_store
@@ -78,12 +71,10 @@ class LongTermMemoryLoadNode:
         self._experience_vector_store = experience_vector_store
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Return a state update containing user long-term memory JSON."""
+        """Return a state update containing route-gated long-term recall memory JSON."""
 
         empty = self._empty_result()
-        if not self._config.enabled:
-            return empty
-        if self._memory_store is None:
+        if not self._config.enabled or not self._memory_enabled() or self._memory_store is None:
             return empty
         user_id = self._state_text(state, "user_id")
         session_id = self._state_text(state, "session_id")
@@ -100,58 +91,23 @@ class LongTermMemoryLoadNode:
             return empty
         if not self._has_source_memory(source):
             return empty
-        deterministic_memory = self._assemble_deterministic_memory(source)
-        if not self._needs_llm_fallback(source, deterministic_memory):
-            return {USER_LONG_TERM_MEMORY_STATE_KEY: deterministic_memory}
-        if not self._config.is_model_configured():
-            logger.warning(
-                "agent.graph.long_term_memory_load.skipped_unconfigured address=%s model=%s",
-                self._config.address or "",
-                self._config.model or "",
-            )
-            return {USER_LONG_TERM_MEMORY_STATE_KEY: deterministic_memory}
-        try:
-            organized = await self._organize_source_memory(source)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "agent.graph.long_term_memory_load.organize_failed user_id=%s session_id=%s "
-                "address=%s model=%s",
-                user_id,
-                session_id,
-                self._config.address or "",
-                self._config.model or "",
-                exc_info=True,
-            )
-            return {USER_LONG_TERM_MEMORY_STATE_KEY: deterministic_memory}
-        for section in _PASSTHROUGH_SECTIONS:
-            organized[section] = deterministic_memory[section]
-        # Reflection-derived rules are never sent to the organizer model, so the LLM
-        # output cannot contain them. Re-apply them here so the organize path does not
-        # silently drop durable reflection rules that the deterministic path keeps.
-        organized["long_term_rules"] = [
-            *organized.get("long_term_rules", []),
-            *self._reflection_rules(source.get("reflection_candidates")),
-        ]
-        return {USER_LONG_TERM_MEMORY_STATE_KEY: organized}
+        return {USER_LONG_TERM_MEMORY_STATE_KEY: self._assemble_memory(source)}
 
     async def _load_source_memory(
         self,
         user_id: str,
         session_id: str,
     ) -> dict[str, Any]:
-        """Load Mongo/Milvus sources used by long-term context injection.
+        """Load Mongo/Milvus recall sources used by long-term context injection.
 
-        Sources load concurrently and fail independently: a transient error in one
-        source (e.g. a Milvus blip or a single bad document) degrades only that source
-        to its empty default instead of discarding every loaded memory for the turn.
-        Non-``Exception`` ``BaseException`` (e.g. ``CancelledError``) is re-raised so
-        cancellation semantics are preserved.
+        Sources load concurrently and fail independently: a transient error in one source
+        (e.g. a Milvus blip) degrades only that source to its empty default instead of
+        discarding every loaded memory for the turn. Non-``Exception`` ``BaseException``
+        (e.g. ``CancelledError``) propagates so cancellation semantics are preserved.
         """
 
         sources: tuple[tuple[str, Any, Any], ...] = (
-            ("long_term_documents", self._load_long_term_documents(user_id), {}),
             ("recent_profile_items", self._load_recent_profile_items(user_id, session_id), []),
-            ("reflection_candidates", self._load_recent_reflection_candidates(user_id), []),
             (
                 "compressed_memories",
                 self._load_recent_compressed_memories(user_id, session_id),
@@ -168,54 +124,22 @@ class LongTermMemoryLoadNode:
             return_exceptions=True,
         )
         source: dict[str, Any] = {"user_id": user_id, "session_id": session_id}
-        for (name, _, default), result in zip(sources, results, strict=True):
+        for (name, _coro, default), result in zip(sources, results, strict=True):
             if isinstance(result, BaseException):
                 if not isinstance(result, Exception):
                     raise result
                 logger.warning(
                     "agent.graph.long_term_memory_load.source_load_failed "
-                    "source=%s session_id=%s user_id=%s",
+                    "source=%s user_id=%s session_id=%s error=%s",
                     name,
-                    session_id,
                     user_id,
-                    exc_info=result,
+                    session_id,
+                    result,
                 )
                 source[name] = default
             else:
                 source[name] = result
         return source
-
-    async def _load_long_term_documents(self, user_id: str) -> dict[str, dict[str, Any]]:
-        """Read all managed long-term memory keys plus the reflection rules document.
-
-        Uses a single batched store read when the store exposes ``get_documents_by_keys``
-        (one MongoDB query for every key), otherwise falls back to concurrent per-key
-        reads so any store/fake without the batch method keeps working.
-        """
-
-        namespace = user_memory_namespace(self._namespace_prefix, user_id)
-        batch_get = getattr(self._memory_store, "get_documents_by_keys", None)
-        if callable(batch_get):
-            items_by_key = await asyncio.to_thread(
-                batch_get, namespace, list(_LOAD_DOCUMENT_KEYS)
-            )
-            return {
-                _SECTION_BY_KEY[key]: _document_from_store_item(
-                    items_by_key.get(key), _SECTION_BY_KEY[key]
-                )
-                for key in _LOAD_DOCUMENT_KEYS
-            }
-        items = await asyncio.gather(
-            *[
-                asyncio.to_thread(self._memory_store.get, namespace, key)
-                for key in _LOAD_DOCUMENT_KEYS
-            ]
-        )
-        documents = {
-            _SECTION_BY_KEY[key]: _document_from_store_item(item, _SECTION_BY_KEY[key])
-            for key, item in zip(_LOAD_DOCUMENT_KEYS, items, strict=True)
-        }
-        return documents
 
     async def _load_recent_profile_items(
         self,
@@ -280,18 +204,25 @@ class LongTermMemoryLoadNode:
         user_id: str,
         session_id: str,
     ) -> list[dict[str, Any]]:
-        """Read recent session-scoped experience lessons without blocking memory load."""
+        """Read timestamped session lessons inside the configured lookback window."""
 
         if not self._should_load_experience_lessons():
             return []
         limit = self._config.experience_lesson_limit
         try:
             store = self._get_experience_vector_store()
+            cutoff = self._experience_lesson_cutoff()
+            since = cutoff.isoformat()
+            kwargs = {
+                "user_id": user_id,
+                "session_id": session_id,
+                "limit": limit,
+            }
+            if self._accepts_keyword(store.list_recent, "since"):
+                kwargs["since"] = since
             lessons = await asyncio.to_thread(
                 store.list_recent,
-                user_id=user_id,
-                session_id=session_id,
-                limit=limit,
+                **kwargs,
             )
         except Exception:  # noqa: BLE001
             logger.exception(
@@ -303,12 +234,99 @@ class LongTermMemoryLoadNode:
             return []
         if not isinstance(lessons, list):
             return []
-        return [item for item in lessons if isinstance(item, dict)]
+        return self._filter_experience_lessons_by_time(lessons, cutoff=cutoff)
+
+    def _experience_lesson_cutoff(self) -> datetime:
+        """Return the oldest creation time allowed for experience lesson context."""
+
+        return datetime.now(UTC) - timedelta(days=self._config.experience_lesson_lookback_days)
+
+    def _filter_experience_lessons_by_time(
+        self,
+        lessons: list[Any],
+        *,
+        cutoff: datetime,
+    ) -> list[dict[str, Any]]:
+        """Keep only experience lessons with valid creation time inside the lookback window."""
+
+        kept: list[dict[str, Any]] = []
+        for lesson in lessons:
+            if not isinstance(lesson, dict):
+                continue
+            normalized = self._experience_lesson_with_created_at(lesson)
+            created_at = self._parse_timestamp(normalized.get("created_at"))
+            if created_at is None or created_at < cutoff:
+                continue
+            kept.append(normalized)
+        kept.sort(key=self._experience_lesson_sort_key)
+        return kept[: self._config.experience_lesson_limit]
+
+    def _experience_lesson_with_created_at(self, lesson: dict[str, Any]) -> dict[str, Any]:
+        """Return a lesson payload exposing extracted_at as the public creation time."""
+
+        created_at = self._timestamp_text(
+            lesson.get("created_at") or lesson.get("extracted_at")
+        )
+        normalized = dict(lesson)
+        if created_at:
+            normalized["created_at"] = created_at
+        return normalized
+
+    def _experience_lesson_sort_key(self, lesson: dict[str, Any]) -> tuple[int, datetime, str]:
+        """Sort experience lessons from older to newer creation time for context output."""
+
+        created_at = self._parse_timestamp(lesson.get("created_at"))
+        if created_at is None:
+            return (1, datetime.max.replace(tzinfo=UTC), str(lesson.get("lesson", "")))
+        return (0, created_at, str(lesson.get("lesson", "")))
+
+    def _timestamp_text(self, value: Any) -> str:
+        """Return a normalized ISO timestamp string when parsing succeeds."""
+
+        timestamp = self._parse_timestamp(value)
+        if timestamp is not None:
+            return timestamp.isoformat()
+        return str(value or "").strip()
+
+    def _parse_timestamp(self, value: Any) -> datetime | None:
+        """Parse stored lesson timestamps, treating naive datetimes as UTC."""
+
+        if isinstance(value, datetime):
+            timestamp = value
+        elif isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if text.endswith("Z"):
+                text = f"{text[:-1]}+00:00"
+            try:
+                timestamp = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+        else:
+            return None
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return timestamp.astimezone(UTC)
+
+    def _accepts_keyword(self, callable_obj: Any, keyword: str) -> bool:
+        """Return whether a callable accepts a named keyword or arbitrary kwargs."""
+
+        try:
+            parameters = inspect.signature(callable_obj).parameters
+        except (TypeError, ValueError):
+            return True
+        return keyword in parameters or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
 
     def _should_load_experience_lessons(self) -> bool:
         """Return whether config permits loading current-session experience lessons."""
 
         if self._config.experience_lesson_limit <= 0:
+            return False
+        if not self._memory_enabled():
             return False
         if self._agent_config is None:
             return False
@@ -316,6 +334,16 @@ class LongTermMemoryLoadNode:
             self._agent_config.milvus.enabled
             and self._agent_config.memory.experience.enabled
         )
+
+    def _memory_enabled(self) -> bool:
+        """Return whether the agent-level memory switch allows recall reads."""
+
+        if self._agent_config is None:
+            return True
+        memory_config = getattr(self._agent_config, "memory", None)
+        if memory_config is None:
+            return True
+        return bool(getattr(memory_config, "enabled", True))
 
     def _get_experience_vector_store(self) -> Any:
         """Return the Milvus experience store, creating it only when needed."""
@@ -330,111 +358,28 @@ class LongTermMemoryLoadNode:
         return self._experience_vector_store
 
     def _has_source_memory(self, source: dict[str, Any]) -> bool:
-        """Return whether loaded Mongo memory contains anything worth organizing."""
+        """Return whether loaded recall memory contains anything worth injecting."""
 
-        if (
-            source.get("compressed_memories")
-            or source.get("experience_lessons")
-            or source.get("reflection_candidates")
-        ):
-            return True
-        return self._has_organizable_source_memory(source)
+        return any(
+            source.get(name)
+            for name in (
+                "compressed_memories",
+                "experience_lessons",
+                "recent_profile_items",
+            )
+        )
 
-    def _has_organizable_source_memory(self, source: dict[str, Any]) -> bool:
-        """Return whether source memory has LLM-organizable profile or document data."""
-
-        if source.get("recent_profile_items"):
-            return True
-        documents = source.get("long_term_documents")
-        if not isinstance(documents, dict):
-            return False
-        identity_document = documents.get("user_identity")
-        if isinstance(identity_document, dict) and identity_document.get("fields"):
-            return True
-        return any(document.get("entries") for document in documents.values())
-
-    def _assemble_deterministic_memory(
+    def _assemble_memory(
         self,
         source: dict[str, Any],
     ) -> dict[str, list[dict[str, Any]]]:
-        """Assemble known memory sources without calling an organizer model."""
+        """Assemble the recall sources deterministically into output sections."""
 
         memory = self._memory_with_passthrough_sections(source)
-        documents = source.get("long_term_documents")
-        if isinstance(documents, dict):
-            memory["user_preferences"] = self._document_entries(
-                documents.get("user_preferences")
-            )
-            memory["user_identity"] = self._identity_document_entries(
-                documents.get("user_identity")
-            )
-            memory["long_term_rules"] = self._document_entries(
-                documents.get("long_term_rules")
-            )
-            memory["recent_interested_topics"] = self._document_entries(
-                documents.get("recent_interests")
-            )
-            memory["explicit_memories"] = self._document_entries(
-                documents.get("explicit_memories")
-            )
-        memory["long_term_rules"].extend(
-            self._reflection_rules(source.get("reflection_candidates"))
-        )
-        memory["recent_interested_topics"].extend(
-            self._recent_profile_topics(source.get("recent_profile_items"))
+        memory["recent_interested_topics"] = self._recent_profile_topics(
+            source.get("recent_profile_items")
         )
         return memory
-
-    async def _load_recent_reflection_candidates(self, user_id: str) -> list[dict[str, Any]]:
-        """Load recent reflection candidate rows for stable rule consolidation."""
-
-        loader = getattr(self._memory_store, "recent_reflection_candidates", None)
-        if loader is None:
-            return []
-        try:
-            candidates = await asyncio.to_thread(
-                loader,
-                user_id=user_id,
-                issue_type="tool_failure",
-                limit=self._config.experience_lesson_limit,
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "agent.graph.long_term_memory_load.reflection_candidates_load_failed user_id=%s",
-                user_id,
-            )
-            return []
-        if not isinstance(candidates, list):
-            return []
-        return [item for item in candidates if isinstance(item, dict)]
-
-    def _document_entries(self, document: Any) -> list[dict[str, Any]]:
-        """Return normalized entries from one managed long-term memory document."""
-
-        if not isinstance(document, dict):
-            return []
-        return self._normalize_items(document.get("entries"))
-
-    def _identity_document_entries(self, document: Any) -> list[dict[str, Any]]:
-        """Return user identity fields as stable long-term memory items."""
-
-        if not isinstance(document, dict):
-            return []
-        fields = document.get("fields")
-        if not isinstance(fields, dict):
-            return []
-        identity: dict[str, Any] = {
-            str(key): self._json_safe_value(value)
-            for key, value in fields.items()
-            if str(key).strip() and self._json_safe_value(value) not in ("", None, [], {})
-        }
-        if not identity:
-            return []
-        for metadata_key in ("updated_at", "onboarding_id", "session_id"):
-            value = self._json_safe_value(document.get(metadata_key))
-            if value not in ("", None, [], {}):
-                identity[metadata_key] = value
-        return [identity]
 
     def _recent_profile_topics(self, raw_items: Any) -> list[dict[str, Any]]:
         """Map recent profile rows into recent topic entries for context injection."""
@@ -474,177 +419,8 @@ class LongTermMemoryLoadNode:
             if self._json_safe_value(value) not in ("", None, [], {})
         }
 
-    def _reflection_rules(self, raw_items: Any) -> list[dict[str, Any]]:
-        """Convert stable reflection candidates into long-term rule entries."""
-
-        if not isinstance(raw_items, list):
-            return []
-        rules: list[dict[str, Any]] = []
-        for raw_item in raw_items:
-            if not isinstance(raw_item, dict):
-                continue
-            text = (
-                str(raw_item.get("evidence", "")).strip()
-                or str(raw_item.get("text", "")).strip()
-            )
-            if not text:
-                continue
-            rules.append(
-                {
-                    "text": text,
-                    "source": "reflection",
-                    "issue_type": raw_item.get("issue_type"),
-                    "support_count": raw_item.get("support_count"),
-                    "updated_at": raw_item.get("updated_at"),
-                    "semantic_key": raw_item.get("issue_type"),
-                }
-            )
-        return rules
-
-    def _needs_llm_fallback(
-        self,
-        source: dict[str, Any],
-        memory: dict[str, list[dict[str, Any]]],
-    ) -> bool:
-        """Return whether known deterministic mappings left organizer-only data behind."""
-
-        if not self._has_organizable_source_memory(source):
-            return False
-        if self._has_unknown_document_entries(source):
-            return True
-        if self._has_unmapped_recent_profile_items(source):
-            return True
-        return not any(
-            memory.get(section)
-            for section in (
-                "user_identity",
-                "user_preferences",
-                "recent_interested_topics",
-                "explicit_memories",
-                "long_term_rules",
-            )
-        )
-
-    def _has_unknown_document_entries(self, source: dict[str, Any]) -> bool:
-        """Return whether source contains document sections without deterministic mapping."""
-
-        documents = source.get("long_term_documents")
-        if not isinstance(documents, dict):
-            return False
-        known_sections = {
-            "user_identity",
-            "user_preferences",
-            "recent_interests",
-            "explicit_memories",
-            "long_term_rules",
-        }
-        for section, document in documents.items():
-            if section in known_sections or not isinstance(document, dict):
-                continue
-            entries = document.get("entries")
-            if isinstance(entries, list) and entries:
-                return True
-        return False
-
-    def _has_unmapped_recent_profile_items(self, source: dict[str, Any]) -> bool:
-        """Return whether any recent profile row cannot be represented deterministically."""
-
-        raw_items = source.get("recent_profile_items")
-        if not isinstance(raw_items, list):
-            return False
-        return any(
-            isinstance(raw_item, dict) and self._recent_profile_topic(raw_item) is None
-            for raw_item in raw_items
-        )
-
-    async def _organize_source_memory(
-        self,
-        source: dict[str, Any],
-    ) -> dict[str, list[dict[str, Any]]]:
-        """Ask the configured LLM to classify source memories into the State schema."""
-
-        model = self._get_model()
-        response = await model.ainvoke(
-            [
-                SystemMessage(content=self._system_prompt()),
-                HumanMessage(content=self._truncate_source_memory(self._organizer_source(source))),
-            ]
-        )
-        return self._parse_organized_memory(self._message_content(response))
-
-    def _organizer_source(self, source: dict[str, Any]) -> dict[str, Any]:
-        """Return only the Mongo sources that should be classified by the LLM."""
-
-        return {
-            "user_id": source.get("user_id"),
-            "session_id": source.get("session_id"),
-            "long_term_documents": source.get("long_term_documents", {}),
-            "recent_profile_items": source.get("recent_profile_items", []),
-        }
-
-    def _get_model(self) -> Any:
-        """Return the organizing model, creating an OpenAI-compatible client once."""
-
-        if self._model is not None:
-            return self._model
-        self._model = ChatOpenAI(
-            model=self._config.model,
-            api_key=self._config.api_key,
-            base_url=self._config.url,
-            streaming=False,
-            use_responses_api=False,
-            timeout=self._config.timeout_seconds,
-            max_retries=0,
-        )
-        return self._model
-
-    def _truncate_source_memory(self, source: dict[str, Any]) -> str:
-        """Serialize and character-truncate source memory for the configured window."""
-
-        text = json.dumps(source, ensure_ascii=False, default=str)
-        if len(text) <= self._config.context_window:
-            return text
-        return text[: self._config.context_window]
-
-    def _parse_organized_memory(self, content: str) -> dict[str, list[dict[str, Any]]]:
-        """Parse model JSON and normalize every configured output category."""
-
-        parsed = json.loads(content)
-        if not isinstance(parsed, dict):
-            raise ValueError("Long-term memory load response must be a JSON object.")
-        memory = parsed.get(USER_LONG_TERM_MEMORY_STATE_KEY, parsed)
-        if not isinstance(memory, dict):
-            raise ValueError("Long-term memory load response must contain memory sections.")
-        return {
-            section: self._normalize_items(memory.get(section))
-            for section in _OUTPUT_SECTIONS
-        }
-
-    def _normalize_items(self, raw_items: Any) -> list[dict[str, Any]]:
-        """Normalize one category list into JSON-safe dict items."""
-
-        if not isinstance(raw_items, list):
-            return []
-        items: list[dict[str, Any]] = []
-        for raw_item in raw_items:
-            if isinstance(raw_item, str):
-                text = raw_item.strip()
-                if text:
-                    items.append({"text": text})
-                continue
-            if not isinstance(raw_item, dict):
-                continue
-            item = {
-                str(key): self._json_safe_value(value)
-                for key, value in raw_item.items()
-                if str(key).strip() and self._json_safe_value(value) not in ("", None, [], {})
-            }
-            if item:
-                items.append(item)
-        return items
-
     def _json_safe_value(self, value: Any) -> Any:
-        """Convert model output values into simple JSON-safe containers."""
+        """Convert stored values into simple JSON-safe containers."""
 
         if isinstance(value, dict):
             return {
@@ -658,22 +434,6 @@ class LongTermMemoryLoadNode:
             return value
         return str(value).strip()
 
-    def _message_content(self, message: Any) -> str:
-        """Extract text content from a chat model response object."""
-
-        content = getattr(message, "content", message)
-        if isinstance(content, str):
-            return content.strip()
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-            return "".join(parts).strip()
-        return str(content).strip()
-
     def _state_text(self, state: dict[str, Any], key: str) -> str:
         """Return a stripped string field from graph state."""
 
@@ -683,7 +443,7 @@ class LongTermMemoryLoadNode:
         return value.strip()
 
     def _empty_result(self) -> dict[str, dict[str, list[dict[str, Any]]]]:
-        """Return the state update used when no organized memory is available."""
+        """Return the state update used when no recall memory is available."""
 
         return {USER_LONG_TERM_MEMORY_STATE_KEY: self._empty_memory()}
 
@@ -696,21 +456,14 @@ class LongTermMemoryLoadNode:
         self,
         source: dict[str, Any],
     ) -> dict[str, list[dict[str, Any]]]:
-        """Return empty organized sections plus structured memories that bypass the LLM."""
+        """Return empty output sections plus structured memories that bypass assembly."""
 
         memory = self._empty_memory()
         for section in _PASSTHROUGH_SECTIONS:
             raw_items = source.get(section)
             if isinstance(raw_items, list):
-                memory[section] = [
-                    item for item in raw_items if isinstance(item, dict)
-                ]
+                memory[section] = [item for item in raw_items if isinstance(item, dict)]
         return memory
-
-    def _system_prompt(self) -> str:
-        """Return centralized long-term memory load system prompt text for legacy callers."""
-
-        return render_long_term_memory_load_system_prompt().text
 
 
 def render_user_long_term_memory_context(memory: dict[str, Any]) -> str:
@@ -718,8 +471,13 @@ def render_user_long_term_memory_context(memory: dict[str, Any]) -> str:
 
     if not _has_renderable_memory(memory):
         return ""
+    guidance = (
+        f"\n{EXPERIENCE_LESSON_TEMPORAL_GUIDANCE}"
+        if memory.get("experience_lessons")
+        else ""
+    )
     return (
-        f"{LONG_TERM_MEMORY_SYSTEM_PREFIX}\n"
+        f"{LONG_TERM_MEMORY_SYSTEM_PREFIX}{guidance}\n"
         f"{json.dumps({USER_LONG_TERM_MEMORY_STATE_KEY: memory}, ensure_ascii=False)}"
     )
 
@@ -727,7 +485,9 @@ def render_user_long_term_memory_context(memory: dict[str, Any]) -> str:
 def _has_renderable_memory(memory: dict[str, Any]) -> bool:
     """Return whether the organized memory object contains non-empty categories."""
 
+    if not isinstance(memory, dict):
+        return False
     return any(
-        isinstance(memory.get(section), list) and memory[section]
-        for section in _OUTPUT_SECTIONS
+        isinstance(value, list) and value
+        for value in memory.values()
     )

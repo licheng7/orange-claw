@@ -183,6 +183,20 @@ class MongoHeartbeatRunStore:
             },
         )
 
+    def has_running_session(self, *, user_id: str, session_id: str) -> bool:
+        """Return whether a user session already has an unfinished heartbeat run."""
+
+        return (
+            self._collection.find_one(
+                {
+                    "user_id": _required_text(user_id),
+                    "session_id": _required_text(session_id),
+                    "status": HEARTBEAT_RUN_STATUS_RUNNING,
+                }
+            )
+            is not None
+        )
+
     def _complete(
         self,
         *,

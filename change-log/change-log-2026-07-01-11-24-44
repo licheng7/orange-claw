@@ -1,0 +1,7 @@
+回滚 Gateway 侧 Kafka 连接问题的偏差处理。
+
+撤回 `orange_gateway.conversation.kafka_bus` 中对 aiokafka broker metadata 的客户端侧改写逻辑，producer 和 consumer 重新按 Kafka broker 返回的 metadata 原样连接，避免在 gateway 内掩盖 broker `advertised.listeners` 配置错误。
+
+同步删除对应的 metadata 改写回归测试。当前 Kafka broker 返回 `127.0.0.1:9092` 的问题应在 broker 配置侧修复，例如将 broker 对客户端广播的地址改为可从 gateway 机器访问的 `10.88.7.104:9092`。
+
+同时撤回共享日志中全局静音 `aiokafka` 的处理，以及 channel egress worker 对 Kafka 拉流异常的静默退出逻辑。Kafka pull/push 链路异常现在会继续通过日志和异常暴露，便于验证 broker 侧修复是否真正生效。

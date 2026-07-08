@@ -1,0 +1,7 @@
+本次变更：
+
+1. 调整 workspace_mode=none 下的执行策略：检测到 orange_workspace 增删改或可能写入操作时，不再直接拒绝，而是触发一次人机确认。
+2. 新增本轮对话内的 orange_workspace 写入授权状态，用户 approve/reject 后写入 runtime context，后续同轮 workspace 增删改检查直接复用该状态。
+3. approve 后允许同轮后续 workspace 增删改继续执行；reject 后同轮后续 workspace 增删改不再重复询问，直接返回工具错误。
+4. 保留 workspace 边界保护与 memory_only 等非写入模式的直接拒绝策略。
+5. 补充 middleware 回归测试，覆盖 mode none 确认、授权缓存、拒绝缓存以及删除操作复用授权。

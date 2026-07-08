@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
 from orange_common import get_background_task_manager
 from pydantic import BaseModel
@@ -20,12 +22,17 @@ from orange_agent.llm_tasks.runner import (
     LlmTaskOptions,
     LlmTaskRunner,
 )
+from orange_agent.milvus_normalization import (
+    _escape_filter_value,
+    _normalize_search_results,
+)
 from orange_agent.prompts.memory import (
     render_memory_compression_summary_prompt,
     render_memory_compression_summary_repair_prompt,
     render_memory_compression_topic_prompt,
 )
 from orange_agent.prompts.repair import render_json_repair_prompt
+from orange_agent.pseudo_tool_text import strip_pseudo_tool_calls_from_text
 
 logger = logging.getLogger("orange_agent")
 
@@ -33,6 +40,7 @@ _JSON_REPAIR_RESPONSE_LIMIT = 4000
 _SUMMARY_REPAIR_RESPONSE_LIMIT = 4000
 _FALLBACK_SUMMARY_MIN_CHARS = 2000
 _MILVUS_INT64_MAX = (2**63) - 1
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -84,6 +92,19 @@ def _new_milvus_int64_id() -> int:
     return (uuid.uuid4().int % _MILVUS_INT64_MAX) + 1
 
 
+def _is_active_row(row: dict[str, Any]) -> bool:
+    """Return whether a Milvus fact row should remain visible."""
+
+    status = str(row.get("status", "")).strip().lower()
+    return status in {"", "active", "stored", "pending", "failed"}
+
+
+def _without_status(row: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal lifecycle metadata from a returned fact row."""
+
+    return {key: value for key, value in row.items() if key != "status"}
+
+
 class MemoryCompressor:
     """Run topic extraction, optional compression, and Mongo/Milvus persistence."""
 
@@ -96,6 +117,7 @@ class MemoryCompressor:
         embeddings: Any | None = None,
         vector_store: Any | None = None,
         prediction_writer: Any | None = None,
+        conflict_resolver: Any | None = None,
         lazy_dependencies: bool = False,
     ) -> None:
         self._config = config
@@ -104,6 +126,7 @@ class MemoryCompressor:
         self._embeddings = embeddings
         self._vector_store = vector_store
         self._prediction_writer = prediction_writer
+        self._conflict_resolver = conflict_resolver
         self._lazy_dependencies = lazy_dependencies
 
     @classmethod
@@ -113,6 +136,7 @@ class MemoryCompressor:
         return cls(
             config=agent.config,
             memory_store=agent.memory_store,
+            conflict_resolver=getattr(agent, "memory_conflict_resolver", None),
             lazy_dependencies=True,
         )
 
@@ -144,6 +168,28 @@ class MemoryCompressor:
                 token_estimate,
                 selected_turns,
             )
+            document_id = str(uuid.uuid4())
+            conflict_resolution = None
+            try:
+                conflict_resolution = await self._resolve_conflicts(
+                    user_id=selected_turns[0]["user_id"],
+                    session_id=selected_turns[0]["session_id"],
+                    topic=draft.topic,
+                    title=draft.title,
+                    keywords=draft.keywords,
+                    summary=summary,
+                    document_id=document_id,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    (
+                        "agent.memory.conflict.fact_resolution_failed "
+                        "user_id=%s session_id=%s document_id=%s"
+                    ),
+                    selected_turns[0]["user_id"],
+                    selected_turns[0]["session_id"],
+                    document_id,
+                )
             document_id = self._memory_store.insert_compressed_memory(
                 user_id=selected_turns[0]["user_id"],
                 session_id=selected_turns[0]["session_id"],
@@ -154,14 +200,38 @@ class MemoryCompressor:
                 raw_turn_ids=[turn["turn_id"] for turn in selected_turns],
                 token_estimate=estimate_tokens(summary),
                 vector_status="pending",
+                status="active",
+                document_id=document_id,
             )
+            if conflict_resolution is not None and conflict_resolution.decisions:
+                resolver = self._get_conflict_resolver()
+                if resolver is not None:
+                    try:
+                        await resolver.delete_fact_history(
+                            conflict_resolution.decisions,
+                            replaced_by_document_id=document_id,
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            (
+                                "agent.memory.conflict.fact_delete_failed "
+                                "user_id=%s session_id=%s document_id=%s"
+                            ),
+                            selected_turns[0]["user_id"],
+                            selected_turns[0]["session_id"],
+                            document_id,
+                        )
             vector_status, vector_id = await self._store_vector(
                 document_id,
                 draft,
                 selected_turns,
                 summary,
             )
-            self._memory_store.update_compressed_memory_vector_status(document_id, vector_status)
+            self._memory_store.update_compressed_memory_vector_status(
+                document_id,
+                vector_status,
+                vector_id=vector_id,
+            )
             self._schedule_prediction(
                 document_id=document_id,
                 vector_id=vector_id,
@@ -174,6 +244,7 @@ class MemoryCompressor:
     async def _topic_drafts(self, turns: list[dict[str, Any]], max_topics: int) -> list[TopicDraft]:
         """Ask for topic groupings, falling back to one conversation topic on JSON failure."""
 
+        short_term_config = self._config.memory.short_term
         chat_model = self._chat_model
         if chat_model is None and self._lazy_dependencies:
             chat_model = _build_chat_model(self._config)
@@ -186,7 +257,7 @@ class MemoryCompressor:
             prompt=_topic_prompt(max_topics, payload),
             options=LlmTaskOptions(
                 name="memory_compression_topics",
-                timeout_seconds=8,
+                timeout_seconds=short_term_config.llm_timeout_seconds,
                 retry_attempts=1,
                 repair_json=True,
             ),
@@ -242,7 +313,7 @@ class MemoryCompressor:
         token_estimate: int,
         turns: list[dict[str, Any]],
     ) -> str:
-        """Return an LLM-compressed topic summary, falling back to readable turn text."""
+        """Return a bounded LLM topic summary, falling back to readable turn text."""
 
         short_term_config = self._config.memory.short_term
         if token_estimate < short_term_config.min_compression_tokens:
@@ -258,9 +329,10 @@ class MemoryCompressor:
         error: Exception | None = None
         raw_content: str | None = None
         try:
-            summary = _invoke_compression_summary(
+            summary = await _ainvoke_compression_summary(
                 chat_model,
                 _compression_prompt(draft, target_tokens, source_text),
+                timeout_seconds=short_term_config.llm_timeout_seconds,
             )
             if summary.strip():
                 return summary.strip()
@@ -269,7 +341,7 @@ class MemoryCompressor:
             error = exc
             raw_content = _structured_error_raw_content(exc)
 
-        repaired = self._repair_summary(
+        repaired = await self._repair_summary(
             chat_model=chat_model,
             draft=draft,
             turns=turns,
@@ -286,7 +358,7 @@ class MemoryCompressor:
         )
         return _fallback_summary(draft, source_text, turns, max_chars=max_chars)
 
-    def _repair_summary(
+    async def _repair_summary(
         self,
         *,
         chat_model: Any,
@@ -295,14 +367,16 @@ class MemoryCompressor:
         raw_content: str | None,
         error: Exception | None,
     ) -> str:
-        """Repair invalid structured summary output with one plain text model call."""
+        """Repair invalid structured summary output without blocking the event loop."""
 
         if not raw_content or not raw_content.strip():
             return ""
+        short_term_config = self._config.memory.short_term
         try:
-            response = _invoke_plain(
+            response = await _ainvoke_plain(
                 chat_model,
                 _summary_repair_prompt(draft, raw_content),
+                timeout_seconds=short_term_config.llm_timeout_seconds,
             )
             content = _response_content(response).strip()
             if content:
@@ -392,6 +466,7 @@ class MemoryCompressor:
                     "keywords": draft.keywords,
                     "summary": summary,
                     "compressed_at": datetime.now(UTC).isoformat(),
+                    "status": "active",
                 }
             )
         except Exception:  # noqa: BLE001
@@ -431,6 +506,7 @@ class MemoryCompressor:
                 memory_store=self._memory_store,
                 chat_model=self._chat_model,
                 embeddings=self._embeddings,
+                conflict_resolver=self._get_conflict_resolver(),
                 lazy_dependencies=self._lazy_dependencies,
             )
             self._prediction_writer = prediction_writer
@@ -453,6 +529,53 @@ class MemoryCompressor:
             name="memory-prediction-write",
         )
 
+    async def _resolve_conflicts(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        topic: str,
+        title: str,
+        keywords: list[str],
+        summary: str,
+        document_id: str,
+    ) -> Any | None:
+        """Run write-side fact conflict resolution best effort before vector storage."""
+
+        resolver = self._conflict_resolver
+        if resolver is None:
+            resolver = self._get_conflict_resolver()
+        if resolver is None:
+            return None
+        fact = {
+            "document_id": document_id,
+            "user_id": user_id,
+            "session_id": session_id,
+            "topic": topic,
+            "title": title,
+            "keywords": keywords,
+            "summary": summary,
+        }
+        return await resolver.resolve_fact_conflicts(fact)
+
+    def _get_conflict_resolver(self) -> Any | None:
+        """Return the optional memory conflict resolver, creating it lazily when needed."""
+
+        if self._conflict_resolver is not None:
+            return self._conflict_resolver
+        if not self._lazy_dependencies:
+            return None
+        try:
+            from orange_agent.memory_conflict_resolution import MemoryConflictResolver
+        except ImportError:
+            return None
+        self._conflict_resolver = MemoryConflictResolver(
+            config=self._config,
+            memory_store=self._memory_store,
+            lazy_dependencies=True,
+        )
+        return self._conflict_resolver
+
 
 class MilvusMemoryVectorStore:
     """Milvus client wrapper for compressed memory vectors."""
@@ -464,11 +587,13 @@ class MilvusMemoryVectorStore:
         collection_name: str,
         dimension: int,
         metric_type: str,
+        timeout_seconds: float = 5.0,
     ) -> None:
         self._client = client
         self._collection_name = collection_name
         self._dimension = dimension
         self._metric_type = metric_type
+        self._timeout_seconds = timeout_seconds
         self._ensure_collection()
 
     @classmethod
@@ -482,16 +607,81 @@ class MilvusMemoryVectorStore:
         kwargs: dict[str, Any] = {"uri": config.uri, "db_name": config.database}
         if config.token is not None:
             kwargs["token"] = config.token.get_secret_value()
-        client = MilvusClient(**kwargs)
+        client = MilvusClient(**kwargs, timeout=config.timeout_seconds)
         return cls(
             client,
             collection_name=config.collection,
             dimension=dimension,
             metric_type=config.metric_type,
+            timeout_seconds=config.timeout_seconds,
         )
 
     def insert(self, data: dict[str, Any]) -> None:
-        self._client.insert(collection_name=self._collection_name, data=[data])
+        """Insert one compressed-memory vector with the configured timeout."""
+
+        data = {**data, "status": str(data.get("status", "")).strip() or "active"}
+        self._client.insert(
+            collection_name=self._collection_name,
+            data=[data],
+            timeout=self._timeout_seconds,
+        )
+
+    def delete_by_document_ids(self, document_ids: list[str]) -> None:
+        """Delete compressed fact vectors by source document ID."""
+
+        unique_ids = [
+            str(document_id).strip()
+            for document_id in document_ids
+            if str(document_id).strip()
+        ]
+        if not unique_ids:
+            return
+        self._client.delete(
+            collection_name=self._collection_name,
+            filter=f'document_id in {json.dumps(unique_ids, ensure_ascii=False)}',
+            timeout=self._timeout_seconds,
+        )
+
+    def search(
+        self,
+        *,
+        vector: list[float],
+        user_id: str,
+        top_k: int,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search compressed memory vectors for one user, optionally scoped to a session."""
+
+        filter_expr = f'user_id == "{_escape_filter_value(user_id)}"'
+        if session_id is not None:
+            filter_expr = (
+                f'{filter_expr} && session_id == "{_escape_filter_value(session_id)}"'
+            )
+        kwargs = {
+            "collection_name": self._collection_name,
+            "data": [vector],
+            "limit": top_k,
+            "filter": filter_expr,
+            "timeout": self._timeout_seconds,
+            "output_fields": [
+                "id",
+                "document_id",
+                "user_id",
+                "session_id",
+                "topic",
+                "title",
+                "keywords",
+                "summary",
+                "compressed_at",
+                "status",
+            ],
+        }
+        results = self._client.search(**kwargs)
+        return [
+            _without_status(row)
+            for row in _normalize_search_results(results)
+            if _is_active_row(row)
+        ]
 
     def _ensure_collection(self) -> None:
         if hasattr(self._client, "has_collection") and self._client.has_collection(
@@ -508,12 +698,20 @@ class MilvusMemoryVectorStore:
 class DashScopeEmbeddings:
     """Adapter exposing DashScope native embeddings through LangChain-like methods."""
 
-    def __init__(self, *, model: str, dimension: int, api_key: Any) -> None:
+    def __init__(
+        self,
+        *,
+        model: str,
+        dimension: int,
+        api_key: Any,
+        timeout_seconds: float,
+    ) -> None:
         """Store DashScope embedding settings and unwrap pydantic secret values."""
 
         self._model = model
         self._dimension = dimension
         self._api_key = _secret_value(api_key)
+        self._timeout_seconds = timeout_seconds
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         """Embed documents with DashScope and validate response count and dimensions."""
@@ -530,6 +728,7 @@ class DashScopeEmbeddings:
             input=texts,
             dimension=self._dimension,
             api_key=self._api_key,
+            timeout=self._timeout_seconds,
         )
         status_code = getattr(response, "status_code", None)
         if status_code != 200:
@@ -573,14 +772,21 @@ class OpenAICompatibleJSONChatModel:
         api_key: Any,
         base_url: str,
         reasoning_effort: str | None,
+        timeout_seconds: float | None = None,
     ) -> None:
-        """Create an OpenAI SDK client and store request settings for JSON-only calls."""
+        """Create an OpenAI SDK client with optional request timeout settings."""
 
         try:
             from openai import OpenAI
         except ImportError as exc:
             raise RuntimeError("openai is required for memory JSON chat calls.") from exc
-        self._client = OpenAI(api_key=_secret_value(api_key), base_url=base_url)
+        client_kwargs: dict[str, Any] = {
+            "api_key": _secret_value(api_key),
+            "base_url": base_url,
+        }
+        if timeout_seconds is not None:
+            client_kwargs["timeout"] = timeout_seconds
+        self._client = OpenAI(**client_kwargs)
         self._model = model
         self._reasoning_effort = reasoning_effort
         self._json_mode_supported = True
@@ -773,14 +979,21 @@ def _order_dashscope_embeddings(embeddings: list[Any]) -> list[Any]:
     return sorted(embeddings, key=lambda item: item["text_index"])
 
 
-def _build_chat_model(config: AgentConfig) -> Any:
-    """Build the memory subsystem's non-streaming OpenAI-compatible JSON chat adapter."""
+def _build_chat_model(config: AgentConfig, *, timeout_seconds: float | None = None) -> Any:
+    """Build the memory chat adapter with an optional caller-specific timeout."""
+
+    effective_timeout = (
+        config.memory.short_term.llm_timeout_seconds
+        if timeout_seconds is None
+        else timeout_seconds
+    )
 
     return OpenAICompatibleJSONChatModel(
         model=config.model,
         api_key=config.api_key,
         base_url=config.base_url,
         reasoning_effort=config.reasoning_effort,
+        timeout_seconds=effective_timeout,
     )
 
 
@@ -794,6 +1007,7 @@ def _build_embeddings(config: AgentConfig) -> Any:
             model=config.embedding.model,
             dimension=config.embedding.dimension,
             api_key=api_key,
+            timeout_seconds=config.embedding.timeout_seconds,
         )
 
     try:
@@ -803,6 +1017,7 @@ def _build_embeddings(config: AgentConfig) -> Any:
     kwargs: dict[str, Any] = {
         "model": config.embedding.model,
         "dimensions": config.embedding.dimension,
+        "request_timeout": config.embedding.timeout_seconds,
     }
     kwargs["api_key"] = api_key
     kwargs["base_url"] = base_url
@@ -861,6 +1076,20 @@ def _invoke_compression_summary(chat_model: Any, prompt: str) -> str:
     return summary.strip()
 
 
+async def _ainvoke_compression_summary(
+    chat_model: Any,
+    prompt: str,
+    *,
+    timeout_seconds: float,
+) -> str:
+    """Run blocking structured summary compression in a bounded worker thread."""
+
+    return await _run_blocking_with_timeout(
+        lambda: _invoke_compression_summary(chat_model, prompt),
+        timeout_seconds=timeout_seconds,
+    )
+
+
 def _invoke_plain(chat_model: Any, prompt: str) -> Any:
     """Invoke a chat model without structured or JSON-mode requirements."""
 
@@ -868,6 +1097,25 @@ def _invoke_plain(chat_model: Any, prompt: str) -> Any:
     if callable(invoke_plain):
         return invoke_plain(prompt)
     return chat_model.invoke(prompt)
+
+
+async def _ainvoke_plain(chat_model: Any, prompt: str, *, timeout_seconds: float) -> Any:
+    """Run a blocking plain chat call in a bounded worker thread."""
+
+    return await _run_blocking_with_timeout(
+        lambda: _invoke_plain(chat_model, prompt),
+        timeout_seconds=timeout_seconds,
+    )
+
+
+async def _run_blocking_with_timeout(
+    operation: Callable[[], T],
+    *,
+    timeout_seconds: float,
+) -> T:
+    """Await a blocking operation from a worker thread with a coroutine timeout."""
+
+    return await asyncio.wait_for(asyncio.to_thread(operation), timeout=timeout_seconds)
 
 
 def _is_unsupported_response_format_error(error: Exception) -> bool:
@@ -1202,7 +1450,7 @@ def _topic_turn_payload(turn: dict[str, Any]) -> dict[str, Any]:
     payload = {
         "turn_id": turn["turn_id"],
         "user_message": turn["user_message"],
-        "agent_message": turn["agent_message"],
+        "agent_message": strip_pseudo_tool_calls_from_text(str(turn["agent_message"])),
     }
     tool_calls = turn.get("tool_calls")
     if isinstance(tool_calls, list) and tool_calls:
@@ -1218,7 +1466,7 @@ def _turns_text(turns: list[dict[str, Any]]) -> str:
         turn_lines = [
             f"Turn {turn['turn_id']}",
             f"User: {turn['user_message']}",
-            f"Agent: {turn['agent_message']}",
+            f"Agent: {strip_pseudo_tool_calls_from_text(str(turn['agent_message']))}",
         ]
         tool_calls = turn.get("tool_calls")
         if isinstance(tool_calls, list) and tool_calls:

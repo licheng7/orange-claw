@@ -28,6 +28,42 @@ class CapabilitiesResponse(BaseModel):
     capabilities: list[str] = Field(description="Gateway capability identifiers.")
 
 
+class SessionMailboxTargetCandidateResponse(BaseModel):
+    """One resolved mailbox target candidate exposed by the internal resolver."""
+
+    user_id: str = Field(description="Resolved user identifier.")
+    session_id: str = Field(description="Resolved active session identifier.")
+    user_name: str | None = Field(default=None, description="Normalized display name.")
+    source: str = Field(description="How the target was resolved.")
+
+
+class SessionMailboxResolveTargetRequest(BaseModel):
+    """Request body for resolving mailbox delivery targets."""
+
+    session_id: str | None = Field(default=None, description="Explicit session target.")
+    user_id: str | None = Field(default=None, description="Explicit user target.")
+    user_name: str | None = Field(default=None, description="Explicit display-name target.")
+
+    @field_validator("session_id", "user_id", "user_name")
+    @classmethod
+    def _validate_optional_non_blank(cls, value: str | None) -> str | None:
+        """Trim optional target fields and reject blank values when supplied."""
+
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("Value must not be empty.")
+        return value
+
+
+class SessionMailboxResolveTargetResponse(BaseModel):
+    """Response body returned by the internal mailbox target resolver."""
+
+    candidates: list[SessionMailboxTargetCandidateResponse] = Field(default_factory=list)
+    detail: str = Field(default="", description="Resolver status or validation detail.")
+
+
 class ChatCancelRequest(BaseModel):
     """Request body for canceling active agent runs in one session."""
 

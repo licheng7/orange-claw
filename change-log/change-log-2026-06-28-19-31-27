@@ -1,0 +1,3 @@
+本次变更：
+1. 调整 `MongoSessionMailboxStore` 导入顺序，消除 ruff import 排序告警。
+2. 继续保持 gateway 配置模板的 mailbox 持久化段与测试断言一致。

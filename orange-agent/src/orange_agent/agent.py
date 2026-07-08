@@ -18,8 +18,10 @@ from orange_agent.document_tools import build_document_tools
 from orange_agent.experience.service import ExperienceLessonMemory
 from orange_agent.graph.runtime import build_orange_graph_runtime
 from orange_agent.heartbeat import HEARTBEAT_MANAGER_TOOL_NAME, HeartbeatManagerTool
+from orange_agent.hooks import build_default_hook_runner
 from orange_agent.long_term_memory import LongTermMemoryUpdater
 from orange_agent.memory_compression import MemoryCompressor
+from orange_agent.memory_conflict_resolution import MemoryConflictResolver
 from orange_agent.memory_inspect import (
     LONG_TERM_MEMORY_MANAGER_TOOL_NAME,
     LongTermMemoryManagerTool,
@@ -29,7 +31,12 @@ from orange_agent.memory_store import MongoMemoryStore
 from orange_agent.middleware.dangerous_execute import DangerousExecuteApprovalMiddleware
 from orange_agent.middleware.execution_logging import ExecutionLoggingMiddleware
 from orange_agent.middleware.experience_retry import ToolFailureExperienceMiddleware
+from orange_agent.middleware.hook_lifecycle import HookLifecycleMiddleware
+from orange_agent.middleware.route_tool_policy import RouteToolPolicyMiddleware
+from orange_agent.middleware.subagent_task_guard import SubAgentTaskGuardMiddleware
+from orange_agent.middleware.tool_argument_validation import ToolArgumentValidationMiddleware
 from orange_agent.middleware.tool_loop_guard import ToolLoopGuardMiddleware
+from orange_agent.middleware.workspace_write_guard import WorkspaceWriteGuardMiddleware
 from orange_agent.prompts.agent import render_agent_system_prompt
 from orange_agent.recent_profile_memory import RecentProfileMemoryUpdater
 from orange_agent.redis_checkpoint import PlainRedisCheckpointSaver
@@ -37,14 +44,26 @@ from orange_agent.reflection import ReflectionMemory
 from orange_agent.sandbox import OrangeSandboxBackend
 from orange_agent.scheduled_task_tools import build_scheduled_task_tools
 from orange_agent.short_term_memory import ShortTermMemoryQueue
-from orange_agent.subagents import build_subagents
+from orange_agent.skill_sources import (
+    build_skill_backend,
+    build_skill_source_paths,
+    build_skill_source_specs,
+)
+from orange_agent.subagents import build_async_subagents, build_subagents
+from orange_agent.tools.session_mailbox import (
+    SESSION_MAILBOX_MESSAGE_TOOL_NAME,
+    SessionMailboxMessageTool,
+)
+from orange_agent.tools.short_term_memory_reader import ShortTermMemoryReaderTool
 from orange_agent.workspace import UserWorkspaceError, UserWorkspaceManager
 
 logger = logging.getLogger("orange_agent")
 
 _OPENAI_HARNESS_PROFILE_REGISTERED = False
 
-BAILIAN_BUILTIN_TOOL_TYPES = frozenset({"web_search", "web_extractor", "code_interpreter"})
+BAILIAN_BUILTIN_TOOL_TYPES = frozenset(
+    {"web_search", "web_extractor", "code_interpreter"}
+)
 
 
 def _runtime_user_id(runtime: Any | None) -> str:
@@ -128,20 +147,38 @@ def _bailian_chat_openai_class(base_class: type[Any]) -> type[Any]:
     return RuntimeBailianChatOpenAI
 
 
-def _build_chat_model(config: AgentConfig, chat_model_class: type[Any]) -> Any:
-    """Build the main chat model and gate Bailian-only Responses API settings by provider."""
+def _chat_model_kwargs(config: AgentConfig, *, model: str) -> dict[str, Any]:
+    """Return shared ChatOpenAI kwargs for main and local SubAgent models."""
 
-    model_kwargs: dict[str, Any] = {
-        "model": config.model,
+    return {
+        "model": model,
         "api_key": config.api_key,
         "base_url": config.base_url,
         "streaming": True,
         "reasoning_effort": config.reasoning_effort,
     }
+
+
+def _build_bailian_chat_model(
+    config: AgentConfig,
+    chat_model_class: type[Any],
+    *,
+    model: str,
+) -> Any:
+    """Build a Bailian-compatible ChatOpenAI model without provider-name inference."""
+
+    model_kwargs = _chat_model_kwargs(config, model=model)
+    model_kwargs["use_responses_api"] = True
+    model_kwargs["extra_body"] = {"enable_thinking": True}
+    return _bailian_chat_openai_class(chat_model_class)(**model_kwargs)
+
+
+def _build_chat_model(config: AgentConfig, chat_model_class: type[Any]) -> Any:
+    """Build the main chat model and gate Bailian-only Responses API settings by provider."""
+
     if _is_bailian_provider(config):
-        model_kwargs["use_responses_api"] = True
-        model_kwargs["extra_body"] = {"enable_thinking": True}
-        return _bailian_chat_openai_class(chat_model_class)(**model_kwargs)
+        return _build_bailian_chat_model(config, chat_model_class, model=config.model)
+    model_kwargs = _chat_model_kwargs(config, model=config.model)
     return chat_model_class(**model_kwargs)
 
 
@@ -151,14 +188,30 @@ def _is_bailian_provider(config: AgentConfig) -> bool:
     return config.provider_name == "bailian"
 
 
-def _resolve_subagent_model(model: str, provider_name: str) -> Any:
-    """Resolve a subagent model string and wrap Bailian models so tools stay intact."""
+def _has_explicit_model_provider(model: str) -> bool:
+    """Return whether a model string asks LangChain to use an explicit provider."""
 
-    from deepagents._models import resolve_model
+    return ":" in model
 
-    if provider_name != "bailian":
+
+def _resolve_subagent_model(model: str, config: AgentConfig) -> Any:
+    """Resolve a SubAgent model while keeping bare Bailian names provider-explicit.
+
+    Bare Bailian model names such as ``qwen3.7-max`` are not recognized by
+    LangChain's provider inference, so they must be constructed with the current
+    OpenAI-compatible base URL and API key. Explicitly-prefixed model strings still
+    use DeepAgents resolution so custom SubAgents can opt into another provider.
+    """
+
+    if not _is_bailian_provider(config):
         return model
-    return _wrap_bailian_chat_model(resolve_model(model))
+    if _has_explicit_model_provider(model):
+        from deepagents._models import resolve_model
+
+        return _wrap_bailian_chat_model(resolve_model(model))
+    from langchain_openai import ChatOpenAI
+
+    return _build_bailian_chat_model(config, ChatOpenAI, model=model)
 
 
 def _wrap_bailian_chat_model(model: Any) -> Any:
@@ -234,6 +287,7 @@ class AgentHandle:
     checkpointer: Any | None = None
     short_term_queue: Any | None = None
     memory_compressor: Any | None = None
+    memory_conflict_resolver: Any | None = None
     long_term_memory_updater: Any | None = None
     recent_profile_memory_updater: Any | None = None
     experience_lesson_memory: Any | None = None
@@ -252,7 +306,13 @@ def build_agent(
     config: AgentConfig | None = None,
     graph_config: GraphConfig | None = None,
 ) -> AgentHandle:
-    """Build the Orange LangGraph runtime with provider-scoped DeepAgents model setup."""
+    """Build the Orange LangGraph runtime with provider-scoped DeepAgents setup.
+
+    The returned runtime registers both synchronous `task` subagents and remote
+    async subagents from `agent.subagents` and `agent.async_subagents`, so the
+    main agent can delegate blocking and non-blocking work through the same
+    DeepAgents runtime.
+    """
 
     if config is None:
         raise RuntimeError("AgentConfig is required to build the agent runtime.")
@@ -272,7 +332,6 @@ def build_agent(
 
     chat_model = _build_chat_model(config, ChatOpenAI)
 
-    skill_sources: list[str] = []
     memory_store = None
     backend = None
     sandbox_backend = None
@@ -283,6 +342,10 @@ def build_agent(
     if config.sandbox.enabled:
         sandbox_backend = _user_sandbox_backend_factory(config, workspace_manager)
         backend = sandbox_backend
+
+    skill_source_specs = build_skill_source_specs(config.skills.paths)
+    backend = build_skill_backend(backend, skill_source_specs)
+    skill_sources = build_skill_source_paths(skill_source_specs)
 
     checkpointer = None
     if config.checkpoint.enabled:
@@ -300,9 +363,10 @@ def build_agent(
     subagents = build_subagents(
         config,
         tools,
-        skill_sources,
+        skill_source_specs,
         tool_name_resolver=_tool_name,
     )
+    async_subagents = build_async_subagents(config)
     _log_registered_tools(tools)
 
     deepagents_runtime = deepagents.create_deep_agent(
@@ -310,8 +374,8 @@ def build_agent(
         tools=tools,
         system_prompt=_system_prompt(config),
         middleware=middleware,
-        subagents=subagents,
-        skills=None,
+        subagents=[*subagents, *async_subagents],
+        skills=skill_sources or None,
         store=memory_store,
         backend=backend,
         memory=None,
@@ -336,9 +400,31 @@ def build_agent(
         checkpointer=checkpointer,
         short_term_queue=short_term_queue,
     )
+    memory_conflict_resolver = MemoryConflictResolver.from_agent(handle)
+    handle = AgentHandle(
+        config=config,
+        runtime=runtime,
+        graph_config=graph_config,
+        deepagents_runtime=deepagents_runtime,
+        memory_store=memory_store,
+        checkpointer=checkpointer,
+        short_term_queue=short_term_queue,
+        memory_conflict_resolver=memory_conflict_resolver,
+    )
     memory_compressor = None
     if config.memory.short_term.enabled:
         memory_compressor = MemoryCompressor.from_agent(handle)
+    handle = AgentHandle(
+        config=config,
+        runtime=runtime,
+        graph_config=graph_config,
+        deepagents_runtime=deepagents_runtime,
+        memory_store=memory_store,
+        checkpointer=checkpointer,
+        short_term_queue=short_term_queue,
+        memory_compressor=memory_compressor,
+        memory_conflict_resolver=memory_conflict_resolver,
+    )
     long_term_memory_updater = LongTermMemoryUpdater.from_agent(handle)
     recent_profile_memory_updater = RecentProfileMemoryUpdater.from_agent(handle)
     experience_lesson_memory = ExperienceLessonMemory.from_agent(handle)
@@ -352,6 +438,7 @@ def build_agent(
         checkpointer=checkpointer,
         short_term_queue=short_term_queue,
         memory_compressor=memory_compressor,
+        memory_conflict_resolver=memory_conflict_resolver,
         long_term_memory_updater=long_term_memory_updater,
         recent_profile_memory_updater=recent_profile_memory_updater,
         experience_lesson_memory=experience_lesson_memory,
@@ -388,7 +475,7 @@ def _user_sandbox_backend_factory(
     config: AgentConfig,
     workspace_manager: UserWorkspaceManager,
 ) -> Any:
-    """Return a DeepAgents backend factory scoped to the runtime user_id."""
+    """Return a DeepAgents sandbox backend factory scoped to the runtime user_id."""
 
     backend_cache: dict[str, OrangeSandboxBackend] = {}
 
@@ -469,6 +556,14 @@ def _build_tools(
                 lazy_dependencies=True,
             ).as_tool()
         )
+    if (
+        config.memory.enabled
+        and config.memory.short_term.enabled
+        and memory_store is not None
+    ):
+        short_term_memory_tool = ShortTermMemoryReaderTool(config=config, memory_store=memory_store)
+        tools.append(short_term_memory_tool.as_tool())
+        tools.append(short_term_memory_tool.as_recall_tool())
     if config.memory.enabled and config.memory.inspect.enabled and memory_store is not None:
         tools.append(
             LongTermMemoryManagerTool(
@@ -480,12 +575,15 @@ def _build_tools(
     if config.memory.enabled and config.heartbeat.enabled and memory_store is not None:
         tools.append(HeartbeatManagerTool(config=config, memory_store=memory_store).as_tool())
     tools.append({"type": "code_interpreter"})
+    mailbox_tool = SessionMailboxMessageTool(config=config).as_tool()
     if not config.web.enabled:
+        tools.append(mailbox_tool)
         return tools
     _append_web_image_tools(tools, config.web.image_reader)
     if config.web.provider == "bailian":
         tools.append({"type": "web_search"})
         tools.append({"type": "web_extractor"})
+        tools.append(mailbox_tool)
         return tools
 
     try:
@@ -495,11 +593,13 @@ def _build_tools(
             "agent.web.disabled_missing_dependency dependency=langchain-tavily error=%s",
             exc,
         )
+        tools.append(mailbox_tool)
         return tools
 
     tavily_api_key = config.web.tavily_api_key
     if tavily_api_key is None:
         logger.warning("agent.web.disabled_missing_key")
+        tools.append(mailbox_tool)
         return tools
 
     tools.append(
@@ -555,11 +655,13 @@ def _build_tools(
             )
         )
     if not config.web.exa_enabled:
+        tools.append(mailbox_tool)
         return tools
 
     exa_api_key = config.web.exa_api_key
     if exa_api_key is None:
         logger.warning("agent.web.exa.disabled_missing_key")
+        tools.append(mailbox_tool)
         return tools
 
     try:
@@ -569,6 +671,7 @@ def _build_tools(
             "agent.web.exa.disabled_missing_dependency dependency=langchain-exa error=%s",
             exc,
         )
+        tools.append(mailbox_tool)
         return tools
 
     configured_exa_max_results = config.web.exa_max_results
@@ -624,6 +727,7 @@ def _build_tools(
             exa_api_key=exa_api_key.get_secret_value(),
         )
     )
+    tools.append(mailbox_tool)
     return tools
 
 
@@ -644,6 +748,7 @@ def _log_registered_tools(tools: list[Any]) -> None:
         "update_scheduled_task",
         "cancel_scheduled_task",
     }
+    mailbox_names = {SESSION_MAILBOX_MESSAGE_TOOL_NAME}
     web_names = {
         "web_search",
         "web_extractor",
@@ -660,6 +765,8 @@ def _log_registered_tools(tools: list[Any]) -> None:
         elif name in document_names:
             categories["documents"].append(name)
         elif name in scheduled_task_names:
+            categories["other"].append(name)
+        elif name in mailbox_names:
             categories["other"].append(name)
         elif name in {
             MEMORY_SEARCH_TOOL_NAME,
@@ -697,6 +804,14 @@ def _build_middleware(
             secret_values=_config_secret_values(config),
             deepagents_event_debug=config.runtime.deepagents_event_debug,
         ),
+        RouteToolPolicyMiddleware(),
+        SubAgentTaskGuardMiddleware(
+            timeout_seconds=config.subagents.task_timeout_seconds,
+            retry_attempts=config.subagents.task_retry_attempts,
+        ),
+        HookLifecycleMiddleware(build_default_hook_runner(config.hooks)),
+        WorkspaceWriteGuardMiddleware(),
+        ToolArgumentValidationMiddleware(),
         ToolLoopGuardMiddleware(
             enabled=config.runtime.web_tool_loop_guard_enabled,
             final_answer_after_rounds=config.runtime.web_tool_final_answer_after_rounds,
@@ -847,6 +962,7 @@ def _interpreter_ptc_tools(tools: list[Any]) -> list[str | BaseTool]:
         "tavily_map_site",
         "tavily_crawl_site",
         "exa_semantic_search",
+        SESSION_MAILBOX_MESSAGE_TOOL_NAME,
         "TavilySearch",
         "TavilyExtract",
         "TavilyMap",

@@ -120,6 +120,7 @@ def test_tui_cli_uses_file_only_logging(monkeypatch, capsys) -> None:
     setup_calls = []
     load_calls = []
     app_configs = []
+    run_calls = []
 
     class FakeLogger:
         def info(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
@@ -129,7 +130,8 @@ def test_tui_cli_uses_file_only_logging(monkeypatch, capsys) -> None:
         def __init__(self, config) -> None:  # noqa: ANN001
             app_configs.append(config)
 
-        def run(self) -> None:
+        def run(self, **kwargs) -> None:  # noqa: ANN003
+            run_calls.append(kwargs)
             return None
 
     def fake_setup_logging(*args, **kwargs):  # noqa: ANN002, ANN003
@@ -154,6 +156,7 @@ def test_tui_cli_uses_file_only_logging(monkeypatch, capsys) -> None:
     assert len(app_configs) == 1
     assert str(app_configs[0].gateway_url) == "http://gateway.test/"
     assert app_configs[0].default_user_id == "user-1"
+    assert run_calls == [{"mouse": False}]
 
 
 def test_tui_cli_uses_persistent_device_user_id_by_default(
@@ -179,7 +182,7 @@ def test_tui_cli_uses_persistent_device_user_id_by_default(
 
             app_configs.append(config)
 
-        def run(self) -> None:
+        def run(self, **kwargs) -> None:  # noqa: ANN003, ARG002
             """Skip launching the actual Textual app."""
 
             return None
@@ -219,7 +222,7 @@ def test_tui_cli_omitted_gateway_url_allows_yaml_default(monkeypatch) -> None:
 
             app_configs.append(config)
 
-        def run(self) -> None:
+        def run(self, **kwargs) -> None:  # noqa: ANN003, ARG002
             """Skip launching the actual Textual app."""
 
             return None
@@ -267,7 +270,7 @@ def test_tui_cli_explicit_user_id_does_not_overwrite_device_identity(
 
             app_configs.append(config)
 
-        def run(self) -> None:
+        def run(self, **kwargs) -> None:  # noqa: ANN003, ARG002
             """Skip launching the actual Textual app."""
 
             return None
@@ -305,7 +308,7 @@ def test_channel_tui_cli_stops_before_app_when_disabled(monkeypatch: pytest.Monk
 
             app_configs.append(config)
 
-        def run(self) -> None:
+        def run(self, **kwargs) -> None:  # noqa: ANN003, ARG002
             raise AssertionError("OrangeTuiApp.run should not be called when disabled")
 
     def fake_setup_logging(*args, **kwargs):  # noqa: ANN002, ANN003
@@ -350,7 +353,7 @@ def test_channel_tui_cli_uses_supported_logging_module_name(
 
             app_configs.append(config)
 
-        def run(self) -> None:
+        def run(self, **kwargs) -> None:  # noqa: ANN003, ARG002
             """Skip launching the actual Textual app."""
 
             return None
@@ -970,38 +973,6 @@ def test_scheduler_worker_attaches_scheduler_runtime_logs() -> None:
     assert scheduler_logger.propagate is False
     assert scheduler_logger.handlers == [handler]
     assert [record.getMessage() for record in records] == ["scheduler runtime message"]
-
-
-def test_conversation_worker_attaches_gateway_runtime_logs() -> None:
-    """Verify conversation runtime messages reuse the worker logging handlers."""
-
-    from orange_gateway import cli
-
-    records = []
-
-    class RecordingHandler(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            """Capture emitted records without writing to the filesystem."""
-
-            records.append(record)
-
-    worker_logger = logging.getLogger("orange_gateway.gateway_conversation_worker")
-    worker_logger.setLevel(logging.INFO)
-    worker_logger.propagate = False
-    handler = RecordingHandler()
-    handler.setLevel(logging.INFO)
-    handler._orange_common_managed = True
-    worker_logger.addHandler(handler)
-
-    cli._attach_conversation_worker_loggers(worker_logger)
-
-    gateway_logger = logging.getLogger("orange_gateway")
-    gateway_logger.info("conversation runtime message")
-
-    assert gateway_logger.level == logging.INFO
-    assert gateway_logger.propagate is False
-    assert gateway_logger.handlers == [handler]
-    assert [record.getMessage() for record in records] == ["conversation runtime message"]
 
 
 def test_scheduler_worker_logger_attach_is_idempotent() -> None:

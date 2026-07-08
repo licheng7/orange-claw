@@ -1,0 +1,8 @@
+本次变更收敛 orange_workspace/<user_id> 的使用边界：
+
+1. 新增 workspace 意图分类器，将当前轮划分为 none、attachment、deliverable、coding、memory_only。
+2. Agent 服务层将 workspace_mode 写入 configurable、metadata 和 runtime context，供工具与中间件统一执行策略。
+3. 文档写入工具和文件写入 guard 只允许 attachment、deliverable、coding 三类任务持久化 workspace 文件。
+4. execute 审批链新增 workspace_mode 策略，普通对话和纯记忆确认禁止通过 shell 写入或执行 workspace 任务。
+5. 更新主 Agent 提示词和 shell 审核提示，明确 workspace 是按用户隔离的任务工作区，不是记忆存储或默认草稿盘。
+6. 增加 workspace 分类、文档工具、中间件和服务 runtime metadata 的回归测试。

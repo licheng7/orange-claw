@@ -1,0 +1,6 @@
+本次变更：
+
+1. 打开 agent.runtime.deepagents_event_debug，输出上下文组装阶段的调试日志。
+2. 打开 message_context_compose.context_log_enabled，输出节点10完整 context_json 和 messages_json。
+3. 打开 deepagents.context_log_enabled，输出最终进入 DeepAgents 的完整输入上下文。
+4. 同步更新 config/templates 下对应默认值，避免后续生成配置时又回到关闭状态。

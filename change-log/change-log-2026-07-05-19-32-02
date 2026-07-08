@@ -1,0 +1,6 @@
+本次变更：
+
+1. 修复 Gateway 会话 Redis 队列在复用已关闭 TCP transport 时直接报错的问题。
+2. 为 Redis conversation queue 的 enqueue 增加一次连接恢复重试：首次遇到连接类异常时，先断开 Redis 连接池，再重新创建命令并重试。
+3. Redis conversation queue 客户端启用 health_check_interval，降低 stale connection 被复用的概率。
+4. 补充回归测试，模拟 uvloop closed TCPTransport 场景，验证 enqueue 会断开连接池并重试成功。

@@ -3,14 +3,32 @@ logging:
   # 日志文件输出目录，相对项目根目录解析。
   log_dir: "log"
 
+# 浏览器 Web UI 渠道配置。
+# 是否允许启动内置 Python 静态文件服务。true：CLI 可启动；false：启动时报错退出。
 enabled: true
+
+# Web UI 服务监听地址。生产容器通常使用 "0.0.0.0"；本机开发可使用 "127.0.0.1"。
 host: "ui.example.invalid"
+
+# Web UI 服务监听端口，范围 1-65535。
 port: 3000
+
+# Gateway HTTP 基础地址；浏览器会从它派生 WebSocket 地址 /v1/ws 和取消接口 /v1/chat/cancel。
 gateway_url: "http://gateway.example.invalid:8080"
+
+# 兼容旧配置保留的默认 tenant。新的 /v1/ws 主流程不使用 tenant 参与队列 key；
+# 队列 key 固定按 source="web-ui"、user_id、session_id 生成。
 default_tenant_id: "default"
+
+# auto_generate_user_id=false 时使用的默认用户 ID；为空无意义且会被配置校验拒绝。
 default_user_id: "default"
+
+# 浏览器首次连接前使用的默认 session ID；Gateway 返回具体 session_id 后前端会同步并持久化。
 default_session_id: "default"
+
 # 是否让浏览器自动生成并持久化 device-<hex> 用户 ID（存 localStorage，跨刷新/会话复用，
 # 格式与 TUI 一致）。true：忽略 default_user_id，前端自动生成；false：使用 default_user_id。
 auto_generate_user_id: true
+
+# 浏览器标签页标题；为空无意义且会被配置校验拒绝。
 page_title: "Orange Claw Web UI"

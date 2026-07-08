@@ -1,5 +1,10 @@
 # ruff: noqa: I001,F403,F405
 from tests.agent_fakes import *  # noqa: F403
+from orange_agent.middleware.hook_lifecycle import HookLifecycleMiddleware
+from orange_agent.middleware.route_tool_policy import RouteToolPolicyMiddleware
+from orange_agent.middleware.subagent_task_guard import SubAgentTaskGuardMiddleware
+from orange_agent.middleware.tool_argument_validation import ToolArgumentValidationMiddleware
+from orange_agent.middleware.workspace_write_guard import WorkspaceWriteGuardMiddleware
 
 def test_bailian_chat_openai_bind_tools_preserves_builtin_and_converts_functions(
     monkeypatch,
@@ -42,6 +47,12 @@ def _install_fake_quickjs(monkeypatch) -> None:  # noqa: ANN001
     )
 
 
+def _subagent_by_name(subagents, name: str):  # noqa: ANN001, ANN202
+    """Return one DeepAgents subagent spec by name for focused assertions."""
+
+    return next(subagent for subagent in subagents if subagent["name"] == name)
+
+
 
 def test_build_agent_passes_reasoning_effort(monkeypatch) -> None:  # noqa: ANN001
     created_models = []
@@ -80,6 +91,21 @@ def test_build_agent_passes_reasoning_effort(monkeypatch) -> None:  # noqa: ANN0
         "langchain_openai",
         type("FakeLangChainOpenAI", (), {"ChatOpenAI": FakeChatOpenAI}),
     )
+    monkeypatch.setitem(
+        sys.modules,
+        "deepagents._models",
+        type(
+            "FailingDeepAgentsModels",
+            (),
+            {
+                "resolve_model": staticmethod(
+                    lambda model: (_ for _ in ()).throw(
+                        AssertionError(f"unexpected provider inference for {model}")
+                    )
+                )
+            },
+        ),
+    )
     _install_fake_quickjs(monkeypatch)
 
     config = AgentConfig(
@@ -105,6 +131,7 @@ def test_build_agent_passes_reasoning_effort(monkeypatch) -> None:  # noqa: ANN0
         "update_scheduled_task",
         "cancel_scheduled_task",
         "code_interpreter",
+        "send_session_mailbox_message",
     ]
     assert "定时任务路由" in agent.runtime["system_prompt"]
     assert "先用 execute/Shell 获取当前时间" in agent.runtime["system_prompt"]
@@ -112,14 +139,19 @@ def test_build_agent_passes_reasoning_effort(monkeypatch) -> None:  # noqa: ANN0
     assert "先计算出具体的带时区 first_fire_at" in agent.runtime["system_prompt"]
     assert 'recurrence_kind="hourly"' in agent.runtime["system_prompt"]
     assert '"interval_hours": N' in agent.runtime["system_prompt"]
-    assert len(agent.runtime["middleware"]) == 4
+    assert len(agent.runtime["middleware"]) == 9
     assert isinstance(agent.runtime["middleware"][0], ExecutionLoggingMiddleware)
-    assert isinstance(agent.runtime["middleware"][1], ToolLoopGuardMiddleware)
-    assert isinstance(agent.runtime["middleware"][2], DangerousExecuteApprovalMiddleware)
-    assert agent.runtime["middleware"][2].workspace_dir is None
-    assert agent.runtime["middleware"][2].workspace_manager is not None
-    assert isinstance(agent.runtime["middleware"][3], FakeCodeInterpreterMiddleware)
-    assert type(agent.runtime["middleware"][3]) is not FakeCodeInterpreterMiddleware
+    assert isinstance(agent.runtime["middleware"][1], RouteToolPolicyMiddleware)
+    assert isinstance(agent.runtime["middleware"][2], SubAgentTaskGuardMiddleware)
+    assert isinstance(agent.runtime["middleware"][3], HookLifecycleMiddleware)
+    assert isinstance(agent.runtime["middleware"][4], WorkspaceWriteGuardMiddleware)
+    assert isinstance(agent.runtime["middleware"][5], ToolArgumentValidationMiddleware)
+    assert isinstance(agent.runtime["middleware"][6], ToolLoopGuardMiddleware)
+    assert isinstance(agent.runtime["middleware"][7], DangerousExecuteApprovalMiddleware)
+    assert agent.runtime["middleware"][7].workspace_dir is None
+    assert agent.runtime["middleware"][7].workspace_manager is not None
+    assert isinstance(agent.runtime["middleware"][8], FakeCodeInterpreterMiddleware)
+    assert type(agent.runtime["middleware"][8]) is not FakeCodeInterpreterMiddleware
     assert FakeCodeInterpreterMiddleware.created[0]["tool_name"] == "eval"
     assert FakeCodeInterpreterMiddleware.created[0]["timeout"] == 5.0
     assert FakeCodeInterpreterMiddleware.created[0]["memory_limit"] == 67_108_864
@@ -138,6 +170,7 @@ def test_build_agent_passes_reasoning_effort(monkeypatch) -> None:  # noqa: ANN0
         "list_scheduled_tasks",
         "update_scheduled_task",
         "cancel_scheduled_task",
+        "send_session_mailbox_message",
     ]
     assert created_models[0]["model"] == "gpt-5.5"
     assert created_models[0]["reasoning_effort"] == "high"
@@ -208,16 +241,22 @@ def test_build_agent_enables_bailian_responses_api_only_for_bailian_provider(
         provider_name="bailian",
         api_key="secret-key",
         base_url="https://example.test/v1",
-        model="gpt-5.5",
+        model="qwen3.7-max",
         skills={"paths": []},
     )
     build_agent(bailian_config)
     assert created_models[0]["use_responses_api"] is True
     assert created_models[0]["extra_body"] == {"enable_thinking": True}
+    assert created_models[1]["model"] == "qwen3.7-max"
+    assert created_models[1]["base_url"] == "https://example.test/v1"
+    assert created_models[1]["use_responses_api"] is True
+    assert created_models[1]["extra_body"] == {"enable_thinking": True}
 
 
-def test_build_agent_passes_empty_subagents_without_definitions(monkeypatch) -> None:  # noqa: ANN001
-    """Verify default SubAgent registry with no definitions preserves empty handoff."""
+def test_build_agent_registers_builtin_branch_task_without_definitions(
+    monkeypatch,
+) -> None:  # noqa: ANN001
+    """Verify default SubAgent registry registers the built-in branch task."""
 
     registered_profiles = []
 
@@ -266,9 +305,69 @@ def test_build_agent_passes_empty_subagents_without_definitions(monkeypatch) -> 
 
     agent = build_agent(config)
 
-    assert agent.runtime["subagents"] == []
+    subagents = agent.runtime["subagents"]
+    assert [subagent["name"] for subagent in subagents] == ["branch_task"]
+    branch_task = subagents[0]
+    assert "isolated" in branch_task["description"]
+    assert "simple chat" in branch_task["description"]
+    assert _tool_names(branch_task["tools"]) == ["read_document", "code_interpreter"]
+    assert branch_task["model"] == "gpt-5.5"
+    assert branch_task["middleware"][0].run_limit == 12
+    assert "skills" not in branch_task
     profile = registered_profiles[0][0][1]
     assert profile.kwargs["general_purpose_subagent"].kwargs == {"enabled": True}
+
+
+def test_build_agent_skips_builtin_branch_task_when_disabled(monkeypatch) -> None:  # noqa: ANN001
+    """Verify branch_task_enabled=false keeps the sync SubAgent list empty."""
+
+    class FakeChatOpenAI:
+        def __init__(self, **kwargs) -> None:  # noqa: ANN003
+            self.kwargs = kwargs
+
+    class FakeDeepAgents:
+        class HarnessProfile:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.kwargs = kwargs
+
+        class GeneralPurposeSubagentProfile:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.kwargs = kwargs
+
+        @staticmethod
+        def register_harness_profile(*args, **kwargs) -> None:  # noqa: ANN002, ANN003
+            return None
+
+        @staticmethod
+        def create_deep_agent(**kwargs):  # noqa: ANN003, ANN205
+            return kwargs
+
+    monkeypatch.setattr("orange_agent.agent._OPENAI_HARNESS_PROFILE_REGISTERED", False)
+    monkeypatch.setitem(sys.modules, "deepagents", FakeDeepAgents)
+    monkeypatch.setitem(
+        sys.modules,
+        "deepagents.backends.store",
+        type("FakeStoreModule", (), {"StoreBackend": object}),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "langchain_openai",
+        type("FakeLangChainOpenAI", (), {"ChatOpenAI": FakeChatOpenAI}),
+    )
+    _install_fake_quickjs(monkeypatch)
+
+    config = AgentConfig(
+        provider_name="gpt1",
+        api_key="secret-key",
+        base_url="https://example.test/v1",
+        model="gpt-5.5",
+        skills={"paths": []},
+        subagents={"branch_task_enabled": False},
+    )
+
+    agent = build_agent(config)
+
+    assert agent.runtime["subagents"] == []
 
 
 def test_build_agent_passes_empty_subagents_when_registry_disabled(
@@ -416,7 +515,7 @@ def test_build_agent_passes_configured_subagents(monkeypatch) -> None:  # noqa: 
         api_key="secret-key",
         base_url="https://example.test/v1",
         model="gpt-5.5",
-        skills={"paths": []},
+        skills={"paths": [Path("/tmp/shared-skills")]},
         subagents={
             "enabled": True,
             "definitions": [
@@ -451,29 +550,134 @@ def test_build_agent_passes_configured_subagents(monkeypatch) -> None:  # noqa: 
 
     subagents = agent.runtime["subagents"]
     assert [subagent["name"] for subagent in subagents] == [
+        "branch_task",
         "document-reviewer",
         "scheduler",
     ]
-    assert subagents[0]["description"] == "Review documents."
-    assert subagents[0]["system_prompt"] == "Review the document and report findings."
-    assert _tool_names(subagents[0]["tools"]) == ["read_document", "memory_search"]
-    assert "model" not in subagents[0]
-    assert "skills" not in subagents[0]
-    assert _tool_names(subagents[1]["tools"]) == [
+    branch_task = _subagent_by_name(subagents, "branch_task")
+    assert isinstance(branch_task["model"], FakeChatOpenAI)
+    assert branch_task["model"].kwargs["model"] == "gpt-5.5"
+    assert branch_task["model"].kwargs["base_url"] == "https://example.test/v1"
+    assert branch_task["model"].kwargs["use_responses_api"] is True
+    assert branch_task["skills"] == ["/skills/shared-skills/"]
+    assert branch_task["middleware"][0].run_limit == 12
+    assert "write_document" not in _tool_names(branch_task["tools"])
+    assert "send_session_mailbox_message" not in _tool_names(branch_task["tools"])
+    assert _tool_names(branch_task["tools"]) == [
+        "read_document",
+        "memory_search",
+        "read_short_term_memory_by_id",
+        "recall_full_short_term_memory_by_id",
+        "code_interpreter",
+    ]
+    document_reviewer = _subagent_by_name(subagents, "document-reviewer")
+    assert document_reviewer["description"] == "Review documents."
+    assert document_reviewer["system_prompt"] == "Review the document and report findings."
+    assert _tool_names(document_reviewer["tools"]) == ["read_document", "memory_search"]
+    assert isinstance(document_reviewer["model"], FakeChatOpenAI)
+    assert document_reviewer["model"].kwargs["model"] == "gpt-5.5"
+    assert document_reviewer["model"].kwargs["base_url"] == "https://example.test/v1"
+    assert document_reviewer["model"].kwargs["use_responses_api"] is True
+    assert document_reviewer["skills"] == ["/skills/shared-skills/"]
+    scheduler = _subagent_by_name(subagents, "scheduler")
+    assert _tool_names(scheduler["tools"]) == [
         "cancel_scheduled_task",
         "create_scheduled_task",
         "list_scheduled_tasks",
         "update_scheduled_task",
     ]
-    assert isinstance(subagents[1]["model"], FakeResolvedModel)
-    assert subagents[1]["model"].model == "openai:gpt-5.5"
-    assert subagents[1]["response_format"] == {"type": "json_object"}
+    assert isinstance(scheduler["model"], FakeResolvedModel)
+    assert scheduler["model"].model == "openai:gpt-5.5"
+    assert scheduler["response_format"] == {"type": "json_object"}
     profile = registered_profiles[0][0][1]
     assert profile.kwargs["general_purpose_subagent"].kwargs == {"enabled": True}
     assert len(resolved_models) == 1
-    subagents[1]["model"].bind_tools([{"type": "web_extractor"}, lambda x: x])
-    assert resolved_models[0].bind_calls[0]["tools"][0] == {"type": "web_extractor"}
-    assert resolved_models[0].bind_calls[0]["tools"][1]["type"] == "function"
+    scheduler["model"].bind_tools([{"type": "web_extractor"}, lambda x: x])
+    assert scheduler["model"].bind_calls[0]["tools"][0] == {"type": "web_extractor"}
+    assert scheduler["model"].bind_calls[0]["tools"][1]["type"] == "function"
+
+
+def test_build_agent_passes_configured_async_subagents(monkeypatch) -> None:  # noqa: ANN001
+    """Verify enabled AsyncSubAgent definitions are converted to DeepAgents specs."""
+
+    registered_profiles = []
+
+    class FakeChatOpenAI:
+        def __init__(self, **kwargs) -> None:  # noqa: ANN003
+            self.kwargs = kwargs
+
+    class FakeDeepAgents:
+        class HarnessProfile:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.kwargs = kwargs
+
+        class GeneralPurposeSubagentProfile:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.kwargs = kwargs
+
+        @staticmethod
+        def register_harness_profile(*args, **kwargs) -> None:  # noqa: ANN002, ANN003
+            registered_profiles.append((args, kwargs))
+
+        @staticmethod
+        def create_deep_agent(**kwargs):  # noqa: ANN003, ANN205
+            return kwargs
+
+    monkeypatch.setattr("orange_agent.agent._OPENAI_HARNESS_PROFILE_REGISTERED", False)
+    monkeypatch.setitem(sys.modules, "deepagents", FakeDeepAgents)
+    monkeypatch.setitem(
+        sys.modules,
+        "deepagents.backends.store",
+        type("FakeStoreModule", (), {"StoreBackend": object}),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "langchain_openai",
+        type("FakeLangChainOpenAI", (), {"ChatOpenAI": FakeChatOpenAI}),
+    )
+    _install_fake_quickjs(monkeypatch)
+
+    config = AgentConfig(
+        provider_name="gpt1",
+        api_key="secret-key",
+        base_url="https://example.test/v1",
+        model="gpt-5.5",
+        skills={"paths": []},
+        async_subagents={
+            "enabled": True,
+            "definitions": [
+                {
+                    "name": "document-reviewer-async",
+                    "description": "Review documents asynchronously.",
+                    "graph_id": "document-reviewer-graph",
+                    "url": "https://async-agent.example.invalid",
+                    "headers": {"authorization": "Bearer test-token"},
+                    "callback": {
+                        "enabled": True,
+                        "topic": "orange-claw.agent.async-subagent.completed",
+                    },
+                },
+            ],
+        },
+    )
+
+    agent = build_agent(config)
+
+    async_subagents = [
+        subagent for subagent in agent.runtime["subagents"] if "graph_id" in subagent
+    ]
+    assert len(async_subagents) == 1
+    assert async_subagents[0]["name"] == "document-reviewer-async"
+    assert async_subagents[0]["description"] == "Review documents asynchronously."
+    assert async_subagents[0]["graph_id"] == "document-reviewer-graph"
+    assert async_subagents[0]["url"] == "https://async-agent.example.invalid"
+    assert async_subagents[0]["headers"] == {"authorization": "Bearer test-token"}
+    assert async_subagents[0]["callback"] == {
+        "enabled": True,
+        "topic": "orange-claw.agent.async-subagent.completed",
+    }
+    profile = registered_profiles[0][0][1]
+    assert profile.kwargs["general_purpose_subagent"].kwargs == {"enabled": True}
 
 
 def test_build_agent_keeps_non_bailian_subagent_model_as_string(monkeypatch) -> None:  # noqa: ANN001
@@ -519,7 +723,7 @@ def test_build_agent_keeps_non_bailian_subagent_model_as_string(monkeypatch) -> 
         api_key="secret-key",
         base_url="https://example.test/v1",
         model="gpt-5.5",
-        skills={"paths": []},
+        skills={"paths": [Path("/tmp/shared-skills")]},
         subagents={
             "enabled": True,
             "definitions": [
@@ -536,7 +740,8 @@ def test_build_agent_keeps_non_bailian_subagent_model_as_string(monkeypatch) -> 
 
     agent = build_agent(config)
 
-    assert agent.runtime["subagents"][0]["model"] == "openai:gpt-5.5"
+    scheduler = _subagent_by_name(agent.runtime["subagents"], "scheduler")
+    assert scheduler["model"] == "openai:gpt-5.5"
 
 
 def test_build_agent_enables_general_purpose_profile_when_configured(
@@ -852,18 +1057,22 @@ def test_build_agent_registers_tavily_tools_when_web_enabled(monkeypatch) -> Non
         "update_scheduled_task",
         "cancel_scheduled_task",
         "code_interpreter",
+        "extract_page_images",
         "tavily_search",
         "tavily_extract",
         "tavily_map_site",
         "tavily_crawl_site",
         "exa_semantic_search",
+        "send_session_mailbox_message",
     ]
     assert agent.runtime["tools"][9] == {"type": "code_interpreter"}
-    assert isinstance(agent.runtime["tools"][10], FakeTavilySearch)
-    assert isinstance(agent.runtime["tools"][11], FakeTavilyExtract)
-    assert isinstance(agent.runtime["tools"][12], FakeTavilyMap)
-    assert isinstance(agent.runtime["tools"][13], FakeTavilyCrawl)
-    assert isinstance(agent.runtime["tools"][14], FakeExaSearchResults)
+    assert agent.runtime["tools"][10].name == "extract_page_images"
+    assert isinstance(agent.runtime["tools"][11], FakeTavilySearch)
+    assert isinstance(agent.runtime["tools"][12], FakeTavilyExtract)
+    assert isinstance(agent.runtime["tools"][13], FakeTavilyMap)
+    assert isinstance(agent.runtime["tools"][14], FakeTavilyCrawl)
+    assert isinstance(agent.runtime["tools"][15], FakeExaSearchResults)
+    assert agent.runtime["tools"][16].name == "send_session_mailbox_message"
     assert created_tavily_tools == [
         (
             "search",
@@ -930,7 +1139,7 @@ def test_build_agent_registers_tavily_tools_when_web_enabled(monkeypatch) -> Non
             "exa_api_key": "exa-test",
         }
     ]
-    assert agent.runtime["tools"][14]._run(query="semantic query")["num_results"] == 9
+    assert agent.runtime["tools"][15]._run(query="semantic query")["num_results"] == 9
     ptc_tools = FakeCodeInterpreterMiddleware.created[0]["ptc"]
     assert all(isinstance(tool, str | BaseTool) for tool in ptc_tools)
     assert _tool_names(ptc_tools) == [
@@ -947,6 +1156,7 @@ def test_build_agent_registers_tavily_tools_when_web_enabled(monkeypatch) -> Non
         "tavily_map_site",
         "tavily_crawl_site",
         "exa_semantic_search",
+        "send_session_mailbox_message",
     ]
     assert "execute" not in ptc_tools
     assert created_models[0]["model"] == "gpt-5.5"
@@ -1014,12 +1224,16 @@ def test_build_agent_registers_bailian_web_tools_when_web_enabled(monkeypatch) -
         "update_scheduled_task",
         "cancel_scheduled_task",
         "code_interpreter",
+        "extract_page_images",
         "web_search",
         "web_extractor",
+        "send_session_mailbox_message",
     ]
     assert agent.runtime["tools"][9] == {"type": "code_interpreter"}
-    assert agent.runtime["tools"][10] == {"type": "web_search"}
-    assert agent.runtime["tools"][11] == {"type": "web_extractor"}
+    assert agent.runtime["tools"][10].name == "extract_page_images"
+    assert agent.runtime["tools"][11] == {"type": "web_search"}
+    assert agent.runtime["tools"][12] == {"type": "web_extractor"}
+    assert agent.runtime["tools"][13].name == "send_session_mailbox_message"
     assert created_models[0]["use_responses_api"] is True
     assert created_models[0]["extra_body"] == {"enable_thinking": True}
 
@@ -1074,7 +1288,7 @@ async def test_quickjs_middleware_filters_bailian_dict_tools_only_for_ptc(
         skills={"paths": []},
     )
     agent = build_agent(config)
-    middleware = agent.runtime["middleware"][3]
+    middleware = agent.runtime["middleware"][8]
     request = ModelRequest(
         model=SimpleNamespace(),
         messages=[HumanMessage(content="summarize this URL")],
@@ -1099,6 +1313,8 @@ async def test_quickjs_middleware_filters_bailian_dict_tools_only_for_ptc(
         "list_scheduled_tasks",
         "update_scheduled_task",
         "cancel_scheduled_task",
+        "extract_page_images",
+        "send_session_mailbox_message",
     ]
     assert _tool_names(handled_tools) == [
         "ask_user",
@@ -1111,8 +1327,10 @@ async def test_quickjs_middleware_filters_bailian_dict_tools_only_for_ptc(
         "update_scheduled_task",
         "cancel_scheduled_task",
         "code_interpreter",
+        "extract_page_images",
         "web_search",
         "web_extractor",
+        "send_session_mailbox_message",
     ]
 
 
@@ -1212,6 +1430,7 @@ def test_build_agent_preserves_basetool_instances_in_quickjs_ptc(monkeypatch) ->
         "cancel_scheduled_task",
         "tavily_search",
         "tavily_extract",
+        "send_session_mailbox_message",
     ]
     assert ptc_tools[8] is base_tool
 
@@ -1566,6 +1785,8 @@ def test_build_agent_skips_tavily_tools_when_dependency_missing(
         "update_scheduled_task",
         "cancel_scheduled_task",
         "code_interpreter",
+        "extract_page_images",
+        "send_session_mailbox_message",
     ]
     messages = [record.getMessage() for record in caplog.records]
     assert _logged(messages, "agent.web.disabled_missing_dependency")
@@ -1792,6 +2013,7 @@ def test_build_agent_skips_document_tools_when_disabled(monkeypatch) -> None:  #
         "update_scheduled_task",
         "cancel_scheduled_task",
         "code_interpreter",
+        "send_session_mailbox_message",
     ]
 
 
@@ -1972,6 +2194,9 @@ def test_build_agent_passes_persistence_to_deepagents(monkeypatch) -> None:  # n
     assert "query_rewrite" not in _tool_names(agent.runtime["tools"])
     assert "路径命名空间规则" in agent.runtime["system_prompt"]
     assert "orange_workspace 和沙箱 workspace" in agent.runtime["system_prompt"]
+    assert "按用户隔离的任务工作区" in agent.runtime["system_prompt"]
+    assert "不是记忆存储" in agent.runtime["system_prompt"]
+    assert "attachment、deliverable 或 coding" in agent.runtime["system_prompt"]
     assert "MongoDB 内部记忆键" in agent.runtime["system_prompt"]
     assert "不是 workspace 路径" in agent.runtime["system_prompt"]
     assert "记忆检索路由" in agent.runtime["system_prompt"]
@@ -2226,8 +2451,12 @@ def test_build_agent_keeps_skills_out_of_filesystem_backend(monkeypatch, tmp_pat
 
     agent = build_agent(config)
 
-    assert agent.runtime["skills"] is None
-    assert agent.runtime["backend"] is None
+    assert agent.runtime["skills"] == ["/skills/skills/"]
+    backend = agent.runtime["backend"]
+    assert backend is not None
+    assert type(backend).__name__ == "CompositeBackend"
+    assert type(backend.default).__name__ == "StateBackend"
+    assert set(backend.routes) == {"/skills/skills/"}
     assert str(skill_root) not in str(agent.runtime)
 
 
@@ -2297,10 +2526,13 @@ def test_build_agent_keeps_memory_and_skills_out_of_workspace_backend(
 
     agent = build_agent(config)
 
-    assert agent.runtime["skills"] is None
+    assert agent.runtime["skills"] == ["/skills/skill-one/", "/skills/skill-two/"]
     backend = agent.runtime["backend"]
     assert callable(backend)
-    assert backend(_runtime_for_user("user-1")) is fake_sandbox
+    resolved_backend = backend(_runtime_for_user("user-1"))
+    assert type(resolved_backend).__name__ == "CompositeBackend"
+    assert resolved_backend.default is fake_sandbox
+    assert set(resolved_backend.routes) == {"/skills/skill-one/", "/skills/skill-two/"}
     assert created_sandbox_configs[0].workspace_dir == tmp_path.resolve() / "user-1"
     assert agent.runtime["store"] is fake_store
     assert agent.runtime["memory"] is None
@@ -2359,6 +2591,147 @@ def test_build_agent_omits_skills_when_paths_empty(monkeypatch) -> None:  # noqa
     assert agent.runtime["backend"] is None
 
 
+def test_build_agent_subagent_inherits_main_skills_and_model_when_omitted(
+    monkeypatch,
+) -> None:  # noqa: ANN001
+    """Verify a subagent without explicit skills or model inherits the main agent settings."""
+
+    class FakeChatOpenAI:
+        def __init__(self, **kwargs) -> None:  # noqa: ANN003
+            self.kwargs = kwargs
+
+    class FakeDeepAgents:
+        class HarnessProfile:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.kwargs = kwargs
+
+        class GeneralPurposeSubagentProfile:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.kwargs = kwargs
+
+        @staticmethod
+        def register_harness_profile(*args, **kwargs) -> None:  # noqa: ANN002, ANN003
+            return None
+
+        @staticmethod
+        def create_deep_agent(**kwargs):  # noqa: ANN003, ANN205
+            return kwargs
+
+    monkeypatch.setattr("orange_agent.agent._OPENAI_HARNESS_PROFILE_REGISTERED", False)
+    monkeypatch.setitem(sys.modules, "deepagents", FakeDeepAgents)
+    monkeypatch.setitem(
+        sys.modules,
+        "deepagents.backends.store",
+        type("FakeStoreModule", (), {"StoreBackend": object}),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "langchain_openai",
+        type("FakeLangChainOpenAI", (), {"ChatOpenAI": FakeChatOpenAI}),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "deepagents._models",
+        type(
+            "FakeDeepAgentsModels",
+            (),
+            {
+                "resolve_model": staticmethod(lambda model: model),
+            },
+        ),
+    )
+    _install_fake_quickjs(monkeypatch)
+
+    config = AgentConfig(
+        provider_name="gpt1",
+        api_key="secret-key",
+        base_url="https://example.test/v1",
+        model="gpt-5.5",
+        skills={"paths": []},
+        subagents={
+            "enabled": True,
+            "definitions": [
+                {
+                    "name": "inherit-all",
+                    "description": "Inherit the main agent capabilities.",
+                    "system_prompt": "Use the shared model and skills.",
+                    "tools": ["read_document"],
+                },
+            ],
+        },
+    )
+
+    agent = build_agent(config)
+
+    subagent = _subagent_by_name(agent.runtime["subagents"], "inherit-all")
+    assert subagent["model"] == "gpt-5.5"
+    assert "skills" not in subagent
+
+
+def test_build_agent_subagent_explicit_empty_skills_stays_empty(monkeypatch) -> None:  # noqa: ANN001
+    """Verify an explicit empty skills list disables subagent skills loading."""
+
+    class FakeChatOpenAI:
+        def __init__(self, **kwargs) -> None:  # noqa: ANN003
+            self.kwargs = kwargs
+
+    class FakeDeepAgents:
+        class HarnessProfile:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.kwargs = kwargs
+
+        class GeneralPurposeSubagentProfile:
+            def __init__(self, **kwargs) -> None:  # noqa: ANN003
+                self.kwargs = kwargs
+
+        @staticmethod
+        def register_harness_profile(*args, **kwargs) -> None:  # noqa: ANN002, ANN003
+            return None
+
+        @staticmethod
+        def create_deep_agent(**kwargs):  # noqa: ANN003, ANN205
+            return kwargs
+
+    monkeypatch.setattr("orange_agent.agent._OPENAI_HARNESS_PROFILE_REGISTERED", False)
+    monkeypatch.setitem(sys.modules, "deepagents", FakeDeepAgents)
+    monkeypatch.setitem(
+        sys.modules,
+        "deepagents.backends.store",
+        type("FakeStoreModule", (), {"StoreBackend": object}),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "langchain_openai",
+        type("FakeLangChainOpenAI", (), {"ChatOpenAI": FakeChatOpenAI}),
+    )
+    _install_fake_quickjs(monkeypatch)
+
+    config = AgentConfig(
+        provider_name="gpt1",
+        api_key="secret-key",
+        base_url="https://example.test/v1",
+        model="gpt-5.5",
+        skills={"paths": [Path("/tmp/shared-skills")]},
+        subagents={
+            "enabled": True,
+            "definitions": [
+                {
+                    "name": "empty-skills",
+                    "description": "Keep this subagent skills-free.",
+                    "system_prompt": "Do not load skills.",
+                    "tools": ["read_document"],
+                    "skills": [],
+                },
+            ],
+        },
+    )
+
+    agent = build_agent(config)
+
+    subagent = _subagent_by_name(agent.runtime["subagents"], "empty-skills")
+    assert subagent["skills"] == []
+
+
 
 def test_build_agent_omits_interpreter_when_disabled(monkeypatch) -> None:  # noqa: ANN001
     class FakeChatOpenAI:
@@ -2406,12 +2779,17 @@ def test_build_agent_omits_interpreter_when_disabled(monkeypatch) -> None:  # no
 
     agent = build_agent(config)
 
-    assert len(agent.runtime["middleware"]) == 3
+    assert len(agent.runtime["middleware"]) == 8
     assert isinstance(agent.runtime["middleware"][0], ExecutionLoggingMiddleware)
-    assert isinstance(agent.runtime["middleware"][1], ToolLoopGuardMiddleware)
-    assert isinstance(agent.runtime["middleware"][2], DangerousExecuteApprovalMiddleware)
-    assert agent.runtime["middleware"][2].workspace_dir is None
-    assert agent.runtime["middleware"][2].workspace_manager is not None
+    assert isinstance(agent.runtime["middleware"][1], RouteToolPolicyMiddleware)
+    assert isinstance(agent.runtime["middleware"][2], SubAgentTaskGuardMiddleware)
+    assert isinstance(agent.runtime["middleware"][3], HookLifecycleMiddleware)
+    assert isinstance(agent.runtime["middleware"][4], WorkspaceWriteGuardMiddleware)
+    assert isinstance(agent.runtime["middleware"][5], ToolArgumentValidationMiddleware)
+    assert isinstance(agent.runtime["middleware"][6], ToolLoopGuardMiddleware)
+    assert isinstance(agent.runtime["middleware"][7], DangerousExecuteApprovalMiddleware)
+    assert agent.runtime["middleware"][7].workspace_dir is None
+    assert agent.runtime["middleware"][7].workspace_manager is not None
 
 
 

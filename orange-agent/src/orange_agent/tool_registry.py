@@ -3,6 +3,7 @@
 SUBAGENT_TOOL_GROUPS: dict[str, frozenset[str]] = {
     "core": frozenset({"ask_user", "report_progress"}),
     "documents": frozenset({"read_document", "write_document", "edit_document"}),
+    "mailbox": frozenset({"send_session_mailbox_message"}),
     "web": frozenset(
         {
             "web_search",

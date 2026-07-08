@@ -1,0 +1,43 @@
+# 变更记录 2026-06-27-11-27-35
+
+## 背景
+
+接上一轮，深入排查两个遗留疑点：①「历史记忆检索完成，找到 **0** 条」与日志中实际有结果不符；②模型一轮内为何调用两次 `memory_search`。
+
+## 调查结论
+
+### Bug #1（真实代码缺陷，已修复）：记忆检索数量恒显示 0
+
+`on_tool_end` 事件里 LangGraph 传给 `data["output"]` 的是 **`ToolMessage` 对象**（JSON 在其 `.content` 上），不是裸字符串。
+
+- 日志预览路径 `truncate_tool_output → _tool_output_text` 用 `getattr(value, "content", value)` 取内容，所以日志正确显示 JSON。
+- 但 `_memory_search_result_count` / `_memory_inspect_result_count` 直接 `output = data.get("output"); if not isinstance(output, str): return 0`——`ToolMessage` 不是 `str`，**立刻返回 0**，无论实际多少条。于是 UI 永远显示「找到 0 条 / 返回 0 条」。
+
+测试为何没抓到：`tests/agent_fakes.py` 的 `MemorySearchRuntime` / `LongTermMemoryManagerRuntime` 把 `output` 造成了**字符串**，与生产的 `ToolMessage` 不一致，掩盖了缺陷。
+
+### Bug #2（非代码缺陷）：一轮两次 memory_search
+
+截图那轮（trace `oc-5c92c1cb`）日志显示模型**主动**发起两次查询（`"我的名字 可爱的橘橘橘 改名 名字"` 与 `"橘橘橘 agent名字 命名"`），`工具调用数=2`，两个不同 run_id。非重复发射、非重试、非子代理、非循环——是模型第一次没搜到名字后自己换词再搜。根因仍是「改名从未写入长期记忆」（见上一轮 identity guard 变更的遗留项），不是显示层或工具层 bug。显示侧已在上一轮折叠为一行。
+
+## 改动明细
+
+### `orange-agent/src/orange_agent/service/app.py`
+- 新增 `_tool_end_output_json(event)`：统一从 `on_tool_end` 取输出，先 `getattr(output, "content", output)` 解包 `ToolMessage` 再 `json.loads`，返回 dict 或 None，并加 docstring 说明 ToolMessage 包装这一非显然点。
+- `_memory_search_result_count` / `_memory_inspect_result_count` 改为复用该 helper，删除原 `isinstance(output, str)` 直接 bail 的逻辑。
+
+### `tests/agent_fakes.py`
+- `MemorySearchRuntime`、`LongTermMemoryManagerRuntime` 的 `on_tool_end` 输出改为真实的 `ToolMessage(tool_call_id=..., content=json.dumps(...))`，忠实复现生产路径。若计数 bug 未修，现有「找到 2 条 / 返回 3 条」断言会变成 0 而失败——形成强回归锁。
+
+### `tests/test_agent_service_streaming.py`
+- 两个 memory trace 测试的 `tool_start`/`tool_end` 期望补上 `group`（`tool:memory-run-1` / `tool:memory-manager-run-1`），与现网 group 机制一致（此前为既有的过期断言）。
+
+## 验证
+
+- `pytest`：test_memory_route_gate_node / test_prompts / test_graph_config / test_tui_app / test_agent_config / test_agent_build 共 440 项通过；两个 memory trace 计数测试（现走真实 ToolMessage 路径）通过。
+- `ruff check` 全部通过。
+
+## 备注：本轮的 git 状态恢复
+
+排查中为对比基线多次执行了 `git stash; pytest; git stash pop`。`git stash pop` 因 `__pycache__/*.pyc`（pytest 运行时再生成）冲突而失败并保留 stash，导致前几轮的源码改动一度退回工作区、被困在 stash 中。已通过 `git checkout "stash@{1}" -- <各源码/测试文件>` 逐文件无冲突恢复，核对所有改动均回到工作区（identity guard、model_max_retries、TUI 单行折叠、计数修复、group 断言等 grep 计数全部命中），随后清理两个过期 stash，`git stash list` 现为空。
+
+教训：本仓库 `__pycache__` 未被忽略且参与 stash，`stash + 运行测试 + pop` 易在 pyc 上冲突。后续如需基线对比，改用 `git stash -- <仅文本文件>` 或 worktree，避免再次纠缠。

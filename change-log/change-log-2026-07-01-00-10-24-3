@@ -1,0 +1,1 @@
+修复 channel egress 相关测试中已废弃的 conversation.kafka.enabled 旧构造，改为使用当前 GatewayConfig 默认值。

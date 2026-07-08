@@ -1,0 +1,4 @@
+本次变更：
+1. 完成 AsyncSubAgent 配置、构建与导出接线。
+2. 完成 common Kafka completion middleware 及回归测试。
+3. 补齐配置模板、imports 和 build 测试。

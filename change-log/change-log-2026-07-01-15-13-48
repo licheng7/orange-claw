@@ -1,0 +1,7 @@
+本次变更内容：
+
+1. 更新 Agent 构建测试中的 middleware 数量和顺序预期，覆盖新增的 MemoryOnlyToolGuardMiddleware。
+2. 将 Gateway Redis conversation queue 改为 claim/processing/ack 语义，避免 worker 在持久化前崩溃时丢失已 pop 的用户消息。
+3. 长期记忆重复投递判断新增 entries 内部 source_turn_id/source_turn_ids 检查，避免 Kafka post-turn 重放导致重复写入。
+4. Milvus prediction 删除保留原始主键类型，避免 int64 主键被转换为字符串后删除失败。
+5. 新增 Redis queue、长期记忆幂等和 prediction 删除主键类型的回归测试。

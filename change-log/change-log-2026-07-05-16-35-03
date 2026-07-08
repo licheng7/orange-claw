@@ -1,0 +1,12 @@
+本次变更：
+
+1. Gateway 的 new session 创建结果新增被失效旧 session 列表，命令处理层可读取旧 session id。
+2. Redis 会话队列新增 clear_session 能力，按 conversation_key 幂等清理 queue、processing、lease、idle、dedupe、ready 信号和 processing lease 索引。
+3. WebSocket /new-session 命令在 session.created 返回后，使用进程级后台任务清理旧 session 的 Redis 队列。
+4. 补充测试覆盖 new-session 后旧队列清理，以及 Redis 队列 queued/processing/ready signal 的清理行为。
+
+验证：
+
+1. python -m pytest tests/test_gateway_session_store.py tests/test_conversation_redis_queue.py tests/test_gateway.py::test_websocket_new_session_command_creates_session_without_agent_call tests/test_gateway.py::test_websocket_new_session_command_clears_invalidated_session_queue -q
+2. python -m pytest tests/test_gateway.py -q -k "new_session or queue_enabled_enqueues_message_without_agent_call"
+3. python -m ruff check orange-gateway/src/orange_gateway/sessions/store.py orange-gateway/src/orange_gateway/sessions/__init__.py orange-gateway/src/orange_gateway/session_store.py orange-gateway/src/orange_gateway/commands/remote.py orange-gateway/src/orange_gateway/conversation/redis_queue.py orange-gateway/src/orange_gateway/api/websocket/handler.py tests/test_gateway.py tests/test_gateway_session_store.py tests/test_conversation_redis_queue.py

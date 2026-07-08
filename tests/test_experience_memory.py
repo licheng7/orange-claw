@@ -390,6 +390,61 @@ def test_experience_memory_inserts_structured_lesson_without_trigger_reasons() -
     assert "tool" in vector_store.inserts[0]["trigger_reasons"]
 
 
+def test_experience_memory_skips_duplicate_source_turn_id() -> None:
+    """Verify an already stored source turn does not create another lesson."""
+
+    embeddings = FakeEmbeddings()
+    chat = FakeChatModel([_lesson_response(trigger_reasons=[])])
+    vector_store = FakeVectorStore(
+        candidates=[
+            {
+                "id": "lesson-1",
+                "source_turn_id": "turn-1",
+                "scenario": "existing",
+                "lesson": "existing",
+            }
+        ]
+    )
+    memory = ExperienceLessonMemory(
+        config=_config(),
+        chat_model=chat,
+        embeddings=embeddings,
+        vector_store=vector_store,
+    )
+
+    asyncio.run(memory.store_from_turn(_turn()))
+
+    assert vector_store.inserts == []
+
+
+def test_experience_memory_uses_search_dedupe_when_store_has_no_list_recent() -> None:
+    """Custom vector stores without list_recent still use the existing search dedupe."""
+
+    embeddings = FakeEmbeddings()
+    chat = FakeChatModel([_lesson_response(trigger_reasons=[])])
+    vector_store = FakeVectorStore(
+        candidates=[
+            {
+                "id": "lesson-1",
+                "source_turn_id": "turn-1",
+                "scenario": "existing",
+                "lesson": "existing",
+            }
+        ]
+    )
+    memory = ExperienceLessonMemory(
+        config=_config(),
+        chat_model=chat,
+        embeddings=embeddings,
+        vector_store=vector_store,
+    )
+
+    asyncio.run(memory.store_from_turn(_turn()))
+
+    assert len(vector_store.searches) == 1
+    assert vector_store.inserts == []
+
+
 def test_experience_memory_skips_invalid_gate_lesson_text() -> None:
     embeddings = FakeEmbeddings()
     vector_store = FakeVectorStore()
@@ -1549,13 +1604,19 @@ def test_milvus_experience_store_lists_recent_lessons_for_user_session() -> None
         metric_type="COSINE",
     )
 
-    results = store.list_recent(user_id="user-1", session_id="session-1", limit=2)
+    results = store.list_recent(
+        user_id="user-1",
+        session_id="session-1",
+        limit=2,
+        since="2026-01-01T00:00:00+00:00",
+    )
 
     assert [lesson["id"] for lesson in results] == ["lesson-new", "lesson-middle"]
     assert results[0]["trigger_reasons"] == ["self_recovery"]
     filter_expr = client.query_kwargs["filter"]
     assert 'user_id == "user-1"' in filter_expr
     assert 'session_id == "session-1"' in filter_expr
+    assert 'extracted_at >= "2026-01-01T00:00:00+00:00"' in filter_expr
     assert client.query_kwargs["limit"] == 2
     assert client.query_kwargs["output_fields"] == [
         "id",

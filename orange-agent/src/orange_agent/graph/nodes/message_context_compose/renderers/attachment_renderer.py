@@ -56,11 +56,25 @@ class AttachmentRenderer(SectionRenderer):
 
 
 def _render_attachments(result: Any) -> str:
-    """Render parsed attachment entries into natural-language blocks."""
+    """Render parsed attachment entries into natural-language blocks.
+
+    Unsupported parse results are rendered as status text instead of current-request
+    document content so downstream prompts do not confuse an error string with the
+    user's attachment body.
+    """
 
     if not isinstance(result, list):
         return ""
-    blocks: list[str] = ["（以下为用户本轮上传文件的解析文本，属于当前请求的一部分）"]
+    usable_items = [
+        item
+        for item in result
+        if isinstance(item, dict)
+        and str(item.get("parse_mode", "")).strip() != "unsupported"
+    ]
+    if usable_items:
+        blocks: list[str] = ["（以下为用户本轮上传文件的解析文本，属于当前请求的一部分）"]
+    else:
+        blocks = ["（以下为用户本轮上传文件的解析状态，不属于附件正文。）"]
     for item in result:
         if not isinstance(item, dict):
             continue
@@ -73,8 +87,11 @@ def _render_attachments(result: Any) -> str:
             header += f"（{'，'.join(meta_bits)}）"
         blocks.append(header + "：")
         parsed_text = str(item.get("parsed_text", "")).strip()
-        if parsed_text:
+        parse_mode = str(item.get("parse_mode", "")).strip()
+        if parsed_text and parse_mode == "unsupported":
+            blocks.append(f"附件解析状态：{parsed_text}")
+        elif parsed_text:
             blocks.append(parsed_text)
-        elif str(item.get("parse_mode", "")).strip():
+        elif parse_mode:
             blocks.append("（该附件为图片或非文本内容，已随消息提供，请结合原始附件作答。）")
     return "\n".join(blocks)

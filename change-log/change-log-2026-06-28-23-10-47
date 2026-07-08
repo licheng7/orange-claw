@@ -1,0 +1,5 @@
+# 变更记录
+
+- 调整 SubAgent 语义：未配置 `tools` / `skills` 时继承主 Agent 的 DeepAgents 配置。
+- 修正 `skills` 的显式空列表语义，`skills: []` 表示不加载 skills，而不是回填主技能源。
+- 更新配置注释与回归测试，覆盖技能继承和显式空技能两种场景。

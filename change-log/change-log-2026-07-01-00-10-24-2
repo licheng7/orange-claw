@@ -1,0 +1,3 @@
+将 Gateway channel egress worker 的 Kafka metadata 失败改为降级退出，避免 broker 广播错误地址时把整个 Gateway 启动流程拉死。
+
+新增 channel egress metadata 失败的回归测试，确认该场景不会向上抛出异常。

@@ -1,0 +1,6 @@
+本次变更修复了晚到的 /cancel 被误显示为服务故障的问题：
+
+1. Gateway 在处理取消请求时先由 ConversationOrchestrator 判断当前会话是否还有活跃执行。
+2. 当取消请求已经晚到、会话已空闲时，不再调用 Agent cancel，也不再发送 chat.error，改为发送 chat.notice，提示“回答已完成，无需取消。”。
+3. 新增 notice 通道事件，并补充 TUI 与通道适配器的显示支持。
+4. 增加了 worker、channel adapter 和 TUI 的回归测试，确保晚到取消不再被当成故障处理。

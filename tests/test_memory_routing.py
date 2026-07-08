@@ -1,5 +1,4 @@
 import pytest
-
 from orange_agent.config import AgentConfig
 from orange_agent.memory_routing import build_memory_write_plan
 
@@ -101,3 +100,61 @@ async def test_memory_routing_detects_reusable_success_pattern() -> None:
     )
 
     assert plan.write_experience is True
+
+
+@pytest.mark.asyncio
+async def test_memory_routing_detects_assistant_alias_as_user_preference() -> None:
+    """Assistant nickname requests should route to user preferences, not profile."""
+
+    plan = await build_memory_write_plan(
+        config=_config(),
+        memory_store=FakeMemoryStore(),
+        user_id="user-1",
+        session_id="session-1",
+        user_message="以后你就叫可爱的橘橘橘",
+        agent_output="好的，以后你可以叫我可爱的橘橘橘。",
+        runtime_events=[],
+        recent_history=[],
+    )
+
+    assert plan.write_user_preferences is True
+    assert plan.write_recent_profile is False
+    assert "assistant_alias" in plan.reasons
+
+
+@pytest.mark.asyncio
+async def test_memory_routing_detects_user_call_name_as_user_preference() -> None:
+    """User call-name requests should be persisted as interaction preferences."""
+
+    plan = await build_memory_write_plan(
+        config=_config(),
+        memory_store=FakeMemoryStore(),
+        user_id="user-1",
+        session_id="session-1",
+        user_message="以后叫我大橙子爸爸",
+        agent_output="好的，以后我会称呼你为大橙子爸爸。",
+        runtime_events=[],
+        recent_history=[],
+    )
+
+    assert plan.write_user_preferences is True
+    assert plan.write_recent_profile is False
+    assert "user_call_name" in plan.reasons
+
+
+@pytest.mark.asyncio
+async def test_memory_routing_keeps_explicit_file_task_out_of_preferences() -> None:
+    """Concrete file tasks should not be promoted by the preference detector."""
+
+    plan = await build_memory_write_plan(
+        config=_config(),
+        memory_store=FakeMemoryStore(),
+        user_id="user-1",
+        session_id="session-1",
+        user_message="帮我写一个 README.md",
+        agent_output="",
+        runtime_events=[],
+        recent_history=[],
+    )
+
+    assert plan.write_user_preferences is False

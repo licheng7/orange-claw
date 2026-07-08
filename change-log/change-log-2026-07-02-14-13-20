@@ -1,0 +1,6 @@
+本次变更：
+
+1. 修复 response relevance review 流式回放脱敏逻辑，将 on_chat_model_start 和 on_chain_start 事件纳入处理范围，并递归清理事件 input/output 中的内部质量调整指令。
+2. 调整 max_revision_attempts 语义：节点启用且模型配置完整时始终执行相关度评审；max_revision_attempts=0 表示只评审首轮但不触发额外 DeepAgents 重跑。
+3. 更新 agent 配置模型和 YAML 配置注释，明确 enabled 与 max_revision_attempts 的职责边界。
+4. 增加流式和非流式回归测试，覆盖 start 事件不泄露内部指导消息，以及 0 次重跑仍执行一次评审。

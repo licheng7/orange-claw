@@ -1,0 +1,7 @@
+本次变更：
+
+1. 在 DeepAgents 流式执行路径中新增内部步数计数器，按模型轮次和非进度类工具调用统计本轮 DeepAgents 步数，并写入 graph state 的 deepagents_step_count。
+2. 为 response_relevance_review 节点新增 min_deepagents_steps 配置，默认 10；只有评分节点已启用且 DeepAgents 步数严格大于该阈值时才执行评分。
+3. 调整流式与 compiled graph 两条路径的评分路由，低步数简单回答会跳过评分节点直接放行。
+4. 更新 graph 配置模板注释，说明 min_deepagents_steps 的含义和默认值。
+5. 补充响应相关度评分回归测试，覆盖低步数跳过评分和配置字段加载。

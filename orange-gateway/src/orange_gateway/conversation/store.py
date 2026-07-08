@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
+from orange_gateway.attachments import attachment_persistence_summary
 from orange_gateway.conversation.constants import (
     CONVERSATION_STATUS_RUNNING,
     DELIVERY_STATUS_PENDING,
@@ -186,9 +187,12 @@ class MongoConversationStore:
         )
 
     def enqueue_message(self, conversation_key: ConversationKey, message_id: str) -> None:
-        """Append one message ID to the stored per-conversation FIFO queue."""
+        """Append one non-active, non-duplicate message ID to the stored FIFO queue."""
 
         snapshot = self.get_snapshot(conversation_key)
+        if message_id == snapshot.active_message_id or message_id in snapshot.pending_message_ids:
+            self.save_snapshot(snapshot)
+            return
         snapshot.pending_message_ids.append(message_id)
         self._state.update_one(
             {"conversation_key": conversation_key.value},
@@ -217,18 +221,35 @@ class MongoConversationStore:
         )
 
     def pop_next_message(self, conversation_key: ConversationKey) -> ConversationMessage | None:
-        """Remove and return the next stored pending message for one conversation."""
+        """Remove and return the next non-terminal stored pending message."""
 
         snapshot = self.get_snapshot(conversation_key)
-        if not snapshot.pending_message_ids:
-            return None
-        next_message_id = snapshot.pending_message_ids.pop(0)
+        while snapshot.pending_message_ids:
+            next_message_id = snapshot.pending_message_ids.pop(0)
+            self._state.update_one(
+                {"conversation_key": conversation_key.value},
+                {"$set": {"pending_message_ids": snapshot.pending_message_ids}},
+                upsert=True,
+            )
+            next_message = self.get_message(next_message_id)
+            if next_message is None or self.is_message_terminal(next_message_id):
+                continue
+            return next_message
         self._state.update_one(
             {"conversation_key": conversation_key.value},
-            {"$set": {"pending_message_ids": snapshot.pending_message_ids}},
+            {"$set": {"pending_message_ids": []}},
             upsert=True,
         )
-        return self.get_message(next_message_id)
+        return None
+
+    def remove_pending_message(self, conversation_key: ConversationKey, message_id: str) -> None:
+        """Remove all stale copies of one message ID from the stored FIFO queue."""
+
+        self._state.update_one(
+            {"conversation_key": conversation_key.value},
+            {"$pull": {"pending_message_ids": message_id}},
+            upsert=False,
+        )
 
     def pending_count(self, conversation_key: ConversationKey) -> int:
         """Return the number of queued messages stored for one conversation."""
@@ -400,8 +421,13 @@ class MongoConversationStore:
         return [self._deserialize_snapshot(document) for document in cursor]
 
     def _serialize_message(self, message: ConversationMessage) -> dict[str, Any]:
-        """Convert a conversation message into the Mongo audit document schema."""
+        """Convert a conversation message into the Mongo audit document schema.
 
+        Both top-level metadata.attachments and Agent recovery attachments are stored as
+        lightweight summaries so Mongo never persists attachment content_base64.
+        """
+
+        metadata = self._metadata_for_storage(message.metadata)
         return {
             "message_id": message.message_id,
             "channel": message.channel,
@@ -413,10 +439,34 @@ class MongoConversationStore:
             "body": message.body,
             "message_kind": message.message_kind,
             "reply_to_interrupt_id": message.reply_to_interrupt_id,
-            "metadata": message.metadata,
+            "metadata": metadata,
             "received_at": message.received_at,
             "state": "received",
         }
+
+    def _metadata_for_storage(self, metadata: dict[str, Any]) -> dict[str, Any]:
+        """Return Mongo-safe message metadata while preserving Agent recovery payloads."""
+
+        stored_metadata = dict(metadata)
+        attachments = stored_metadata.get("attachments")
+        if isinstance(attachments, list):
+            stored_metadata["attachments"] = attachment_persistence_summary(
+                [attachment for attachment in attachments if isinstance(attachment, dict)]
+            )
+        agent_payload = stored_metadata.get("agent_payload")
+        if isinstance(agent_payload, dict):
+            stored_agent_payload = dict(agent_payload)
+            agent_attachments = stored_agent_payload.get("attachments")
+            if isinstance(agent_attachments, list):
+                stored_agent_payload["attachments"] = attachment_persistence_summary(
+                    [
+                        attachment
+                        for attachment in agent_attachments
+                        if isinstance(attachment, dict)
+                    ]
+                )
+            stored_metadata["agent_payload"] = stored_agent_payload
+        return stored_metadata
 
     def _deserialize_message(self, document: dict[str, Any]) -> ConversationMessage:
         """Convert a Mongo audit document back into a conversation message model."""

@@ -1,0 +1,4 @@
+本次变更计划：
+1. 把持久 long_term_rules 的读取和渲染补完整，确保 /memories/long_term_rules.json 能被长期画像和 inspect 看到。
+2. 将回灌节点测试和服务级测试改成 resident 读取稳定规则，避免继续用 reflection_candidates 冒充稳定规则。
+3. 补齐相关节点和测试的注释/断言，收敛长期记忆加载职责边界。

@@ -1,3 +1,13 @@
+FROM node:20-slim AS web-ui-build
+
+WORKDIR /app/orange-channel/web-ui
+
+COPY orange-channel/web-ui/package*.json ./
+RUN npm ci
+
+COPY orange-channel/web-ui ./
+RUN npm run build
+
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -10,6 +20,7 @@ COPY orange-common ./orange-common
 COPY orange-agent ./orange-agent
 COPY orange-channel ./orange-channel
 COPY orange-gateway ./orange-gateway
+COPY --from=web-ui-build /app/orange-channel/src/orange_channel/web_ui/static ./orange-channel/src/orange_channel/web_ui/static
 
 RUN python -m pip install --no-cache-dir -e .
 

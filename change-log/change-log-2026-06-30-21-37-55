@@ -1,0 +1,7 @@
+本次修改：
+1. 将 Gateway 的 Redis conversation 队列消费挂回 orange-gateway 主进程，新增进程内 conversation worker 启动/关闭钩子。
+2. 新增 conversation worker 生命周期注入测试，验证 gateway 启动时会拉起 worker，并在关闭时释放资源。
+3. 补充/调整了配置默认值断言，确保 conversation worker 相关默认行为与仓库当前配置一致。
+4. 运行了 tests/test_conversation_worker.py 和 tests/test_conversation_kafka_bus.py，结果通过。
+
+注意：tests/test_gateway.py 中 langchain-web 消息返回事件的旧断言仍与当前实现不一致，属于既有测试语义漂移，需要单独对齐。

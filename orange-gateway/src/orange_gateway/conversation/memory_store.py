@@ -87,24 +87,46 @@ class InMemoryConversationStore:
         self.snapshots[snapshot.conversation_key.value] = snapshot
 
     def enqueue_message(self, conversation_key: ConversationKey, message_id: str) -> None:
-        """Append one pending message to the tail of the per-conversation FIFO queue."""
+        """Append one non-active, non-duplicate message to the per-conversation FIFO queue."""
 
-        self.pending_message_ids[conversation_key.value].append(message_id)
         snapshot = self.get_snapshot(conversation_key)
+        queue = self.pending_message_ids[conversation_key.value]
+        if message_id == snapshot.active_message_id or message_id in queue:
+            snapshot.pending_message_ids = list(queue)
+            self.save_snapshot(snapshot)
+            return
+        queue.append(message_id)
         snapshot.pending_message_ids = list(self.pending_message_ids[conversation_key.value])
         self.save_snapshot(snapshot)
 
     def pop_next_message(self, conversation_key: ConversationKey) -> ConversationMessage | None:
-        """Pop and return the next pending FIFO message for the conversation."""
+        """Pop and return the next non-terminal pending FIFO message for the conversation."""
 
         queue = self.pending_message_ids[conversation_key.value]
-        if not queue:
-            return None
-        next_message = self.messages.get(queue.pop(0))
+        while queue:
+            next_message_id = queue.pop(0)
+            next_message = self.messages.get(next_message_id)
+            snapshot = self.get_snapshot(conversation_key)
+            snapshot.pending_message_ids = list(queue)
+            self.save_snapshot(snapshot)
+            if next_message is None or self.is_message_terminal(next_message_id):
+                continue
+            return next_message
         snapshot = self.get_snapshot(conversation_key)
-        snapshot.pending_message_ids = list(queue)
+        snapshot.pending_message_ids = []
         self.save_snapshot(snapshot)
-        return next_message
+        return None
+
+    def remove_pending_message(self, conversation_key: ConversationKey, message_id: str) -> None:
+        """Remove all stale copies of one message from the per-conversation FIFO queue."""
+
+        queue = self.pending_message_ids[conversation_key.value]
+        self.pending_message_ids[conversation_key.value] = [
+            pending_id for pending_id in queue if pending_id != message_id
+        ]
+        snapshot = self.get_snapshot(conversation_key)
+        snapshot.pending_message_ids = list(self.pending_message_ids[conversation_key.value])
+        self.save_snapshot(snapshot)
 
     def pending_count(self, conversation_key: ConversationKey) -> int:
         """Return the number of queued messages currently waiting behind the gate."""

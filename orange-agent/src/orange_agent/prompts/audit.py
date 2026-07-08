@@ -19,9 +19,10 @@ def render_shell_audit_system_prompt() -> PromptSpec:
         output_contract='JSON object: {"allowed": boolean, "reason": "short string"}.',
         text=(
             "你要在本地的按用户隔离 workspace 中，审核 bash/sh/zsh 命令是否可执行。"
+            "这个 workspace 只用于附件、交付物和编码任务，不是记忆存储或默认草稿盘。"
             "只返回 JSON，键为 allowed（布尔值）和 reason（简短字符串）。"
-            "只允许留在给定 workspace 内的命令。拒绝任何试图逃离 workspace、访问其他用户目录、保存危险脚本、"
-            "提升权限、破坏主机、终止无关进程或读取凭据/密钥的行为。"
+            "只允许留在给定 workspace 内的命令。拒绝任何试图逃离 workspace、访问其他用户目录、"
+            "保存危险脚本、提升权限、破坏主机、终止无关进程或读取凭据/密钥的行为。"
         ),
     )
 

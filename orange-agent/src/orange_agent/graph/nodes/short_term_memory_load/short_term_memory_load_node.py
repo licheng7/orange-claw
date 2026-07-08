@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 from orange_agent.config import ShortTermMemoryConfig, ShortTermMemoryLoadNodeConfig
+from orange_agent.pseudo_tool_text import strip_pseudo_tool_calls_from_text
 
 logger = logging.getLogger("orange_agent")
 
@@ -39,13 +40,14 @@ class ShortTermMemoryLoadNode:
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
         """Return a state update containing pending and recent turn sections.
 
-        Reads the Redis pending/recent snapshots in parallel. Any snapshot failure is
-        treated as an unreliable Redis connection and degrades to the durable Mongo
-        recent-turn snapshot (pending compression is Redis-only, so it stays empty).
-        When no Redis queue is wired at all, Mongo is used directly.
+        Reads the Redis pending/recent snapshots in parallel when short-term memory
+        is enabled. Any snapshot failure is treated as an unreliable Redis connection
+        and degrades to the durable Mongo recent-turn snapshot (pending compression
+        is Redis-only, so it stays empty). When no Redis queue is wired but short-term
+        memory remains enabled, Mongo is used directly.
         """
 
-        if not self._config.enabled:
+        if not self._config.enabled or not self._short_term_config.enabled:
             return self._empty_result()
         user_id = self._state_text(state, "user_id")
         session_id = self._state_text(state, "session_id")
@@ -206,12 +208,13 @@ def _memory_items(memory: dict[str, Any], key: str) -> list[dict[str, Any]]:
 def _turn_context_lines(turn: dict[str, Any]) -> list[str]:
     """Render one short-term memory turn for runtime context."""
 
+    agent_message = strip_pseudo_tool_calls_from_text(str(turn.get("agent_message", "")))
     lines = [
         f"Turn {turn.get('turn_id', '')}",
         f"created_at: {turn.get('created_at', '')}",
         f"source: {turn.get('source', '')}",
         f"User: {turn.get('user_message', '')}",
-        f"Agent: {turn.get('agent_message', '')}",
+        f"Agent: {agent_message}",
     ]
     tool_calls = turn.get("tool_calls")
     if isinstance(tool_calls, list) and tool_calls:
@@ -222,7 +225,6 @@ def _turn_context_lines(turn: dict[str, Any]) -> list[str]:
             lines.extend(
                 [
                     f"{index}. Name: {tool_call.get('name', '')}",
-                    f"   Input: {tool_call.get('input', '')}",
                     f"   Output: {tool_call.get('output', '')}",
                 ]
             )

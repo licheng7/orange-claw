@@ -1,0 +1,8 @@
+本次变更同步了 config/templates 下的发布模板配置：
+
+1. 补齐 ORANGE-AGENT.md 模板中实际配置已有的回复语言与安全约束说明。
+2. 补回 TUI 与 Web channel 模板的配置段注释，保持与 config 下实际配置一致。
+3. 更新 orange-agent 模板中系统级强制约束 source_path 的说明，明确由 user_resident_memory 节点读取并由 message_context_compose 注入。
+4. 修正 orange-gateway 模板中 session mailbox 相关注释，避免 Mongo/Mongo、BLPOP 等旧表述误导。
+5. 为 orange-gateway-sw 模板补齐 Mongo、ZooKeeper、Redis、heartbeat、system_tasks 等字段注释，保留模板占位地址与脱敏值。
+6. 同步独立 graph-config.yaml 模板的 nodes 字段，使其和 orange-agent.yaml 模板保持一致。

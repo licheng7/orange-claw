@@ -14,6 +14,8 @@ from orange_gateway.session_mailbox.models import (
     MAILBOX_SEND_RECIPIENT_INACTIVE,
     MAILBOX_SEND_RECIPIENT_QUEUE_FULL,
     SessionMail,
+    SessionMailboxAckRequest,
+    SessionMailboxAckResponse,
     SessionMailboxReceiveRequest,
     SessionMailboxReceiveResponse,
     SessionMailboxSendRequest,
@@ -30,7 +32,7 @@ class SessionMailboxError(RuntimeError):
 
 
 class SessionMailboxInactiveSenderError(SessionMailboxError):
-    """Raised when the sender session is not active in Mongo and Redis."""
+    """Raised when the sender session is not active in Mongo."""
 
 
 class SessionMailboxInactiveReceiverError(SessionMailboxError):
@@ -126,37 +128,12 @@ class SessionMailboxService:
             )
             raise SessionMailboxInactiveSenderError("Sender session is not active.")
 
-        recipient_started_at = time.perf_counter()
-        recipient_active = await self._is_session_active(
-            user_id=request.recipient_user_id,
-            session_id=request.recipient_session_id,
-        )
-        recipient_check_ms = self._elapsed_ms(recipient_started_at)
-        if not recipient_active:
-            notification = await self._send_error_notification(
-                request=request,
-                reason="recipient_inactive",
-                detail="Recipient session is not active.",
-            )
-            self._log_send_result(
-                request=request,
-                sender_check_ms=sender_check_ms,
-                recipient_check_ms=recipient_check_ms,
-                redis_send_ms=0,
-                final_status="error_notified",
-                send_status=MAILBOX_SEND_RECIPIENT_INACTIVE,
-            )
-            return SessionMailboxSendResponse(
-                status="error_notified",
-                notification_message_id=notification.message_id,
-                detail="Recipient session is not active.",
-            )
-
         redis_started_at = time.perf_counter()
         try:
             send_status = await self._mailbox_store.send(mail)
         except Exception as exc:
             redis_send_ms = self._elapsed_ms(redis_started_at)
+            recipient_check_ms = 0
             logger.exception(
                 "gateway.session_mailbox.send_failed sender_user_id=%s sender_session_id=%s "
                 "recipient_user_id=%s recipient_session_id=%s redis_send_ms=%s",
@@ -189,7 +166,7 @@ class SessionMailboxService:
             self._log_send_result(
                 request=request,
                 sender_check_ms=sender_check_ms,
-                recipient_check_ms=recipient_check_ms,
+                recipient_check_ms=0,
                 redis_send_ms=redis_send_ms,
                 final_status="delivered",
                 send_status=send_status,
@@ -199,7 +176,7 @@ class SessionMailboxService:
             request=request,
             send_status=send_status,
             sender_check_ms=sender_check_ms,
-            recipient_check_ms=recipient_check_ms,
+            recipient_check_ms=0,
             redis_send_ms=redis_send_ms,
         )
 
@@ -230,6 +207,16 @@ class SessionMailboxService:
             await self._exit_receive_slot()
         return SessionMailboxReceiveResponse(messages=messages)
 
+    async def ack(self, request: SessionMailboxAckRequest) -> SessionMailboxAckResponse:
+        """Acknowledge claimed messages after the caller has processed them."""
+
+        if not await self._is_session_active(
+            user_id=request.user_id,
+            session_id=request.session_id,
+        ):
+            raise SessionMailboxInactiveReceiverError("Session is not active.")
+        return await self._mailbox_store.ack(request)
+
     async def _status_to_notification_response(
         self,
         *,
@@ -239,7 +226,7 @@ class SessionMailboxService:
         recipient_check_ms: int,
         redis_send_ms: int,
     ) -> SessionMailboxSendResponse:
-        """Convert non-delivered Redis send statuses into sender notifications."""
+        """Convert non-delivered mailbox statuses into sender notifications."""
 
         if send_status == MAILBOX_SEND_RECIPIENT_INACTIVE:
             reason = "recipient_inactive"
@@ -308,7 +295,7 @@ class SessionMailboxService:
         return notification
 
     async def _is_session_active(self, *, user_id: str, session_id: str) -> bool:
-        """Return whether Mongo and Redis owner state both mark a session active."""
+        """Return whether Mongo still marks a session active."""
 
         session_store = self._session_store_provider()
         mongo_active = await asyncio.to_thread(
@@ -317,9 +304,7 @@ class SessionMailboxService:
             user_id=user_id,
             session_id=session_id,
         )
-        if not mongo_active:
-            return False
-        return bool(await self._mailbox_store.has_owner(user_id=user_id, session_id=session_id))
+        return bool(mongo_active)
 
     def _is_mongo_session_active(
         self,

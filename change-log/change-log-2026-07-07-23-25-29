@@ -1,0 +1,6 @@
+本次变更修复 Agent 使用百炼 qwen3.7-max 时的子代理模型解析错误。
+
+变更内容：
+- 调整 Bailian 主模型与本地 SubAgent 模型构造逻辑，复用显式 api_key/base_url 构造 ChatOpenAI，避免裸模型名 qwen3.7-max 进入 LangChain provider 自动推断。
+- 保留带 provider 前缀的自定义 SubAgent 模型解析路径，例如 openai:gpt-* 仍交给 DeepAgents/LangChain 解析。
+- 更新 Agent 构建测试，覆盖 Bailian 内置 branch_task 不再调用 resolve_model 的回归场景。

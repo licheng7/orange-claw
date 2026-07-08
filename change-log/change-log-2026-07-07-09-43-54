@@ -1,0 +1,6 @@
+本次变更：
+
+1. 将 Web UI Stop 取消逻辑从跨域 HTTP /v1/chat/cancel 改为复用现有 WebSocket 连接发送 chat.cancel。
+2. 新增 WebSocket chat.cancel payload 校验，空 trace_id 时由 Gateway 生成 trace_id。
+3. 新增 Gateway WebSocket cancel 入队分支，将取消请求写入同一条 conversation queue，避免 CORS 和端口不一致导致取消请求无法进入后端。
+4. 补充前端协议测试和 Gateway WebSocket cancel 入队回归测试。

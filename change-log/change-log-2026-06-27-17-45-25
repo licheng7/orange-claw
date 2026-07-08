@@ -1,0 +1,39 @@
+# 变更记录 2026-06-27-17-45-25
+
+## 背景
+
+门控节点 mode 策略 review 第 2 项：原逻辑「模型返回非 clarify 的 mode 但 confidence 低于 min_route_confidence → 升级为 clarify（中断并追问用户）」把**路由的不确定**错当成**用户意图的不确定**。低路由置信度只代表分类器拿不准走哪个记忆 mode，不等于用户问得不清楚，据此打断用户是范畴错误，会产生莫名其妙的澄清弹窗。
+
+按你的决定：低置信路由 → **退到 fast_path**（fast_path 现在已会加载短期记忆，是廉价安全兜底；身份问句还有 identity guard 兜上调）。clarify 能力保留——模型**显式**返回 `mode=clarify`（输入真有歧义）那条路不动。
+
+## 改动明细
+
+### `orange-agent/src/orange_agent/config.py`
+- 配置字段 `clarify_on_low_confidence: bool = True` → `low_confidence_fast_path: bool = True`（语义：低置信时是否退到 fast_path）。`min_route_confidence` 阈值保留。
+
+### `orange-agent/src/orange_agent/graph/nodes/memory_route_gate/memory_route_gate_node.py`
+- `_normalize_model_route`：低置信分支由「返回 clarify（带 question/options）」改为「返回 fast_path」，reason 记为 `low_confidence_fast_path_from_{原mode}`（保留原 mode 便于日志归因）。
+- `_should_clarify_low_confidence` → `_is_low_confidence_route`，读取新配置 `low_confidence_fast_path`。
+- 更新 docstring 阐明「路由置信度 ≠ 意图歧义，不打断用户」及 clarify 仅保留给模型显式返回的情形。
+- 与 identity guard 的次序不变：低置信→fast_path 后，`__call__` 仍会跑 `_apply_identity_guard`，故低置信的身份问句仍能被上调为 full_recall。
+
+### `config/templates/orange-agent.yaml`
+- 字段更名为 `low_confidence_fast_path`，重写两段注释，说明新语义、与 retry/clarify 的区别，以及「模型显式 clarify 仍会追问、不受此开关影响」。
+
+### 测试
+- `tests/test_graph_config.py`：字段与断言更名为 `low_confidence_fast_path`。
+- `tests/test_memory_route_gate_node.py`：
+  - `..._low_confidence_upgrades_to_clarify` → `..._low_confidence_falls_back_to_fast_path`：断言低置信 → `fast_path`、reason `low_confidence_fast_path_from_full_recall`、且**无** `clarification_request`。
+  - `..._low_confidence_clarify_disabled_keeps_mode` → `..._low_confidence_fallback_disabled_keeps_mode`：开关关闭时保留模型 mode。
+  - 模型显式 `mode=clarify` 的两个测试不变，仍通过（clarify 能力保留）。
+
+## 验证
+- `pytest tests/test_memory_route_gate_node.py tests/test_graph_config.py`：78 项通过；clarify/identity/low_confidence 子集 11 项通过。
+- `ruff check` 通过。
+- 全仓 grep 已无 `clarify_on_low_confidence` / `_should_clarify_low_confidence` 残留。
+
+## 兼容性说明
+配置类继承 `NodeExecutionGuardConfig`（pydantic 默认 `extra="ignore"`），所以本地 yaml 里残留的旧键 `clarify_on_low_confidence` 会被**静默忽略**、不报错，但其旧设置失效，回落到 `low_confidence_fast_path` 默认值 true。需要保留“关闭”的用户请把本地配置改为 `low_confidence_fast_path: false`。
+
+## 后续（review 尚未实施项）
+确定性护栏泛化到模型结论之上、分类器超时改更便宜兜底、identity guard 覆盖 rewrite_only —— 待逐项确认。

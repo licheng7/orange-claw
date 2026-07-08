@@ -1,0 +1,3 @@
+修复 channel egress worker 的 Kafka 拉流失败处理，只在 metadata refresh 失败时降级退出，不再吞掉 push 业务异常。
+
+补充回归测试，验证 metadata 失败只输出普通 warning，而 push 失败仍保持原有抛错语义。

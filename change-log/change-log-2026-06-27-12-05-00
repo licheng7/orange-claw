@@ -1,0 +1,41 @@
+# 变更记录 2026-06-27-12-05-00
+
+## 背景
+
+排查长期记忆加载时发现一处确凿 bug：reflection 反思机制会把反复出现并累计达到支持度阈值的问题，固化成稳定的「长期规则」写入 `/memories/long_term_rules.json`（见 `reflection/legacy.py::_stabilize`），但 `long_term_memory_load` 节点从未读取该文档——因为它只遍历 `LONG_TERM_MEMORY_KEYS`，而这个共享元组里**不含** `long_term_rules`。
+
+后果：已固化的长期规则永远无法进入上下文，`long_term_rules` section 的内容实际只来自「实时反思候选（仅 tool_failure）」那一路，稳定规则文档形同虚设。
+
+此外，装配代码 `_assemble_deterministic_memory` 里已经在调用 `documents.get("long_term_rules")`，属于「半接线」未完成状态，进一步佐证这是遗漏而非有意设计。
+
+## 为何不直接改 `LONG_TERM_MEMORY_KEYS`
+
+`LONG_TERM_MEMORY_KEYS` 与写入/更新路径（`LongTermMemoryUpdater`）以及 `memory_inspect.py`（按**下标** `[0..3]` 取值）强耦合。直接往该元组追加 key 会误伤写路径和下标映射。因此采用「load 侧单独多读一个 key」的方案，共享元组保持不动。
+
+## 改动内容
+
+### `orange_agent/long_term_memory.py`
+- 新增公共常量 `LONG_TERM_RULES_KEY = "/memories/long_term_rules.json"`，并在注释中说明它**刻意不进** `LONG_TERM_MEMORY_KEYS`。
+- 新增 `LONG_TERM_RULES_LIMIT = 50`（与 reflection.max_rules_per_user 默认值对齐），作为读取侧解析该文档时的条目上限。
+- 在 `_SECTION_BY_KEY` / `_LIMIT_BY_KEY` 两个 dict 中登记 `long_term_rules`，使共享的 `_document_from_store_item` 在解析该 section 时不再 KeyError。这两个 dict 都是按元组下标取用，新增条目对写路径无副作用。
+
+### `orange_agent/graph/nodes/long_term_memory_load/long_term_memory_load_node.py`
+- 导入 `LONG_TERM_RULES_KEY`；在本节点局部 `_SECTION_BY_KEY` 登记 `long_term_rules`。
+- 新增 `_LOAD_DOCUMENT_KEYS = (*LONG_TERM_MEMORY_KEYS, LONG_TERM_RULES_KEY)`，`_load_long_term_documents` 改为遍历它，从而真正读取规则文档。
+- 修正 LLM fallback 判定：在 `_has_unknown_document_entries` 的 `known_sections` 与 `_needs_llm_fallback` 的非空判定列表中加入 `long_term_rules`，避免「仅有规则文档」的用户每轮被误判为需要 LLM 整理（之前会触发 `skipped_unconfigured` 降级路径）。
+
+### `orange_agent/reflection/legacy.py`
+- `_LONG_TERM_RULES_KEY` 改为引用公共常量 `LONG_TERM_RULES_KEY`（DRY，防止读写两侧路径漂移）。
+
+### `tests/test_long_term_memory_load_node.py`
+- 新增回归测试 `test_long_term_memory_load_includes_stabilized_long_term_rules`：写入一个 `long_term_rules.json` 稳定规则文档，断言它被加载进 `long_term_rules` section、且走纯确定性装配（不调用 organizer 模型）、并断言 store 确实读取了该 key。
+- 断言放宽为校验关键标识字段（id/text/category/status），因条目经 `_normalize_entries` 会补充 semantic_key/时间戳等规范化字段。
+
+## 测试
+
+- `tests/test_long_term_memory_load_node.py`、`tests/test_reflection_memory.py`、`tests/test_long_term_memory.py`：26 passed。
+- 唯一失败 `test_long_term_memory_load_assembles_mongo_memories_without_llm` 经 `git stash` 验证为**既有失败**（在本次改动前的原始代码上同样失败，根因是 user_preferences 经 `_normalize_entries` 补充字段后与该测试的精确匹配断言不符），与本次改动无关。
+
+## 影响
+
+reflection 固化的长期规则现在能正确进入上下文的 `long_term_rules` section（稳定块、不裁剪），使「从反复踩坑中沉淀的行为纪律」真正对模型生效。

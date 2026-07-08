@@ -1,0 +1,4 @@
+本次变更：
+
+1. 补齐 runtime 中用于识别 DeepAgents report_progress 工具事件的 helper，避免步数计数器引用未定义函数。
+2. 保持 response relevance review 的步数统计不把内部进度上报工具计入真实模型/工具步骤。

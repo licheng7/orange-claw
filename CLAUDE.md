@@ -71,7 +71,7 @@ TUI/Web UI/channel → **Gateway** (validates user/session/attachments, writes a
 
 ### Agent outer graph
 
-Built in `orange_agent/graph/runtime.py::build_orange_graph_runtime` (nodes live under `orange_agent/graph/nodes/<node>/`). `compliance_review` runs first, then `user_resident_memory` loads always-resident user memory (the mandatory `config/ORANGE-AGENT.md` system constraints, via `agent.memory.source_path`) into graph state, then `memory_route_gate` classifies a route mode and decides which optional memory-flow nodes execute (and in what order) via conditional edges:
+Built in `orange_agent/graph/runtime.py::build_orange_graph_runtime` (nodes live under `orange_agent/graph/nodes/<node>/`). `compliance_review` runs first, then `user_resident_memory` loads always-resident user memory (the mandatory `config/ORANGE-AGENT.md` system constraints, via `agent.memory.source_path`, plus the resident long-term Mongo documents: identity, preferences, recent interests, explicit memories, and long-term rules) into graph state, then `memory_route_gate` classifies a route mode and decides which optional memory-flow nodes execute (and in what order) via conditional edges:
 
 ```
 compliance_review → user_resident_memory → memory_route_gate

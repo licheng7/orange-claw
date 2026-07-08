@@ -7,12 +7,15 @@ from orange_gateway.session_mailbox.models import (
     MAILBOX_SEND_RECIPIENT_QUEUE_FULL,
     NORMAL_MESSAGE_TYPE,
     SessionMail,
+    SessionMailboxAckRequest,
+    SessionMailboxAckResponse,
     SessionMailboxReceiveRequest,
     SessionMailboxReceiveResponse,
     SessionMailboxSendRequest,
     SessionMailboxSendResponse,
     SessionMailboxSendStatus,
 )
+from orange_gateway.session_mailbox.mongo_store import MongoSessionMailboxStore
 from orange_gateway.session_mailbox.redis_store import RedisSessionMailboxStore
 from orange_gateway.session_mailbox.runner import SessionMailboxLifecycleRunner
 from orange_gateway.session_mailbox.service import (
@@ -23,6 +26,10 @@ from orange_gateway.session_mailbox.service import (
     SessionMailboxReceiveBusyError,
     SessionMailboxService,
 )
+from orange_gateway.session_mailbox.target_resolution import (
+    SessionMailboxTargetCandidate,
+    SessionMailboxTargetResolver,
+)
 
 __all__ = [
     "ERROR_NOTIFICATION_MESSAGE_TYPE",
@@ -30,8 +37,11 @@ __all__ = [
     "MAILBOX_SEND_RECIPIENT_INACTIVE",
     "MAILBOX_SEND_RECIPIENT_QUEUE_FULL",
     "NORMAL_MESSAGE_TYPE",
+    "MongoSessionMailboxStore",
     "RedisSessionMailboxStore",
     "SessionMail",
+    "SessionMailboxAckRequest",
+    "SessionMailboxAckResponse",
     "SessionMailboxInactiveReceiverError",
     "SessionMailboxInactiveSenderError",
     "SessionMailboxLifecycleRunner",
@@ -41,6 +51,8 @@ __all__ = [
     "SessionMailboxReceiveResponse",
     "SessionMailboxReceiveBusyError",
     "SessionMailboxService",
+    "SessionMailboxTargetCandidate",
+    "SessionMailboxTargetResolver",
     "SessionMailboxSendRequest",
     "SessionMailboxSendResponse",
     "SessionMailboxSendStatus",

@@ -1,0 +1,5 @@
+本次变更检查并修正 query_rewrite 节点的两个问题：
+
+1. 修复 query_rewrite prompt 长度估算在含本轮附件上下文时偏小的问题。附件上下文会让 PromptSpec 额外追加“附件优先级”最终指令，原估算缓存只按 user_input 计算固定开销，未区分是否包含 CURRENT_TURN_ATTACHMENTS，可能导致小 context_window 下放入超窗 prompt。
+2. 修正 partial graph config 下 query_rewrite 的默认启用语义，使其与 QueryRewriteNodeConfig、GraphNodesConfig 和 YAML 模板默认值保持一致；未配置模型时仍会安全回退原始输入。
+3. 增加回归测试覆盖附件 prompt 长度估算，以及 partial graph config 的 query_rewrite 默认启用行为。

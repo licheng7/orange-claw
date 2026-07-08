@@ -49,6 +49,7 @@ class SessionMail(BaseModel):
     need_reply: bool = False
     reference_message_ids: list[str] = Field(default_factory=list)
     message_type: SessionMailType = NORMAL_MESSAGE_TYPE
+    claim_token: str | None = Field(default=None)
 
     @field_validator(
         "message_id",
@@ -74,6 +75,15 @@ class SessionMail(BaseModel):
                 raise ValueError("reference_message_ids must contain strings.")
             references.append(_strip_required(item))
         return references
+
+    @field_validator("claim_token")
+    @classmethod
+    def _validate_claim_token(cls, value: str | None) -> str | None:
+        """Normalize optional claim tokens returned by mailbox receive calls."""
+
+        if value is None:
+            return None
+        return _strip_required(value)
 
 
 class SessionMailboxSendRequest(BaseModel):
@@ -144,6 +154,39 @@ class SessionMailboxReceiveRequest(BaseModel):
 
 
 class SessionMailboxReceiveResponse(BaseModel):
-    """Response body containing a bounded batch of received mailbox messages."""
+    """Response body containing a bounded batch of claimed mailbox messages."""
 
     messages: list[SessionMail] = Field(default_factory=list)
+
+
+class SessionMailboxAckRequest(BaseModel):
+    """Request body for acknowledging previously claimed mailbox messages."""
+
+    user_id: str = Field(min_length=1)
+    session_id: str = Field(min_length=1)
+    claim_tokens: list[str] = Field(default_factory=list)
+
+    @field_validator("user_id", "session_id")
+    @classmethod
+    def _validate_required_text(cls, value: str) -> str:
+        """Normalize the mailbox owner identity fields used for acknowledgements."""
+
+        return _strip_required(value)
+
+    @field_validator("claim_tokens")
+    @classmethod
+    def _validate_claim_tokens(cls, value: list[str]) -> list[str]:
+        """Trim claim tokens and reject blank entries."""
+
+        tokens: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("claim_tokens must contain strings.")
+            tokens.append(_strip_required(item))
+        return tokens
+
+
+class SessionMailboxAckResponse(BaseModel):
+    """Response body returned after acknowledging claimed mailbox messages."""
+
+    acked_count: int = Field(default=0, ge=0)

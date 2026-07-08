@@ -1,0 +1,18 @@
+本次变更：
+
+1. 明确 memory.short_term.enabled=false 为短期记忆总开关：
+   - short_term_memory_load 节点在该开关关闭时直接返回空短期记忆。
+   - 不再因为 short_term_queue 缺失而降级读取 Mongo 中旧的短期 turn。
+
+2. 关闭短期记忆时隐藏短期记忆读取工具：
+   - 不再注册 read_short_term_memory_by_id。
+   - 不再注册 recall_full_short_term_memory_by_id。
+
+3. 同步配置模板注释：
+   - 说明 memory.short_term.enabled=false 会关闭短期记忆读写、图节点读取和短期记忆读取工具。
+   - 说明 short_term_memory_load.enabled 仍受 agent.memory.short_term.enabled 总开关约束。
+   - 同步 orange-agent、orange-claw、graph-config 模板中的相关说明。
+
+4. 增加回归测试：
+   - 覆盖短期记忆总开关关闭时节点不读取 Redis/Mongo。
+   - 覆盖短期记忆总开关关闭时工具不注册。

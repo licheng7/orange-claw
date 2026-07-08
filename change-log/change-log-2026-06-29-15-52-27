@@ -1,0 +1,6 @@
+本次变更：
+
+1. 为节点10上下文组装配置新增 state_log_enabled 开关，用于单独控制是否打印进入 message_context_compose 时的完整 LangGraph State。
+2. 在 MessageContextComposeNode 入口处增加完整 State 日志，日志名为 agent.graph.message_context_compose.入口完整State，包含 session_id、user_id、state_chars 和 state_json。
+3. 更新当前运行配置和模板配置，打开 state_log_enabled，便于本地排查进入上下文组装节点前的完整状态。
+4. 增加单元测试覆盖入口 State 日志开关，以及图配置加载对新字段的解析。

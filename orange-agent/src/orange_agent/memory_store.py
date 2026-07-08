@@ -20,7 +20,11 @@ from langgraph.store.base import (
     SearchOp,
 )
 
-from orange_agent.short_term_memory import ShortTermTurn
+from orange_agent.short_term_memory import (
+    ShortTermTurn,
+    normalize_tool_call_summary,
+    serialize_tool_call_input,
+)
 
 
 def user_memory_namespace(namespace_prefix: str, user_id: str) -> tuple[str, str, str]:
@@ -40,6 +44,7 @@ class MongoMemoryStore(BaseStore):
         short_term_turn_collection: Any | None = None,
         reflection_candidate_collection: Any | None = None,
         reflection_evaluation_collection: Any | None = None,
+        timeout_seconds: float = 5.0,
     ) -> None:
         """Initialize indexes for long-term, compressed, profile, and turn collections."""
 
@@ -67,6 +72,7 @@ class MongoMemoryStore(BaseStore):
             if reflection_evaluation_collection is not None
             else long_term_collection
         )
+        self._timeout_seconds = timeout_seconds
         _ensure_namespace_key_unique_index(self._long_term_collection)
         self._long_term_collection.create_index(
             [("namespace", 1)],
@@ -130,7 +136,13 @@ class MongoMemoryStore(BaseStore):
             kwargs["username"] = config.username
         if config.password is not None:
             kwargs["password"] = config.password.get_secret_value()
-        client = MongoClient(**kwargs)
+        timeout_ms = max(1, int(config.timeout_seconds * 1000))
+        client = MongoClient(
+            **kwargs,
+            serverSelectionTimeoutMS=timeout_ms,
+            connectTimeoutMS=timeout_ms,
+            socketTimeoutMS=timeout_ms,
+        )
         database = client[config.database]
         return cls(
             database[config.long_term_collection],
@@ -139,6 +151,7 @@ class MongoMemoryStore(BaseStore):
             database["agent_short_term_turns"],
             database[config.reflection_candidate_collection],
             database[config.reflection_evaluation_collection],
+            timeout_seconds=config.timeout_seconds,
         )
 
     def batch(self, ops: Any) -> list[Result]:
@@ -160,7 +173,8 @@ class MongoMemoryStore(BaseStore):
 
     def _get(self, op: GetOp) -> Item | None:
         document = self._long_term_collection.find_one(
-            {"namespace_text": _namespace_text(op.namespace), "key": op.key}
+            {"namespace_text": _namespace_text(op.namespace), "key": op.key},
+            max_time_ms=self._max_time_ms(),
         )
         return _document_to_item(document) if document else None
 
@@ -180,7 +194,8 @@ class MongoMemoryStore(BaseStore):
         if not unique_keys:
             return {}
         cursor = self._long_term_collection.find(
-            {"namespace_text": _namespace_text(namespace), "key": {"$in": unique_keys}}
+            {"namespace_text": _namespace_text(namespace), "key": {"$in": unique_keys}},
+            max_time_ms=self._max_time_ms(),
         )
         items_by_key = {
             document["key"]: _document_to_item(document)
@@ -199,6 +214,7 @@ class MongoMemoryStore(BaseStore):
         existing = self._long_term_collection.find_one(
             {"namespace_text": namespace_text, "key": op.key},
             {"created_at": 1},
+            max_time_ms=self._max_time_ms(),
         )
         created_at = existing.get("created_at") if existing else now
         self._long_term_collection.update_one(
@@ -224,7 +240,7 @@ class MongoMemoryStore(BaseStore):
         if op.filter:
             query.update(_filter_query(op.filter))
         cursor = (
-            self._long_term_collection.find(query)
+            self._long_term_collection.find(query, max_time_ms=self._max_time_ms())
             .sort([("namespace_text", 1), ("key", 1)])
             .skip(op.offset)
             .limit(op.limit)
@@ -255,11 +271,14 @@ class MongoMemoryStore(BaseStore):
         raw_turn_ids: list[str],
         token_estimate: int,
         vector_status: str,
+        status: str = "active",
+        document_id: str | None = None,
     ) -> str:
         """Save a compressed topical memory document."""
 
         now = _utc_now()
         document = {
+            "_id": document_id or None,
             "kind": "compressed_topic_memory",
             "user_id": user_id,
             "session_id": session_id,
@@ -271,16 +290,32 @@ class MongoMemoryStore(BaseStore):
             "token_estimate": token_estimate,
             "compressed_at": now,
             "vector_status": vector_status,
+            "status": status,
         }
+        if document["_id"] is None:
+            document.pop("_id")
         result = self._compressed_collection.insert_one(document)
         return str(result.inserted_id)
 
-    def update_compressed_memory_vector_status(self, document_id: str, vector_status: str) -> None:
-        """Update vector write status for a compressed memory document."""
+    def update_compressed_memory_vector_status(
+        self,
+        document_id: str,
+        vector_status: str,
+        vector_id: str | None = None,
+    ) -> None:
+        """Update vector write metadata for one compressed memory document."""
+
+        update: dict[str, Any] = {
+            "vector_status": vector_status,
+            "vector_updated_at": _utc_now(),
+        }
+        cleaned_vector_id = str(vector_id or "").strip()
+        if cleaned_vector_id:
+            update["vector_id"] = cleaned_vector_id
 
         self._compressed_collection.update_one(
             {"_id": _object_id(document_id)},
-            {"$set": {"vector_status": vector_status, "vector_updated_at": _utc_now()}},
+            {"$set": update},
             upsert=False,
         )
 
@@ -301,14 +336,35 @@ class MongoMemoryStore(BaseStore):
                     "kind": "compressed_topic_memory",
                     "user_id": user_id,
                     "session_id": session_id,
-                }
+                },
+                max_time_ms=self._max_time_ms(),
             )
             .sort([("compressed_at", -1)])
             .limit(limit)
         )
-        documents = [_compressed_memory_payload(document) for document in cursor]
+        documents = [
+            _compressed_memory_payload(document)
+            for document in cursor
+            if _compressed_memory_is_active(document)
+        ]
         documents.reverse()
         return documents
+
+    def get_compressed_memory_by_id(self, document_id: str) -> dict[str, Any] | None:
+        """Return one compressed memory document by its Mongo document id."""
+
+        normalized_id = str(document_id).strip()
+        if not normalized_id:
+            return None
+        document = self._compressed_collection.find_one(
+            {"_id": _object_id(normalized_id)},
+            max_time_ms=self._max_time_ms(),
+        )
+        if document is None:
+            return None
+        payload = _compressed_memory_payload(document)
+        payload["document_id"] = str(document.get("_id", ""))
+        return payload
 
     async def arecent_compressed_memories(
         self,
@@ -329,8 +385,8 @@ class MongoMemoryStore(BaseStore):
     def insert_short_term_turn(self, turn: ShortTermTurn) -> str:
         """Save one compacted short-term turn for Redis outage fallback reads."""
 
-        result = self._short_term_turn_collection.insert_one(_short_term_turn_document(turn))
-        return str(result.inserted_id)
+        self._short_term_turn_collection.insert_one(_short_term_turn_document(turn))
+        return turn.turn_id
 
     async def ainsert_short_term_turn(self, turn: ShortTermTurn) -> str:
         """Save one compacted short-term turn without blocking the event loop."""
@@ -354,7 +410,8 @@ class MongoMemoryStore(BaseStore):
                     "kind": "agent_short_term_turn",
                     "user_id": user_id,
                     "session_id": session_id,
-                }
+                },
+                max_time_ms=self._max_time_ms(),
             )
             .sort([("created_at", -1)])
             .limit(limit)
@@ -362,6 +419,22 @@ class MongoMemoryStore(BaseStore):
         turns = [_short_term_turn_payload(document) for document in cursor]
         turns.reverse()
         return turns
+
+    def get_short_term_turn_by_id(self, turn_id: str) -> dict[str, Any] | None:
+        """Return one stored short-term turn by its canonical turn ID."""
+
+        if not turn_id.strip():
+            return None
+        document = self._short_term_turn_collection.find_one(
+            {"kind": "agent_short_term_turn", "turn_id": turn_id},
+            max_time_ms=self._max_time_ms(),
+        )
+        return _short_term_turn_payload(document) if document else None
+
+    async def aget_short_term_turn_by_id(self, turn_id: str) -> dict[str, Any] | None:
+        """Return one stored short-term turn without blocking the event loop."""
+
+        return await asyncio.to_thread(self.get_short_term_turn_by_id, turn_id)
 
     async def arecent_short_term_turns(
         self,
@@ -386,8 +459,9 @@ class MongoMemoryStore(BaseStore):
         query: str,
         top_k: int,
         session_id: str | None = None,
+        since: str | datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """Search compressed topic memories for one user, optionally scoped to a session."""
+        """Search compressed topic memories, optionally scoped by session and time."""
 
         if top_k <= 0:
             return []
@@ -412,9 +486,16 @@ class MongoMemoryStore(BaseStore):
         }
         if session_id is not None:
             query_filter["session_id"] = session_id
-        cursor = self._compressed_collection.find(query_filter)
+        if since is not None:
+            query_filter["compressed_at"] = {"$gte": _json_safe_value(since)}
+        cursor = self._compressed_collection.find(
+            query_filter,
+            max_time_ms=self._max_time_ms(),
+        )
         scored: list[dict[str, Any]] = []
         for document in cursor:
+            if not _compressed_memory_is_active(document):
+                continue
             score = _compressed_keyword_score(document, terms)
             if score <= 0:
                 continue
@@ -437,6 +518,45 @@ class MongoMemoryStore(BaseStore):
         )
         return scored[:top_k]
 
+    def evict_compressed_memories(
+        self,
+        document_ids: list[str],
+        replaced_by_document_id: str,
+        reason: str,
+    ) -> list[dict[str, Any]]:
+        """Soft-evict compressed memories and record the replacement metadata."""
+
+        unique_ids = [
+            str(document_id).strip()
+            for document_id in document_ids
+            if str(document_id).strip()
+        ]
+        if not unique_ids:
+            return []
+        now = _utc_now()
+        evicted: list[dict[str, Any]] = []
+        for document_id in unique_ids:
+            document = self._compressed_collection.find_one(
+                {"_id": _object_id(document_id)},
+                max_time_ms=self._max_time_ms(),
+            )
+            if document is None:
+                continue
+            self._compressed_collection.update_one(
+                {"_id": _object_id(document_id)},
+                {
+                    "$set": {
+                        "status": "evicted",
+                        "evicted_at": now,
+                        "eviction_reason": reason,
+                        "replaced_by_document_id": replaced_by_document_id,
+                    }
+                },
+                upsert=False,
+            )
+            evicted.append(document)
+        return evicted
+
     async def akeyword_search_compressed_memories(
         self,
         *,
@@ -444,8 +564,9 @@ class MongoMemoryStore(BaseStore):
         query: str,
         top_k: int,
         session_id: str | None = None,
+        since: str | datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """Search compressed topic memories without blocking the event loop."""
+        """Search compressed topic memories with optional time filtering off-thread."""
 
         return await asyncio.to_thread(
             self.keyword_search_compressed_memories,
@@ -453,6 +574,7 @@ class MongoMemoryStore(BaseStore):
             query=query,
             top_k=top_k,
             session_id=session_id,
+            since=since,
         )
 
     def upsert_recent_profile_items(
@@ -493,10 +615,17 @@ class MongoMemoryStore(BaseStore):
                 },
             )
             first_seen_at = existing.get("first_seen_at") if existing else now
-            support_count = int(existing.get("support_count") or 0) + 1 if existing else 1
-            source_turn_ids = _merge_recent_profile_source_turn_ids(
+            source_turn_id = str(item.get("source_turn_id", "")).strip()
+            existing_turn_ids = _merge_recent_profile_source_turn_ids(
                 existing.get("source_turn_ids") if existing else [],
-                item.get("source_turn_id"),
+                source_turn_id,
+            )
+            support_count = int(existing.get("support_count") or 0) if existing else 0
+            if not existing or source_turn_id not in existing_turn_ids:
+                support_count += 1
+            source_turn_ids = _merge_recent_profile_source_turn_ids(
+                existing_turn_ids,
+                source_turn_id,
             )
             document = {
                 "kind": "recent_profile_memory",
@@ -509,10 +638,11 @@ class MongoMemoryStore(BaseStore):
                 "details": _optional_text(item.get("details")),
                 "first_seen_at": first_seen_at,
                 "last_seen_at": now,
-                "source_turn_id": str(item.get("source_turn_id", "")).strip(),
+                "source_turn_id": source_turn_id,
                 "source_turn_ids": source_turn_ids,
                 "support_count": support_count,
-                "status": str(item.get("status", "")).strip() or _recent_profile_status(support_count),
+                "status": str(item.get("status", "")).strip()
+                or _recent_profile_status(support_count),
             }
             self._recent_profile_collection.update_one(query, {"$set": document}, upsert=True)
         self._prune_recent_profile_items(user_id, session_id, max_items)
@@ -552,7 +682,8 @@ class MongoMemoryStore(BaseStore):
                     "kind": "recent_profile_memory",
                     "user_id": user_id,
                     "session_id": session_id,
-                }
+                },
+                max_time_ms=self._max_time_ms(),
             )
             .sort([("first_seen_at", 1), ("category", 1), ("label", 1)])
             .limit(limit)
@@ -624,7 +755,8 @@ class MongoMemoryStore(BaseStore):
                     "kind": "reflection_candidate",
                     "user_id": user_id,
                     "issue_type": issue_type,
-                }
+                },
+                max_time_ms=self._max_time_ms(),
             )
             .sort([("updated_at", -1)])
             .limit(limit)
@@ -632,18 +764,26 @@ class MongoMemoryStore(BaseStore):
         return [dict(document) for document in cursor]
 
     def record_reflection_evaluation(self, evaluation: dict[str, Any]) -> None:
-        """Persist one reflection evaluation row with idempotent trace/turn identity."""
+        """Persist one reflection evaluation row while preserving insert-only metadata."""
 
         now = _utc_now()
-        document = {
-            "kind": "reflection_evaluation",
-            "created_at": now,
+        update_document = {
+            **{
+                key: value
+                for key, value in evaluation.items()
+                if key not in {"created_at", "kind", "updated_at"}
+            },
             "updated_at": now,
-            **evaluation,
         }
         self._reflection_evaluation_collection.update_one(
             {"trace_id": evaluation["trace_id"], "turn_id": evaluation["turn_id"]},
-            {"$set": document, "$setOnInsert": document},
+            {
+                "$set": update_document,
+                "$setOnInsert": {
+                    "kind": "reflection_evaluation",
+                    "created_at": evaluation.get("created_at", now),
+                },
+            },
             upsert=True,
         )
 
@@ -676,7 +816,8 @@ class MongoMemoryStore(BaseStore):
                 "kind": "recent_profile_memory",
                 "user_id": user_id,
                 "session_id": session_id,
-            }
+            },
+            max_time_ms=self._max_time_ms(),
         ).sort([("first_seen_at", 1)])
         documents = list(cursor)
         overflow = len(documents) - max_items
@@ -695,6 +836,11 @@ class MongoMemoryStore(BaseStore):
                     "normalized_label": document.get("normalized_label"),
                 }
             )
+
+    def _max_time_ms(self) -> int:
+        """Return the query max_time_ms derived from the configured timeout."""
+
+        return max(1, int(self._timeout_seconds * 1000))
 
 
 def _ensure_namespace_key_unique_index(collection: Any) -> None:
@@ -770,19 +916,32 @@ def _compressed_memory_payload(document: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compressed_memory_is_active(document: dict[str, Any]) -> bool:
+    """Return whether a compressed memory document should remain readable."""
+
+    status = str(document.get("status", "")).strip().lower()
+    return status in {"", "active", "stored", "pending", "failed"}
+
+
 def _short_term_turn_document(turn: ShortTermTurn) -> dict[str, Any]:
     """Convert a compacted short-term turn to its persistent Mongo document shape."""
 
     return {
         "kind": "agent_short_term_turn",
         "turn_id": turn.turn_id,
+        "memory_id": turn.memory_id or turn.turn_id,
         "user_id": turn.user_id,
         "session_id": turn.session_id,
         "created_at": turn.created_at,
         "source": turn.source,
         "user_message": turn.user_message,
         "agent_message": turn.agent_message,
-        "tool_calls": [dict(tool_call) for tool_call in turn.tool_calls],
+        "tool_calls": [normalize_tool_call_summary(tool_call) for tool_call in turn.tool_calls],
+        "raw_tool_calls": [
+            _raw_tool_call_summary(tool_call)
+            for tool_call in (turn.raw_tool_calls or turn.tool_calls)
+            if isinstance(tool_call, dict)
+        ],
     }
 
 
@@ -791,6 +950,7 @@ def _short_term_turn_payload(document: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "turn_id": str(document.get("turn_id", "")),
+        "memory_id": str(document.get("memory_id", document.get("turn_id", ""))),
         "session_id": str(document.get("session_id", "")),
         "user_id": str(document.get("user_id", "")),
         "created_at": _json_safe_value(document.get("created_at", "")),
@@ -798,9 +958,25 @@ def _short_term_turn_payload(document: dict[str, Any]) -> dict[str, Any]:
         "user_message": str(document.get("user_message", "")),
         "agent_message": str(document.get("agent_message", "")),
         "tool_calls": [
-            dict(tool_call) for tool_call in document.get("tool_calls", [])
+            normalize_tool_call_summary(tool_call)
+            for tool_call in document.get("tool_calls", [])
             if isinstance(tool_call, dict)
         ],
+        "raw_tool_calls": [
+            _raw_tool_call_summary(tool_call)
+            for tool_call in document.get("raw_tool_calls", document.get("tool_calls", []))
+            if isinstance(tool_call, dict)
+        ],
+    }
+
+
+def _raw_tool_call_summary(tool_call: dict[str, Any]) -> dict[str, str]:
+    """Normalize one raw tool-call record for MongoDB recall output."""
+
+    return {
+        "name": str(tool_call.get("name", "")),
+        "input": serialize_tool_call_input(tool_call.get("input", tool_call.get("args", ""))),
+        "output": str(tool_call.get("output", "")),
     }
 
 

@@ -41,6 +41,8 @@ def _coerce_message_payload(payload: Any) -> dict[str, Any]:
     else:
         trace_id = trace_id.strip()
 
+    idempotency_key = _coerce_idempotency_key(payload, fallback=trace_id)
+
     terminal = payload.get("terminal")
     if terminal is not None and not isinstance(terminal, dict):
         raise ValueError("Terminal must be an object when provided.")
@@ -60,6 +62,7 @@ def _coerce_message_payload(payload: Any) -> dict[str, Any]:
         "session_id": session_id,
         "user_id": user_id,
         "trace_id": trace_id,
+        "idempotency_key": idempotency_key,
         "message": content,
         "source": source,
         "terminal_info": terminal_info,
@@ -74,6 +77,76 @@ def _coerce_message_payload(payload: Any) -> dict[str, Any]:
             raise ValueError("Timezone must not be empty.")
         message_payload["timezone"] = timezone.strip()
     return message_payload
+
+
+def _coerce_cancel_payload(payload: Any) -> dict[str, Any]:
+    """Validate a WebSocket chat.cancel payload and return queue ingress fields.
+
+    Cancellation uses its own idempotency namespace so reusing the active chat trace
+    cannot be mistaken for a duplicate normal chat message by Redis ingress.
+    """
+
+    if not isinstance(payload, dict):
+        raise ValueError("Expected a JSON object.")
+
+    if payload.get("type") != "chat.cancel":
+        raise ValueError("Expected message type 'chat.cancel'.")
+
+    session_id = payload.get("session_id", "default")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("Session ID must not be empty.")
+
+    user_id = payload.get("user_id")
+    if not isinstance(user_id, str) or not user_id.strip():
+        raise ValueError("User ID must not be empty.")
+
+    source = payload.get("source", "unknown")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("Source must not be empty.")
+
+    trace_id = payload.get("trace_id")
+    if trace_id is None or (isinstance(trace_id, str) and not trace_id.strip()):
+        trace_id = _new_trace_id()
+    elif not isinstance(trace_id, str):
+        raise ValueError("Trace ID must be a string when provided.")
+    else:
+        trace_id = trace_id.strip()
+
+    idempotency_key = _coerce_idempotency_key(payload, fallback=f"cancel:{trace_id}")
+    target_trace_id = payload.get("target_trace_id")
+    if target_trace_id is not None:
+        if not isinstance(target_trace_id, str) or not target_trace_id.strip():
+            raise ValueError("Target trace ID must not be empty.")
+        target_trace_id = target_trace_id.strip()
+
+    cancel_payload = {
+        "session_id": session_id.strip(),
+        "user_id": user_id.strip(),
+        "trace_id": trace_id,
+        "idempotency_key": idempotency_key,
+        "source": source.strip(),
+    }
+    if target_trace_id is not None:
+        cancel_payload["target_trace_id"] = target_trace_id
+    return cancel_payload
+
+
+def _coerce_idempotency_key(payload: dict[str, Any], *, fallback: str) -> str:
+    """Return a stable client idempotency key, falling back to the trace ID."""
+
+    candidates: list[tuple[str, str]] = []
+    for field_name in ("idempotency_key", "client_message_id"):
+        raw_value = payload.get(field_name)
+        if raw_value is None:
+            continue
+        if not isinstance(raw_value, str) or not raw_value.strip():
+            raise ValueError(f"{field_name} must not be empty.")
+        candidates.append((field_name, raw_value.strip()))
+    if len(candidates) == 2 and candidates[0][1] != candidates[1][1]:
+        raise ValueError("idempotency_key and client_message_id must match when both are set.")
+    if candidates:
+        return candidates[0][1]
+    return fallback
 
 
 def _coerce_client_hello_payload(payload: Any) -> dict[str, Any]:
@@ -132,5 +205,3 @@ def _coerce_error_message(value: Any, fallback: str) -> str:
 
     message = str(value).strip() if value is not None else ""
     return message or fallback
-
-

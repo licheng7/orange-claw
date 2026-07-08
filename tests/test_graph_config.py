@@ -47,6 +47,14 @@ def _graph_template_node_value(node_name: str, key: str, default: object = None)
     return node_config.get(key, default)
 
 
+def _assert_template_node_model_unconfigured(node: object, node_name: str) -> None:
+    """Assert template model credentials are intentionally blank for safe startup."""
+
+    assert _graph_template_node_value(node_name, "api_key") == ""
+    assert node.api_key is None
+    assert not node.is_model_configured()
+
+
 def test_load_graph_config_reads_compliance_review_node(tmp_path: Path) -> None:
     config_path = tmp_path / "orange-agent.yaml"
     _write_config(
@@ -87,6 +95,146 @@ nodes:
     assert "review-key" not in repr(config)
 
 
+def test_load_graph_config_reads_response_relevance_review_node(tmp_path: Path) -> None:
+    """Response relevance review config loads independent model and retry settings."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+nodes:
+  response_relevance_review:
+    enabled: true
+    model: "review-model"
+    address: "review-service"
+    url: "https://review.example.test/v1"
+    api_key: "review-key"
+    min_relevance_score: 0.8
+    min_deepagents_steps: 12
+    max_revision_attempts: 3
+    context_window: 1234
+    review_timeout_seconds: 7.5
+    review_retry_attempts: 2
+""",
+    )
+
+    config = load_graph_config(config_path)
+
+    node = config.nodes.response_relevance_review
+    assert node.enabled
+    assert node.model == "review-model"
+    assert node.address == "review-service"
+    assert node.url == "https://review.example.test/v1"
+    assert node.api_key is not None
+    assert node.api_key.get_secret_value() == "review-key"
+    assert node.min_relevance_score == 0.8
+    assert node.min_deepagents_steps == 12
+    assert node.max_revision_attempts == 3
+    assert node.context_window == 1234
+    assert node.review_timeout_seconds == 7.5
+    assert node.review_retry_attempts == 2
+    assert node.is_model_configured()
+    assert "review-key" not in repr(config)
+
+
+def test_response_relevance_review_disabled_allows_empty_model_config(
+    tmp_path: Path,
+) -> None:
+    """Disabled response relevance review accepts intentionally empty credentials."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+nodes:
+  response_relevance_review:
+    enabled: false
+    model: ""
+    address: ""
+    url: ""
+    api_key: ""
+""",
+    )
+
+    config = load_graph_config(config_path)
+
+    node = config.nodes.response_relevance_review
+    assert not node.enabled
+    assert node.model is None
+    assert node.address is None
+    assert node.url is None
+    assert node.api_key is None
+    assert not node.is_model_configured()
+
+
+def test_response_relevance_review_defaults_to_ten_step_threshold() -> None:
+    """Default response review config skips DeepAgents rounds at ten steps or below."""
+
+    config = load_graph_config(Path("config/templates/orange-agent.yaml"))
+
+    assert config.nodes.response_relevance_review.min_deepagents_steps == 10
+
+
+def test_response_relevance_review_requires_model_fields_when_enabled(
+    tmp_path: Path,
+) -> None:
+    """Enabled response relevance review rejects missing model credentials."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+nodes:
+  response_relevance_review:
+    enabled: true
+    model: ""
+    url: ""
+    api_key: ""
+""",
+    )
+
+    with pytest.raises(GraphConfigError, match="response_relevance_review requires"):
+        load_graph_config(config_path)
+
+
+def test_response_relevance_review_rejects_invalid_threshold(
+    tmp_path: Path,
+) -> None:
+    """Response relevance review threshold must stay inside the 0-1 range."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+nodes:
+  response_relevance_review:
+    min_relevance_score: 1.5
+""",
+    )
+
+    with pytest.raises(GraphConfigError, match="min_relevance_score"):
+        load_graph_config(config_path)
+
+
+def test_response_relevance_review_rejects_invalid_revision_attempts(
+    tmp_path: Path,
+) -> None:
+    """Response relevance review revision count cannot be negative."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+nodes:
+  response_relevance_review:
+    max_revision_attempts: -1
+""",
+    )
+
+    with pytest.raises(GraphConfigError, match="max_revision_attempts"):
+        load_graph_config(config_path)
+
+
 def test_load_graph_config_reads_long_term_memory_load_node(tmp_path: Path) -> None:
     config_path = tmp_path / "orange-agent.yaml"
     _write_config(
@@ -103,6 +251,7 @@ nodes:
     recent_profile_limit: 12
     compressed_memory_limit: 5
     experience_lesson_limit: 4
+    experience_lesson_lookback_days: 90
 """,
     )
 
@@ -119,6 +268,7 @@ nodes:
     assert node.recent_profile_limit == 12
     assert node.compressed_memory_limit == 5
     assert node.experience_lesson_limit == 4
+    assert node.experience_lesson_lookback_days == 90
     assert node.is_model_configured()
     assert "memory-key" not in repr(config)
 
@@ -188,6 +338,9 @@ nodes:
     include_short_term_history: true
     short_term_summary_limit: 2
     context_char_limit: 999
+    state_log_enabled: true
+    output_state_log_enabled: true
+    context_log_enabled: true
 """,
     )
 
@@ -198,6 +351,86 @@ nodes:
     assert node.include_short_term_history
     assert node.short_term_summary_limit == 2
     assert node.context_char_limit == 999
+    assert node.long_term_relevance_fallback_count == 0
+    assert node.state_log_enabled
+    assert node.output_state_log_enabled
+    assert node.context_log_enabled
+
+
+def test_load_graph_config_reads_current_task_contract_node(tmp_path: Path) -> None:
+    """Current task contract config loads deterministic contract limits."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+nodes:
+  current_task_contract:
+    enabled: false
+    llm_enabled: true
+    model: "contract-model"
+    address: "contract-service"
+    url: "https://contract.example.test/v1"
+    api_key: "contract-key"
+    timeout_seconds: 9
+    retry_attempts: 0
+    context_window: 123
+    max_requirements: 4
+    requirement_char_limit: 80
+    extraction_timeout_seconds: 6.5
+""",
+    )
+
+    config = load_graph_config(config_path)
+
+    node = config.nodes.current_task_contract
+    assert not node.enabled
+    assert node.llm_enabled
+    assert node.model == "contract-model"
+    assert node.address == "contract-service"
+    assert node.url == "https://contract.example.test/v1"
+    assert node.api_key is not None
+    assert node.api_key.get_secret_value() == "contract-key"
+    assert node.timeout_seconds == 9
+    assert node.retry_attempts == 0
+    assert node.context_window == 123
+    assert node.max_requirements == 4
+    assert node.requirement_char_limit == 80
+    assert node.extraction_timeout_seconds == 6.5
+    assert node.is_model_configured()
+
+
+def test_load_graph_config_reads_current_task_contract_gate_node(tmp_path: Path) -> None:
+    """Current task contract gate config loads hard-gate thresholds."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+nodes:
+  current_task_contract_gate:
+    enabled: false
+    fail_closed: false
+    timeout_seconds: 8
+    retry_attempts: 0
+    max_revision_attempts: 2
+    min_keyword_overlap: 0.4
+    min_keyword_hits: 2
+    safe_response_prefix: "需要补充信息"
+""",
+    )
+
+    config = load_graph_config(config_path)
+
+    node = config.nodes.current_task_contract_gate
+    assert not node.enabled
+    assert not node.fail_closed
+    assert node.timeout_seconds == 8
+    assert node.retry_attempts == 0
+    assert node.max_revision_attempts == 2
+    assert node.min_keyword_overlap == 0.4
+    assert node.min_keyword_hits == 2
+    assert node.safe_response_prefix == "需要补充信息"
 
 
 def test_load_graph_config_reads_deepagents_node(tmp_path: Path) -> None:
@@ -274,6 +507,38 @@ nodes:
     assert "split-key" not in repr(config)
 
 
+def test_load_graph_config_reads_query_analysis_node(tmp_path: Path) -> None:
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+nodes:
+  query_analysis:
+    enabled: true
+    model: "analysis-model"
+    address: "analysis-service"
+    url: "https://analysis.example.test/v1"
+    api_key: "analysis-key"
+    context_window: 2048
+    max_sub_intents: 4
+""",
+    )
+
+    config = load_graph_config(config_path)
+
+    node = config.nodes.query_analysis
+    assert node.enabled
+    assert node.model == "analysis-model"
+    assert node.address == "analysis-service"
+    assert node.url == "https://analysis.example.test/v1"
+    assert node.api_key is not None
+    assert node.api_key.get_secret_value() == "analysis-key"
+    assert node.context_window == 2048
+    assert node.max_sub_intents == 4
+    assert node.is_model_configured()
+    assert "analysis-key" not in repr(config)
+
+
 def test_load_graph_config_reads_intent_memory_recall_node(tmp_path: Path) -> None:
     config_path = tmp_path / "orange-agent.yaml"
     _write_config(
@@ -288,7 +553,11 @@ nodes:
     api_key: "recall-key"
     context_window: 1024
     top_k: 3
+    recall_lookback_days: 90
     max_concurrency: 7
+    max_intents: 2
+    rerank_enabled: false
+    rerank_min_candidates: 3
 """,
     )
 
@@ -303,7 +572,11 @@ nodes:
     assert node.api_key.get_secret_value() == "recall-key"
     assert node.context_window == 1024
     assert node.top_k == 3
+    assert node.recall_lookback_days == 90
     assert node.max_concurrency == 7
+    assert node.max_intents == 2
+    assert not node.rerank_enabled
+    assert node.rerank_min_candidates == 3
     assert node.is_model_configured()
     assert "recall-key" not in repr(config)
 
@@ -352,7 +625,7 @@ nodes:
     api_key: "route-key"
     context_window: 777
     model_timeout_seconds: 6.5
-    clarify_on_low_confidence: false
+    low_confidence_fast_path: false
     min_route_confidence: 0.5
 """,
     )
@@ -368,7 +641,7 @@ nodes:
     assert node.api_key.get_secret_value() == "route-key"
     assert node.context_window == 777
     assert node.model_timeout_seconds == 6.5
-    assert node.clarify_on_low_confidence is False
+    assert node.low_confidence_fast_path is False
     assert node.min_route_confidence == 0.5
     assert node.is_model_configured()
     assert "route-key" not in repr(config)
@@ -436,28 +709,22 @@ def test_load_graph_config_defaults_long_term_memory_load_enabled() -> None:
     )
     assert attachment_node.max_document_pages == 10
     assert attachment_node.context_window == _graph_config_context_window("attachment_parse")
-    assert attachment_node.api_key is not None
-    assert attachment_node.api_key.get_secret_value() == _graph_template_node_value(
-        "attachment_parse",
-        "api_key",
-    )
-    assert attachment_node.is_model_configured()
+    _assert_template_node_model_unconfigured(attachment_node, "attachment_parse")
     assert config.nodes.short_term_memory_load.enabled
     node = config.nodes.long_term_memory_load
     assert node.enabled
     assert node.model == "qwen3.7-max"
     assert node.address == "bailian"
     assert node.url == _graph_template_node_value("long_term_memory_load", "url")
-    assert node.api_key is not None
-    assert node.api_key.get_secret_value() == _graph_template_node_value(
-        "long_term_memory_load",
-        "api_key",
-    )
+    _assert_template_node_model_unconfigured(node, "long_term_memory_load")
     assert node.context_window == _graph_config_context_window("long_term_memory_load")
     assert node.recent_profile_limit == 30
     assert node.compressed_memory_limit == 3
     assert node.experience_lesson_limit == 1
-    assert node.is_model_configured()
+    assert node.experience_lesson_lookback_days == _graph_config_node_value(
+        "long_term_memory_load",
+        "experience_lesson_lookback_days",
+    )
 
 
 def test_load_graph_config_allows_zero_experience_lesson_limit(tmp_path: Path) -> None:
@@ -484,13 +751,8 @@ def test_load_graph_config_defaults_query_rewrite_enabled() -> None:
     assert node.model == "qwen3.7-max"
     assert node.address == "bailian"
     assert node.url == _graph_template_node_value("query_rewrite", "url")
-    assert node.api_key is not None
-    assert node.api_key.get_secret_value() == _graph_template_node_value(
-        "query_rewrite",
-        "api_key",
-    )
     assert node.context_window == _graph_config_context_window("query_rewrite")
-    assert node.is_model_configured()
+    _assert_template_node_model_unconfigured(node, "query_rewrite")
 
 
 def test_load_graph_config_defaults_memory_route_gate_always_present() -> None:
@@ -501,13 +763,8 @@ def test_load_graph_config_defaults_memory_route_gate_always_present() -> None:
     assert node.model == "qwen3.7-max"
     assert node.address == "bailian"
     assert node.url == _graph_template_node_value("memory_route_gate", "url")
-    assert node.api_key is not None
-    assert node.api_key.get_secret_value() == _graph_template_node_value(
-        "memory_route_gate",
-        "api_key",
-    )
     assert node.context_window == _graph_config_context_window("memory_route_gate")
-    assert node.is_model_configured()
+    _assert_template_node_model_unconfigured(node, "memory_route_gate")
 
 
 def test_load_graph_config_defaults_intent_split_enabled() -> None:
@@ -518,14 +775,9 @@ def test_load_graph_config_defaults_intent_split_enabled() -> None:
     assert node.model == _graph_config_node_value("intent_split", "model")
     assert node.address == "bailian"
     assert node.url == _graph_template_node_value("intent_split", "url")
-    assert node.api_key is not None
-    assert node.api_key.get_secret_value() == _graph_template_node_value(
-        "intent_split",
-        "api_key",
-    )
     assert node.context_window == _graph_config_context_window("intent_split")
     assert node.max_sub_intents == _graph_config_node_value("intent_split", "max_sub_intents")
-    assert node.is_model_configured()
+    _assert_template_node_model_unconfigured(node, "intent_split")
 
 
 def test_load_graph_config_defaults_intent_memory_recall_enabled() -> None:
@@ -536,18 +788,17 @@ def test_load_graph_config_defaults_intent_memory_recall_enabled() -> None:
     assert node.model == "qwen3.7-max"
     assert node.address == "bailian"
     assert node.url == _graph_template_node_value("intent_memory_recall", "url")
-    assert node.api_key is not None
-    assert node.api_key.get_secret_value() == _graph_template_node_value(
-        "intent_memory_recall",
-        "api_key",
-    )
     assert node.context_window == _graph_config_context_window("intent_memory_recall")
     assert node.top_k == _graph_config_node_value("intent_memory_recall", "top_k")
+    assert node.recall_lookback_days == _graph_config_node_value(
+        "intent_memory_recall",
+        "recall_lookback_days",
+    )
     assert node.max_concurrency == _graph_config_node_value(
         "intent_memory_recall",
         "max_concurrency",
     )
-    assert node.is_model_configured()
+    _assert_template_node_model_unconfigured(node, "intent_memory_recall")
 
 
 def test_load_graph_config_defaults_message_context_compose_always_present() -> None:
@@ -558,12 +809,71 @@ def test_load_graph_config_defaults_message_context_compose_always_present() -> 
     assert node.include_short_term_history
     assert node.short_term_summary_limit == 3
     assert node.context_char_limit == 12000
+    assert node.long_term_relevance_fallback_count == 0
+    assert node.state_log_enabled == _graph_template_node_value(
+        "message_context_compose",
+        "state_log_enabled",
+        False,
+    )
+    assert node.output_state_log_enabled == _graph_template_node_value(
+        "message_context_compose",
+        "output_state_log_enabled",
+        False,
+    )
+    assert node.context_log_enabled == _graph_template_node_value(
+        "message_context_compose",
+        "context_log_enabled",
+        False,
+    )
+
+
+def test_load_graph_config_defaults_current_task_contract_enabled() -> None:
+    """Default graph config enables deterministic current task contracts."""
+
+    config = load_graph_config(Path("config/templates/orange-agent.yaml"))
+
+    node = config.nodes.current_task_contract
+    assert node.enabled
+    assert node.context_window == _graph_config_node_value(
+        "current_task_contract",
+        "context_window",
+    )
+    assert node.max_requirements == _graph_config_node_value(
+        "current_task_contract",
+        "max_requirements",
+    )
+    assert node.requirement_char_limit == _graph_config_node_value(
+        "current_task_contract",
+        "requirement_char_limit",
+    )
+
+
+def test_load_graph_config_defaults_current_task_contract_gate_enabled() -> None:
+    """Default graph config enables fail-open current task contract gating."""
+
+    config = load_graph_config(Path("config/templates/orange-agent.yaml"))
+
+    node = config.nodes.current_task_contract_gate
+    assert node.enabled
+    assert not node.fail_closed
+    assert node.max_revision_attempts == _graph_template_node_value(
+        "current_task_contract_gate",
+        "max_revision_attempts",
+    )
+    assert node.min_keyword_hits == _graph_template_node_value(
+        "current_task_contract_gate",
+        "min_keyword_hits",
+    )
 
 
 def test_load_graph_config_defaults_deepagents_context_log_disabled() -> None:
     config = load_graph_config(Path("config/templates/orange-agent.yaml"))
 
-    assert not config.nodes.deepagents.context_log_enabled
+    assert config.nodes.deepagents.context_log_enabled == _graph_template_node_value(
+        "deepagents",
+        "context_log_enabled",
+        False,
+    )
 
 
 def test_load_graph_config_defaults_node_guard_fields() -> None:
@@ -577,6 +887,8 @@ def test_load_graph_config_defaults_node_guard_fields() -> None:
         config.nodes.query_rewrite,
         config.nodes.intent_split,
         config.nodes.intent_memory_recall,
+        config.nodes.current_task_contract,
+        config.nodes.current_task_contract_gate,
         config.nodes.message_context_compose,
     ]
 

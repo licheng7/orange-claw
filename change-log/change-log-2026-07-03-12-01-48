@@ -1,0 +1,8 @@
+本次变更：
+
+1. 将 Gateway heartbeat 的触发流程改为写入 Gateway canonical ingress，由 Redis conversation queue 串行消费，不再在 heartbeat runner 中直接调用 Agent 并直推 WebSocket。
+2. heartbeat 入队时保留 Agent source=heartbeat，同时使用 TUI channel 路由，确保最终提醒仍能发到原在线会话。
+3. 为 heartbeat run 增加同一 user/session 的 running 状态检查，避免入队后未完成期间重复创建 heartbeat turn。
+4. conversation worker 支持 heartbeat 后台 turn：抑制普通聊天 queued/dequeued/started/delta/done 展示，只在 Agent 有输出时发一次 scheduled_task.completed。
+5. conversation worker 在 heartbeat turn 完成、空输出、失败或取消时，分别更新 heartbeat run 为 succeeded、skipped 或 failed。
+6. 更新相关单元测试，覆盖 heartbeat 入队、running 防重、worker 完成事件、空输出跳过和持久化收尾。

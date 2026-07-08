@@ -1,0 +1,9 @@
+本次变更：
+
+1. 调整 Web UI composer 工具栏按钮宽度，保持按钮高度不变，将普通工具按钮宽度从 44px 调整为 58px，发送按钮宽度从 50px 调整为 65px。
+2. 重新构建 Web UI 静态产物，确保 bundled Web UI 服务加载最新按钮尺寸。
+
+验证：
+
+- `npm test`
+- `npm run build`

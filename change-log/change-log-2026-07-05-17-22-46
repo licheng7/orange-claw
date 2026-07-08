@@ -1,0 +1,37 @@
+本次变更围绕 Orange Agent 长期稳定性方案改造：
+
+1. LangGraph 消息上下文按 memory route 做硬隔离：
+   - fast_path 只允许当前消息和附件解析结果进入 DeepAgents，不再注入短期历史、长期画像、经验召回或 extra_context。
+   - rewrite_only 仅保留短期摘要、query rewrite 和附件解析结果，避免长期记忆/召回把简单问题带偏。
+   - full_recall 保持完整上下文能力。
+   - natural_language 和 legacy JSON 两种 message_context_compose 渲染路径均执行同一策略。
+
+2. 新增 RouteToolPolicyMiddleware：
+   - DeepAgents 模型调用可读取 graph_route_mode / memory_route_mode。
+   - fast_path、rewrite_only、clarify 且 workspace_mode 不允许写入时，移除本轮模型工具并追加直接回答约束。
+   - workspace 写作、附件、交付物、编码模式保留工具能力，继续由既有 workspace guard 控制写入边界。
+
+3. Runtime 在调用 DeepAgents 前写入路由元信息：
+   - graph_route_mode、memory_route_mode、memory_route_reason、has_attachment、attachment_parse_complete 同时进入 config.configurable、config.metadata 和 context。
+   - 流式与非流式路径保持一致。
+
+4. 附件解析增加幂等缓存：
+   - 基于附件内容 SHA-256、mime、文件后缀、解析配置和缓存版本生成 cache key。
+   - 内存缓存和 workspace 本地持久缓存双层复用解析结果。
+   - 成功解析和降级后的 unsupported 失败都会缓存，避免同一附件因回放反复触发解析链或视觉模型调用。
+
+5. Gateway recovery 增强：
+   - recovery 发现 active_message_id 已是终态时，会清理 stale active slot，并继续派发 pending 队列中的下一条消息。
+   - recovery 发现 active_message_id 同时出现在 pending_message_ids 时，会先从 pending 队列移除，避免 active 消息后续再次弹出执行。
+
+6. 增加回归测试：
+   - message_context_compose route gating。
+   - route tool policy middleware。
+   - DeepAgents route metadata 注入。
+   - 附件解析成功/失败缓存。
+   - Gateway terminal active 清理和 active/pending 去重恢复。
+
+验证：
+- python -m pytest tests/test_message_context_compose_node.py tests/test_agent_middleware.py tests/test_agent_build.py tests/test_route_execution_nodes.py tests/test_attachment_parse_node.py tests/test_conversation_worker.py tests/test_conversation_orchestrator.py tests/test_conversation_store.py tests/test_conversation_redis_queue.py -q
+- python -m pytest tests/test_agent_service_streaming.py -q
+- python -m ruff check orange-agent/src/orange_agent/graph/nodes/message_context_compose/message_context_compose_node.py orange-agent/src/orange_agent/middleware/route_tool_policy.py orange-agent/src/orange_agent/agent.py orange-agent/src/orange_agent/graph/runtime.py orange-agent/src/orange_agent/graph/nodes/attachment_parse/attachment_parse_node.py orange-gateway/src/orange_gateway/conversation/orchestrator.py orange-gateway/src/orange_gateway/conversation/worker.py tests/test_message_context_compose_node.py tests/test_agent_middleware.py tests/test_agent_build.py tests/test_route_execution_nodes.py tests/test_attachment_parse_node.py tests/test_conversation_worker.py tests/test_agent_service_streaming.py

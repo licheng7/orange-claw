@@ -4,7 +4,7 @@ import argparse
 
 from orange_common import setup_logging
 
-from orange_channel.tui.app import OrangeTuiApp
+from orange_channel.tui.app import TEXTUAL_MOUSE_REPORTING_ENABLED, OrangeTuiApp
 from orange_channel.tui.config import TuiChannelConfig, load_tui_config
 
 
@@ -35,7 +35,7 @@ def run(
     logger = setup_logging("orange-channel-tui", console=False)
     logger.info("Starting Orange TUI with gateway URL %s", config.gateway_url)
 
-    OrangeTuiApp(config).run()
+    OrangeTuiApp(config).run(mouse=TEXTUAL_MOUSE_REPORTING_ENABLED)
 
 
 def main(argv: list[str] | None = None) -> None:

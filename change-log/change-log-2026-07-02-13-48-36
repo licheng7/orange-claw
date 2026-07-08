@@ -1,0 +1,5 @@
+本次变更：
+1. 修复附件场景下 memory_route_gate 误发 clarification 的问题。
+2. 为 Agent 侧 ask 事件补齐非空 interrupt_id 兜底。
+3. 为 Gateway worker 的 ask payload 增加 interrupt_id 规范化，避免空值进入等待态。
+4. 补充相关回归测试，覆盖附件 clarify 抑制和 ask interrupt_id 非空。

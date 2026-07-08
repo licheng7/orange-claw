@@ -13,9 +13,8 @@ from orange_agent.experience.legacy import (
     LessonExtractionOutput,
     MilvusExperienceLessonStore,
     StructuredExperienceLesson,
-    _escape_filter_value,
-    _normalize_search_results,
 )
+from orange_agent.milvus_normalization import _escape_filter_value, _normalize_search_results
 
 __all__ = [
     "CompressedErrorLesson",

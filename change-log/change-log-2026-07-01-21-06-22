@@ -1,0 +1,1 @@
+1. 修正 Mongo 会话消息序列化注释，明确顶层附件与 agent_payload 附件都会裁剪为轻量摘要，避免后续维护误解为 agent_payload 原样保存。

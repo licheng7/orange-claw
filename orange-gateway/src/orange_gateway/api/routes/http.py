@@ -11,8 +11,8 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
-from orange_gateway.agent_client import AgentCancelError
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, StreamingResponse
 from orange_gateway.api.factory_support import (
     EXPECTED_NEXT_FIRE_AT_QUERY,
     EXPECTED_TASK_CONTENT_QUERY,
@@ -21,9 +21,16 @@ from orange_gateway.api.factory_support import (
     _get_session_store,
     _new_trace_id,
 )
-from orange_gateway.channel import ChannelEventSubscription, LangChainWebChannelAdapter
+from orange_gateway.attachments import persist_payload_attachments
+from orange_gateway.channel import (
+    ChannelBody,
+    ChannelCommand,
+    ChannelEventSubscription,
+    LangChainWebChannelAdapter,
+)
 from orange_gateway.channel.models import CanonicalInboundMessage, conversation_key_value
 from orange_gateway.conversation import MESSAGE_KIND_CANCEL_REQUESTED
+from orange_gateway.conversation.redis_queue import ConversationQueueFullError
 from orange_gateway.evals import parse_jsonl_dataset, run_eval_cases
 from orange_gateway.models import (
     CapabilitiesResponse,
@@ -47,10 +54,15 @@ from orange_gateway.models import (
     ScheduledTaskRunListResponse,
     ScheduledTaskRunResponse,
     ScheduledTaskUpdateRequest,
+    SessionMailboxResolveTargetRequest,
+    SessionMailboxResolveTargetResponse,
+    SessionMailboxTargetCandidateResponse,
 )
 from orange_gateway.onboarding.state import user_address
 from orange_gateway.scheduler import SCHEDULED_TASK_PRECONDITION_FAILED, ScheduledTaskError
 from orange_gateway.session_mailbox import (
+    SessionMailboxAckRequest,
+    SessionMailboxAckResponse,
     SessionMailboxInactiveReceiverError,
     SessionMailboxInactiveSenderError,
     SessionMailboxMessageTooLargeError,
@@ -60,73 +72,58 @@ from orange_gateway.session_mailbox import (
     SessionMailboxReceiveResponse,
     SessionMailboxSendRequest,
     SessionMailboxSendResponse,
+    SessionMailboxTargetResolver,
 )
 
 logger = logging.getLogger("orange_gateway")
 
 
 async def _cancel_chat_session(app: FastAPI, request: ChatCancelRequest) -> ChatCancelResponse:
-    """Accept generic chat cancellation through Kafka or active-run local proxying."""
+    """Accept cancellation by enqueuing it into the Redis conversation queue.
+
+    Cancel requests use a separate idempotency namespace from chat messages so a
+    client may safely pass the active turn trace for diagnostics without losing the
+    cancel command to duplicate suppression.
+    """
 
     trace_id = request.trace_id or _new_trace_id()
-    if app.state.config.conversation.kafka.enabled:
-        inbound = CanonicalInboundMessage(
-            message_id=str(uuid4()),
-            idempotency_key=trace_id,
-            conversation_key=conversation_key_value(
-                request.source,
-                request.user_id,
-                request.session_id,
-            ),
-            channel=request.source,
-            tenant_id=request.user_id,
-            conversation_id=request.session_id,
-            user_id=request.user_id,
-            session_id=request.session_id,
-            message_kind=MESSAGE_KIND_CANCEL_REQUESTED,
-            body="cancel",
-            metadata={
-                "trace_id": trace_id,
-                "cancel_scope": "active_only",
-                "agent_payload": {
-                    "session_id": request.session_id,
-                    "user_id": request.user_id,
-                    "trace_id": trace_id,
-                    "source": request.source,
-                },
-            },
-        )
-        await app.state.channel_ingress_producer.send(
-            app.state.config.conversation.kafka.ingress_topic,
-            key=inbound.conversation_key,
-            value=inbound.to_dict(),
-        )
-        return ChatCancelResponse(
-            status="accepted",
-            session_id=request.session_id,
-            canceled_count=0,
-            trace_id=trace_id,
-        )
-    payload = {
-        "session_id": request.session_id,
-        "user_id": request.user_id,
-        "trace_id": trace_id,
-    }
-    try:
-        result = await app.state.agent_canceler(str(app.state.config.agent_url), payload)
-    except AgentCancelError:
-        logger.exception(
-            "gateway.agent.cancel_failed trace_id=%s session_id=%s user_id=%s",
-            trace_id,
-            request.session_id,
+    idempotency_key = f"cancel:{trace_id}"
+    inbound = CanonicalInboundMessage(
+        message_id=str(uuid4()),
+        idempotency_key=idempotency_key,
+        conversation_key=conversation_key_value(
+            request.source,
             request.user_id,
-        )
-        raise
+            request.session_id,
+        ),
+        channel=request.source,
+        tenant_id=request.user_id,
+        conversation_id=request.session_id,
+        user_id=request.user_id,
+        session_id=request.session_id,
+        message_kind=MESSAGE_KIND_CANCEL_REQUESTED,
+        body="cancel",
+        metadata={
+            "trace_id": trace_id,
+            "idempotency_key": idempotency_key,
+            "cancel_scope": "active_only",
+            "agent_payload": {
+                "session_id": request.session_id,
+                "user_id": request.user_id,
+                "trace_id": trace_id,
+                "source": request.source,
+            },
+        },
+    )
+    await app.state.channel_ingress_producer.send(
+        key=inbound.conversation_key,
+        value=inbound.to_dict(),
+    )
     return ChatCancelResponse(
-        status=str(result.get("status") or "not_found"),
-        session_id=str(result.get("session_id") or request.session_id),
-        canceled_count=int(result.get("canceled_count") or 0),
-        trace_id=str(result.get("trace_id") or trace_id),
+        status="accepted",
+        session_id=request.session_id,
+        canceled_count=0,
+        trace_id=trace_id,
     )
 
 
@@ -138,6 +135,38 @@ def _langchain_web_adapter(app: FastAPI) -> LangChainWebChannelAdapter:
         channel_name=config.channel_name,
         default_tenant_id=config.default_tenant_id,
         default_session_id=config.default_session_id,
+    )
+
+
+def _persist_command_attachments(app: FastAPI, command: ChannelCommand) -> ChannelCommand:
+    """Persist command attachments to workspace and return a path-only command."""
+
+    if not command.body.attachments:
+        return command
+    payload = {
+        "user_id": command.envelope.user_id,
+        "attachments": command.body.attachments,
+    }
+    persisted_payload = persist_payload_attachments(
+        payload,
+        workspace_dir=app.state.config.attachment_workspace_dir,
+    )
+    persisted_attachments = list(persisted_payload.get("attachments") or [])
+    body = ChannelBody(
+        text=command.body.text,
+        attachments=persisted_attachments,
+        metadata=dict(command.body.metadata),
+        locale=command.body.locale,
+        timezone=command.body.timezone,
+    )
+    raw_payload = dict(command.raw_payload)
+    raw_payload["attachments"] = persisted_attachments
+    return ChannelCommand(
+        command_type=command.command_type,
+        envelope=command.envelope,
+        body=body,
+        reply_to_interrupt_id=command.reply_to_interrupt_id,
+        raw_payload=raw_payload,
     )
 
 
@@ -195,7 +224,7 @@ async def _stream_langchain_agent_events(
 async def _enqueue_internal_channel_message(
     app: FastAPI,
     payload: dict[str, Any],
-) -> dict[str, Any]:
+ ) -> dict[str, Any]:
     """Write one canonical channel message into Gateway ingress and return its response."""
 
     adapter = LangChainWebChannelAdapter(
@@ -204,9 +233,9 @@ async def _enqueue_internal_channel_message(
         default_session_id=str(payload.get("session_id") or "default"),
     )
     command = adapter.from_request_payload(payload)
+    command = _persist_command_attachments(app, command)
     inbound = adapter.to_canonical_inbound(command)
     await app.state.channel_ingress_producer.send(
-        app.state.config.conversation.kafka.ingress_topic,
         key=inbound.conversation_key,
         value=inbound.to_dict(),
     )
@@ -222,6 +251,16 @@ async def _enqueue_internal_channel_message(
         "upstream_message_id": inbound.idempotency_key,
         "idempotency_key": inbound.idempotency_key,
     }
+
+
+def _session_mailbox_target_resolver(app: FastAPI) -> SessionMailboxTargetResolver:
+    """Return the lazily constructed mailbox target resolver."""
+
+    resolver = getattr(app.state, "session_mailbox_target_resolver", None)
+    if resolver is None:
+        resolver = SessionMailboxTargetResolver(session_store=_get_session_store(app))
+        app.state.session_mailbox_target_resolver = resolver
+    return resolver
 
 
 async def _normalize_pending_onboarding(
@@ -291,15 +330,21 @@ def register_http_routes(app: FastAPI) -> None:
         return HealthResponse(status="ok", service="orange-gateway")
 
     @app.get("/ready", response_model=ReadinessResponse)
-    def ready() -> ReadinessResponse:
-        """Return component-level Gateway readiness for runtime dependencies."""
+    def ready() -> ReadinessResponse | JSONResponse:
+        """Return Gateway readiness and emit HTTP 503 when required components are down."""
 
-        health = getattr(app.state, "runtime_health", None)
-        snapshot = (
-            health.snapshot()
-            if health is not None
-            else {"status": "degraded", "service": "orange-gateway", "components": {}}
-        )
+        snapshot_provider = getattr(app.state, "ready_snapshot_provider", None)
+        if snapshot_provider is not None:
+            snapshot = snapshot_provider()
+        else:
+            health = getattr(app.state, "runtime_health", None)
+            snapshot = (
+                health.snapshot()
+                if health is not None
+                else {"status": "degraded", "service": "orange-gateway", "components": {}}
+            )
+        if snapshot.get("status") == "unready":
+            return JSONResponse(status_code=503, content=jsonable_encoder(snapshot))
         return ReadinessResponse(**snapshot)
 
     @app.get("/v1/capabilities", response_model=CapabilitiesResponse)
@@ -366,6 +411,19 @@ def register_http_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=409, detail="Session is not active.") from exc
         except SessionMailboxReceiveBusyError as exc:
             raise HTTPException(status_code=429, detail="Too many receive requests.") from exc
+
+    @app.post("/v1/session-mailbox/ack", response_model=SessionMailboxAckResponse)
+    async def ack_session_mailbox_messages(
+        request: SessionMailboxAckRequest,
+    ) -> SessionMailboxAckResponse:
+        """Acknowledge one or more claimed mailbox messages."""
+
+        if not app.state.config.session_mailbox.enabled:
+            raise HTTPException(status_code=404, detail="Session mailbox is disabled.")
+        try:
+            return await app.state.session_mailbox_service.ack(request)
+        except SessionMailboxInactiveReceiverError as exc:
+            raise HTTPException(status_code=409, detail="Session is not active.") from exc
 
     @app.post("/v1/evals/datasets", response_model=EvalDatasetUploadResponse)
     async def upload_eval_dataset(request: Request) -> EvalDatasetUploadResponse:
@@ -471,29 +529,32 @@ def register_http_routes(app: FastAPI) -> None:
         adapter = _langchain_web_adapter(app)
         try:
             command = adapter.from_request_payload(payload)
+            command = _persist_command_attachments(app, command)
             inbound = adapter.to_canonical_inbound(command)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         events: list[dict[str, Any]]
         status = "accepted"
-        if app.state.config.conversation.kafka.enabled:
+        try:
             await app.state.channel_ingress_producer.send(
-                app.state.config.conversation.kafka.ingress_topic,
                 key=inbound.conversation_key,
                 value=inbound.to_dict(),
             )
-            events = [
-                adapter.delivery_ack_payload(command, status="accepted"),
-                adapter.queued_payload(command, queue_position=0),
-            ]
-        else:
-            status = "completed"
-            events = await _stream_langchain_agent_events(
-                app,
-                adapter=adapter,
-                command=command,
-            )
+        except ConversationQueueFullError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Conversation session queue is full: {exc.conversation_key}",
+            ) from exc
+        except Exception as exc:
+            logger.exception("gateway.langchain_web.enqueue_failed")
+            raise HTTPException(
+                status_code=503,
+                detail="Conversation ingress is temporarily unavailable.",
+            ) from exc
+        events = [
+            adapter.delivery_ack_payload(command, status="accepted"),
+        ]
         return ChannelMessageResponse(
             status=status,
             channel=command.envelope.channel,
@@ -512,8 +573,6 @@ def register_http_routes(app: FastAPI) -> None:
     async def internal_channel_messages(payload: dict[str, Any]) -> dict[str, Any]:
         """Accept one canonical internal channel message and enqueue it through ingress."""
 
-        if not app.state.config.conversation.kafka.enabled:
-            raise HTTPException(status_code=404, detail="Conversation Kafka is disabled.")
         if not isinstance(payload, dict):
             raise HTTPException(status_code=422, detail="Expected a JSON object.")
         if payload.get("type") != "chat.message":
@@ -522,6 +581,44 @@ def register_http_routes(app: FastAPI) -> None:
             return await _enqueue_internal_channel_message(app, payload)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ConversationQueueFullError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Conversation session queue is full: {exc.conversation_key}",
+            ) from exc
+        except Exception as exc:
+            logger.exception("gateway.internal_channel.enqueue_failed")
+            raise HTTPException(
+                status_code=503,
+                detail="Conversation ingress is temporarily unavailable.",
+            ) from exc
+
+    @app.post(
+        "/v1/internal/session-mailbox/resolve-target",
+        response_model=SessionMailboxResolveTargetResponse,
+    )
+    async def resolve_session_mailbox_target(
+        request: SessionMailboxResolveTargetRequest,
+    ) -> SessionMailboxResolveTargetResponse:
+        """Resolve mailbox recipients into active session candidates for DeepAgents."""
+
+        if not app.state.config.session_mailbox.enabled:
+            raise HTTPException(status_code=404, detail="Session mailbox is disabled.")
+        try:
+            candidates = _session_mailbox_target_resolver(app).resolve(
+                session_id=request.session_id,
+                user_id=request.user_id,
+                user_name=request.user_name,
+            )
+        except ValueError as exc:
+            return SessionMailboxResolveTargetResponse(detail=str(exc), candidates=[])
+        return SessionMailboxResolveTargetResponse(
+            candidates=[
+                SessionMailboxTargetCandidateResponse(**candidate.as_dict())
+                for candidate in candidates
+            ],
+            detail="resolved",
+        )
 
     @app.post("/v1/internal/system-tasks/onboarding-normalization")
     async def internal_system_task_onboarding_normalization(
@@ -550,19 +647,6 @@ def register_http_routes(app: FastAPI) -> None:
             command = adapter.from_request_payload({**payload, "command": "cancel"})
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if app.state.config.conversation.kafka.enabled:
-            inbound = adapter.to_canonical_inbound(command)
-            await app.state.channel_ingress_producer.send(
-                app.state.config.conversation.kafka.ingress_topic,
-                key=inbound.conversation_key,
-                value=inbound.to_dict(),
-            )
-            return ChatCancelResponse(
-                status="accepted",
-                session_id=command.envelope.session_id,
-                canceled_count=0,
-                trace_id=command.envelope.trace_id,
-            )
         return await _cancel_chat_session(
             app,
             ChatCancelRequest(

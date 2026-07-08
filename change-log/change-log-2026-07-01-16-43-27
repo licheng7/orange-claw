@@ -1,0 +1,11 @@
+本次变更：
+
+1. 调整 TUI 输入框的终端粘贴行为：文件路径和 file:// URI 不再在粘贴时立即挂载附件，而是作为普通文本留在输入框中，发送时统一由附件提交逻辑自动提取。
+2. 更新 TUI 输入提示，明确说明可以拖入或粘贴文件路径后发送，避免误解为原生鼠标 drop。
+3. 补充 Textual 端到端测试，覆盖仅拖入/输入一个支持文件路径后发送时，自动使用“请解析附件内容。”作为消息内容并携带附件上传。
+4. 更新旧粘贴测试，确认单文件路径粘贴仍只插入一次文本且不会提前生成待发附件。
+
+验证：
+
+1. python -m pytest tests/test_tui_app.py -q
+2. python -m ruff check orange-channel/src/orange_channel/tui/app.py tests/test_tui_app.py

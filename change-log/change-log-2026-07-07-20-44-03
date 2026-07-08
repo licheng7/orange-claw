@@ -1,0 +1,6 @@
+本次变更：
+
+1. 收窄 Web UI 的 `cancelPending` 清理条件，前端保存 cancel 请求 trace，只在 Gateway 返回同一个 cancel trace 时清理，避免普通非当前 trace 的终态事件误改取消状态。
+2. Gateway 队列位置事件在过滤 cancel 控制消息后重新连续编号，避免脏 pending 列表导致 UI 队列编号跳号。
+3. Gateway Agent cancel payload 改为显式选择第一个非空文本字段，优先使用 `target_trace_id`，并统一清理空值和空白字符串。
+4. 补充前端 reducer 和 conversation worker 回归测试，覆盖 cancel 状态边界和队列编号边界。

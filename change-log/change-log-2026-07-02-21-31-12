@@ -1,0 +1,4 @@
+本次变更：
+
+1. 修正 response relevance review 的 min_deepagents_steps 判断条件，确保默认值 0 不会跳过评审。
+2. 只有显式配置正整数阈值时，才会在 DeepAgents 步数低于阈值的情况下放行当前回复。

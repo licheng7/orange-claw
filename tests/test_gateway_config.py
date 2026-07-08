@@ -52,7 +52,7 @@ gateway:
 
     assert config.scheduler.shard_count == 1024
     assert config.scheduler.default_max_lifetime_days == 90
-    assert config.scheduler.notification.enabled is True
+    assert config.scheduler.notification.enabled is False
     assert config.scheduler.notification.redis.host == "10.88.7.104"
     assert config.scheduler.notification.redis.port == 6379
     assert config.scheduler.notification.redis.username is None
@@ -61,15 +61,28 @@ gateway:
     assert config.scheduler.notification.redis.channel == "orange-claw:gateway:scheduler-events"
     assert config.conversation.kafka.host == "10.88.7.104"
     assert config.conversation.kafka.port == 9092
-    assert config.conversation.kafka.ingress_topic == "channel.ingress"
     assert config.conversation.kafka.request_timeout_ms == 40_000
     assert config.conversation.kafka.retry_backoff_ms == 500
+    assert config.conversation.redis_queue.host == "10.88.7.104"
+    assert config.conversation.redis_queue.port == 6379
+    assert config.conversation.redis_queue.username is None
+    assert config.conversation.redis_queue.password is None
+    assert config.conversation.redis_queue.db == 0
+    assert config.conversation.redis_queue.max_connections == 50
+    assert config.conversation.redis_queue.blocking_max_connections == 100
+    assert config.conversation.redis_queue.key_prefix == "orange-claw:gateway:conversation-queue"
+    assert config.conversation.redis_queue.queue_max_messages == 10
+    assert config.conversation.redis_queue.idle_ttl_seconds == 1800
+    assert config.conversation.redis_queue.command_timeout_seconds == 10.0
     assert config.conversation.lease_seconds == 120
     assert config.conversation.lease_renewal_interval_seconds == 30.0
     assert config.conversation.stuck_scan_interval_seconds == 30.0
     assert config.conversation.recovery_batch_size == 20
     assert config.conversation.max_actor_count == 1000
     assert config.conversation.actor_queue_size == 100
+    assert config.attachment_workspace_dir == (
+        Path(__file__).resolve().parents[1] / "orange_workspace"
+    )
     assert config.langchain_web.enabled is True
     assert config.langchain_web.channel_name == "langchain-web"
     assert config.langchain_web.transport == "sse"
@@ -96,6 +109,8 @@ gateway:
     assert config.session_mailbox.refresh_concurrency == 16
     assert config.session_mailbox.receive_max_concurrency == 100
     assert config.session_mailbox.message_max_bytes == 262_144
+    assert config.session_mailbox.claim_visibility_timeout_seconds == 300.0
+    assert config.session_mailbox.acked_message_retention_seconds == 604_800
     assert config.public_error_message == "服务暂时遇到问题，请稍后重试。"
 
 
@@ -106,8 +121,8 @@ def test_load_gateway_config_reads_gateway_settings(tmp_path: Path) -> None:
 gateway:
   agent_url: "http://agent.test"
   agent_wait_heartbeat_seconds: 3
+  attachment_workspace_dir: "custom_uploads"
   langchain_web:
-    enabled: true
     channel_name: "langchain-web-test"
     transport: "sse"
     allowed_origins:
@@ -136,16 +151,25 @@ gateway:
     interrupt_sessions_collection: "interrupt_sessions_test"
   conversation:
     kafka:
-      enabled: true
       host: "kafka.test"
       port: 19092
-      ingress_topic: "ingress.test"
-      command_topic: "command.test"
       event_topic: "event.test"
       egress_topic: "egress.test"
       consumer_group: "gateway-conversation-test"
       request_timeout_ms: 12345
       retry_backoff_ms: 250
+    redis_queue:
+      host: "redis.queue.test"
+      port: 6381
+      username: "redis-user"
+      password: "redis-pass"
+      db: 3
+      max_connections: 7
+      blocking_max_connections: 8
+      key_prefix: "queue:test"
+      queue_max_messages: 12
+      idle_ttl_seconds: 60
+      command_timeout_seconds: 4
     lease_seconds: 90
     lease_renewal_interval_seconds: 10
     stuck_scan_interval_seconds: 11
@@ -183,6 +207,8 @@ gateway:
     refresh_concurrency: 4
     receive_max_concurrency: 5
     message_max_bytes: 1234
+    claim_visibility_timeout_seconds: 180
+    acked_message_retention_seconds: 7200
   public_error_message: "Gateway is temporarily unavailable."
 """,
         encoding="utf-8",
@@ -192,6 +218,7 @@ gateway:
 
     assert str(config.agent_url) == "http://agent.test/"
     assert config.agent_wait_heartbeat_seconds == 3
+    assert config.attachment_workspace_dir == Path(__file__).resolve().parents[1] / "custom_uploads"
     assert config.langchain_web.enabled is True
     assert config.langchain_web.channel_name == "langchain-web-test"
     assert config.langchain_web.transport == "sse"
@@ -216,16 +243,25 @@ gateway:
     assert config.mongodb.conversation_state_collection == "conversation_state_test"
     assert config.mongodb.channel_deliveries_collection == "channel_deliveries_test"
     assert config.mongodb.interrupt_sessions_collection == "interrupt_sessions_test"
-    assert config.conversation.kafka.enabled is True
     assert config.conversation.kafka.host == "kafka.test"
     assert config.conversation.kafka.port == 19092
-    assert config.conversation.kafka.ingress_topic == "ingress.test"
-    assert config.conversation.kafka.command_topic == "command.test"
     assert config.conversation.kafka.event_topic == "event.test"
     assert config.conversation.kafka.egress_topic == "egress.test"
     assert config.conversation.kafka.consumer_group == "gateway-conversation-test"
     assert config.conversation.kafka.request_timeout_ms == 12345
     assert config.conversation.kafka.retry_backoff_ms == 250
+    assert config.conversation.redis_queue.host == "redis.queue.test"
+    assert config.conversation.redis_queue.port == 6381
+    assert config.conversation.redis_queue.username == "redis-user"
+    assert config.conversation.redis_queue.password is not None
+    assert config.conversation.redis_queue.password.get_secret_value() == "redis-pass"
+    assert config.conversation.redis_queue.db == 3
+    assert config.conversation.redis_queue.max_connections == 7
+    assert config.conversation.redis_queue.blocking_max_connections == 8
+    assert config.conversation.redis_queue.key_prefix == "queue:test"
+    assert config.conversation.redis_queue.queue_max_messages == 12
+    assert config.conversation.redis_queue.idle_ttl_seconds == 60
+    assert config.conversation.redis_queue.command_timeout_seconds == 4
     assert config.conversation.lease_seconds == 90
     assert config.conversation.lease_renewal_interval_seconds == 10
     assert config.conversation.stuck_scan_interval_seconds == 11
@@ -260,6 +296,8 @@ gateway:
     assert config.session_mailbox.refresh_concurrency == 4
     assert config.session_mailbox.receive_max_concurrency == 5
     assert config.session_mailbox.message_max_bytes == 1234
+    assert config.session_mailbox.claim_visibility_timeout_seconds == 180
+    assert config.session_mailbox.acked_message_retention_seconds == 7200
     assert config.public_error_message == "Gateway is temporarily unavailable."
 
 
@@ -361,7 +399,7 @@ gateway:
 
 
 def test_load_gateway_config_uses_default_kafka_host(tmp_path: Path) -> None:
-    """Verify Kafka host uses the published default when it is omitted."""
+    """Verify Kafka egress host uses the published default when it is omitted."""
 
     config_path = tmp_path / "orange-claw.yaml"
     config_path.write_text(
@@ -372,7 +410,6 @@ gateway:
     host: "10.88.7.104"
   conversation:
     kafka:
-      enabled: true
       port: 19092
 """,
         encoding="utf-8",
@@ -432,11 +469,17 @@ gateway:
         ("mongodb:\n    interrupt_sessions_collection: ''", "interrupt_sessions_collection"),
         ("conversation:\n    kafka:\n      host: ''", "host"),
         ("conversation:\n    kafka:\n      port: 70000", "port"),
-        ("conversation:\n    kafka:\n      ingress_topic: ''", "ingress_topic"),
-        ("conversation:\n    kafka:\n      command_topic: ''", "command_topic"),
         ("conversation:\n    kafka:\n      event_topic: ''", "event_topic"),
         ("conversation:\n    kafka:\n      egress_topic: ''", "egress_topic"),
         ("conversation:\n    kafka:\n      consumer_group: ''", "consumer_group"),
+        ("conversation:\n    redis_queue:\n      host: ''", "host"),
+        ("conversation:\n    redis_queue:\n      key_prefix: ''", "key_prefix"),
+        ("conversation:\n    redis_queue:\n      queue_max_messages: 0", "queue_max_messages"),
+        ("conversation:\n    redis_queue:\n      idle_ttl_seconds: 0", "idle_ttl_seconds"),
+        (
+            "conversation:\n    redis_queue:\n      command_timeout_seconds: 0",
+            "command_timeout_seconds",
+        ),
         ("agent_wait_heartbeat_seconds: 0", "agent_wait_heartbeat_seconds"),
         ("scheduler:\n    shard_count: 0", "shard_count"),
         ("scheduler:\n    default_max_lifetime_days: 0", "default_max_lifetime_days"),
@@ -452,6 +495,7 @@ gateway:
         ),
         ("heartbeat:\n    interval_seconds: 0", "interval_seconds"),
         ("public_error_message: ''", "public_error_message"),
+        ("attachment_workspace_dir: ''", "attachment_workspace_dir"),
     ],
 )
 def test_load_gateway_config_rejects_invalid_fields(

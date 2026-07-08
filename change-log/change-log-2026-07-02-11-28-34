@@ -1,0 +1,30 @@
+附件解析多模态改造
+
+1. 调整 attachment_parse 节点解析链路：
+   - TXT 固定本地文本读取，不调用模型。
+   - Markdown 先抽文本并检测图片；本地工作区图片转 data URL 走多模态；远程 http/https 图片先通过 LangGraph choice interrupt 请求用户确认，拒绝时跳过远程图片并保留文本。
+   - PDF 使用 pypdf 抽文本并检测 XObject 图片；含图片、抽不出文本或抽取失败时改用 PyMuPDF 渲染页面 PNG 后逐页多模态解析。
+   - XLSX 使用 openpyxl 抽 sheet 文本并检测图片/图表；含媒体、抽不出文本或抽取失败时用 Pillow 近似绘制 sheet PNG 后逐 sheet 多模态解析。
+   - DOCX 保留纯文本抽取，检测到图片或嵌入媒体时返回 unsupported；旧版 DOC/XLS 返回明确 unsupported。
+
+2. 新增附件解析元数据：
+   - has_multimodal_content
+   - multimodal_reasons
+   - rendered_units
+
+3. 新增附件视觉单元 prompt，用于约束 PDF 页、XLSX sheet、Markdown 图片的多模态解析只描述当前可见单元内容。
+
+4. 更新依赖和配置模板：
+   - pyproject.toml 增加 pillow、pymupdf。
+   - config/templates/orange-agent.yaml 与 graph-config.yaml 更新 attachment_parse 注释，说明视觉解析、DOCX 限制、远程 Markdown 图片确认和 unsupported 行为。
+
+5. 补充测试覆盖：
+   - TXT 不调用模型。
+   - PDF 含图走页面多模态、扫描 PDF 无模型返回 unsupported。
+   - XLSX 含媒体走 sheet 多模态。
+   - Markdown 本地图片、远程图片批准/拒绝分支。
+   - DOCX 含媒体 unsupported、纯文本 DOCX 抽取、旧版 XLS unsupported。
+
+验证：
+- python -m ruff check orange-agent/src/orange_agent/graph/nodes/attachment_parse/attachment_parse_node.py orange-agent/src/orange_agent/prompts/attachment.py tests/test_attachment_parse_node.py tests/test_prompts.py
+- python -m pytest tests/test_attachment_parse_node.py tests/test_graph_config.py tests/test_message_context_compose_node.py tests/test_prompts.py -q

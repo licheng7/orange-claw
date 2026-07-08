@@ -1,6 +1,10 @@
 # ruff: noqa: I001,F403,F405
 from tests.agent_fakes import *  # noqa: F403
 
+import threading
+
+import orange_agent.service.app as agent_service_app
+
 def test_agent_health_endpoint() -> None:
     client = TestClient(create_app())
 
@@ -29,7 +33,49 @@ def test_agent_ready_reports_disabled_cancel_bus() -> None:
     payload = response.json()
     assert payload["status"] == "ok"
     assert payload["components"]["cancel_bus"]["status"] == "disabled"
-    assert payload["components"]["post_turn_job_backlog"]["status"] == "disabled"
+    assert payload["components"]["post_turn_kafka"]["status"] == "disabled"
+
+
+def test_lifespan_closes_cached_post_turn_publisher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify shutdown closes the cached Kafka publisher through the async cleanup path."""
+
+    class FakeKafkaPublisher:
+        """Kafka publisher fake that records stop calls."""
+
+        def __init__(self, config) -> None:  # noqa: ANN001
+            """Record construction state for the fake publisher."""
+
+            self.config = config
+            self.stopped = False
+
+        async def stop(self) -> None:
+            """Record that shutdown stopped the cached publisher."""
+
+            self.stopped = True
+
+    agent = AgentHandle(
+        config=AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="fake-model",
+            cancel_bus={"enabled": False},
+            memory={"enabled": True, "post_turn_jobs": {"enabled": True, "kafka": {"enabled": True}}},
+        ),
+        runtime=FakeRuntime(),
+    )
+    monkeypatch.setattr(agent_service_app, "KafkaJsonProducer", FakeKafkaPublisher)
+    app = create_app(agent=agent)
+
+    publisher = agent_service_app._post_turn_publisher_for_app(app, agent.config)
+    assert isinstance(publisher, FakeKafkaPublisher)
+
+    asyncio.run(agent_service_app._close_post_turn_publisher(app))
+
+    assert publisher.stopped is True
+    assert getattr(app.state, "post_turn_publisher", None) is None
 
 
 

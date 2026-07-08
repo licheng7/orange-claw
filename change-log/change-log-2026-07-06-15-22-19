@@ -1,0 +1,10 @@
+本次变更：
+
+1. 为 Web UI 新增橙子 SVG favicon，作为浏览器标签页图标。
+2. 在 Web UI 入口 `index.html` 中增加 favicon 引用，开发环境和构建产物都使用同一个图标。
+3. 重新构建 Web UI 静态产物，确认 bundled Web UI 的 `static/favicon.svg` 和入口引用已生成。
+
+验证：
+
+- `npm test`
+- `npm run build`

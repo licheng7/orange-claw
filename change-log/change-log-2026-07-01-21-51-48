@@ -1,0 +1,33 @@
+本次变更：
+
+1. 修复附件文档解析链路中“已提取正文但摘要模型超时”会降级为 unsupported 的问题：
+   - PDF/DOCX/XLSX 等文档在正文提取成功后，如果摘要模型调用失败，改为回退使用已提取的边界截断文本。
+   - 保留 parse_mode 为 *_text，避免后续节点误认为附件完全不可用。
+
+2. 增加附件解析失败的运行时短路：
+   - 当本轮有附件且解析结果全部为 unsupported 时，图运行直接返回明确的附件解析失败提示。
+   - 避免核心 Agent 把“附件解析失败：模型调用失败”当成附件正文继续总结，减少错误回答和超大上下文风险。
+   - 对于有效但不完整的解析（例如长 PDF 截断）继续走正常上下文组装和核心 Agent。
+
+3. 优化附件解析结果渲染：
+   - unsupported 结果渲染为“附件解析状态”，不再声明为“当前请求正文”。
+   - 防止错误字符串被下游提示理解成用户上传文档内容。
+
+4. 增强 query rewrite / query analysis 的附件指代提示：
+   - 当当前输入携带附件时，在提示上下文中加入文件名、MIME、大小和指代规则。
+   - 明确“这个文档 / 这个附件 / 这个文件 / 它 / 这个”等指代优先理解为本轮附件，而不是历史对话对象。
+   - 同步更新集中提示词，覆盖 query_rewrite 和 full_recall 常用的 query_analysis 路径。
+
+5. 增加回归测试：
+   - 覆盖 PDF 正文提取成功但摘要模型超时的 fallback。
+   - 覆盖 unsupported 附件解析结果的图运行短路。
+   - 覆盖有效截断附件仍继续执行正常路由。
+   - 覆盖 query_rewrite / query_analysis 的附件指代提示。
+   - 覆盖 unsupported 附件渲染为解析状态。
+
+验证：
+
+- python -m pytest tests/test_attachment_parse_node.py tests/test_query_rewrite_node.py tests/test_query_analysis_node.py tests/test_prompts.py tests/test_route_execution_nodes.py tests/test_message_context_compose_node.py -q
+  结果：108 passed
+- python -m ruff check orange-agent/src/orange_agent/graph/nodes/attachment_parse/attachment_parse_node.py orange-agent/src/orange_agent/graph/runtime.py orange-agent/src/orange_agent/graph/nodes/query_rewrite/query_rewrite_node.py orange-agent/src/orange_agent/graph/nodes/query_analysis/query_analysis_node.py orange-agent/src/orange_agent/prompts/graph_nodes.py orange-agent/src/orange_agent/graph/nodes/message_context_compose/renderers/attachment_renderer.py tests/test_attachment_parse_node.py tests/test_route_execution_nodes.py tests/test_query_rewrite_node.py tests/test_query_analysis_node.py tests/test_prompts.py tests/test_message_context_compose_node.py
+  结果：All checks passed

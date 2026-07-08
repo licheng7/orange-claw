@@ -9,6 +9,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
+from orange_agent.attachments import ATTACHMENT_CONTEXT_STATE_KEY
 from orange_agent.config import QueryRewriteNodeConfig
 from orange_agent.graph.clarification import (
     CLARIFICATION_REQUEST_STATE_KEY,
@@ -28,6 +29,9 @@ from orange_agent.graph.nodes.short_term_memory_load import (
 from orange_agent.graph.nodes.short_term_memory_load.short_term_memory_load_node import (
     _turn_context_lines,
 )
+from orange_agent.graph.nodes.user_resident_memory import (
+    merge_resident_long_term_memory,
+)
 from orange_agent.prompts.graph_nodes import (
     render_query_rewrite_memory_compression_human_prompt,
     render_query_rewrite_memory_compression_system_prompt,
@@ -45,6 +49,8 @@ _CURRENT_INPUT_START = "<<<CURRENT_USER_INPUT>>>"
 _CURRENT_INPUT_END = "<<<END_CURRENT_USER_INPUT>>>"
 _MEMORY_START = "<<<MEMORY_CONTEXT_FOR_REFERENCE_ONLY>>>"
 _MEMORY_END = "<<<END_MEMORY_CONTEXT_FOR_REFERENCE_ONLY>>>"
+_CURRENT_TURN_ATTACHMENTS_START = "<<<CURRENT_TURN_ATTACHMENTS>>>"
+_CURRENT_TURN_ATTACHMENTS_END = "<<<END_CURRENT_TURN_ATTACHMENTS>>>"
 _FINAL_INSTRUCTION = "请只输出针对上述当前用户输入的改写后 query 文本。"
 _COMPRESSION_MEMORY_START = "<<<MEMORY_TO_COMPRESS>>>"
 _COMPRESSION_MEMORY_END = "<<<END_MEMORY_TO_COMPRESS>>>"
@@ -71,6 +77,40 @@ _REFERENCE_ONLY_INPUTS = {
     "刚才的",
     "刚才那个",
 }
+_ATTACHMENT_TASK_MARKERS = (
+    "附件",
+    "文档",
+    "文件",
+    "材料",
+    "内容",
+    "里面",
+    "这个",
+    "这份",
+    "它",
+)
+_ATTACHMENT_ACTION_MARKERS = (
+    "总结",
+    "概括",
+    "提炼",
+    "分析",
+    "解析",
+    "解释",
+    "翻译",
+    "提取",
+    "看看",
+    "读一下",
+    "阅读",
+)
+_FAILURE_TOPIC_MARKERS = (
+    "失败",
+    "报错",
+    "错误",
+    "异常",
+    "超时",
+    "timeout",
+    "timedout",
+    "requesttimedout",
+)
 
 
 class _MemoryCompressionFailedError(Exception):
@@ -114,6 +154,7 @@ class QueryRewriteNode:
         self._config = config
         self._model = model
         self._prompt_overhead_input: str | None = None
+        self._prompt_overhead_has_attachment_context: bool | None = None
         self._prompt_overhead_chars = 0
 
     async def __call__(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -157,7 +198,7 @@ class QueryRewriteNode:
         clarification = self._parse_clarification_request(rewritten_query)
         if clarification is not None:
             return self._clarification_state_update(user_input, clarification)
-        return self._validated_state_update(user_input, rewritten_query)
+        return self._validated_state_update(state, user_input, rewritten_query)
 
     async def _rewrite_user_input(self, state: dict[str, Any], user_input: str) -> str:
         """Ask the configured model to rewrite the user query using state memory."""
@@ -193,10 +234,12 @@ class QueryRewriteNode:
 
         short_memory = self._short_term_memory_parts(state)
         long_term_context = self._long_term_memory_context(state)
+        attachment_context = self._attachment_reference_context(state)
         budget = await self._prompt_memory_budget(
             user_input,
             short_memory,
             long_term_context,
+            attachment_context,
             model,
         )
         logger.info(
@@ -246,51 +289,107 @@ class QueryRewriteNode:
         return "\n".join(_turn_context_lines(turn))
 
     def _long_term_memory_context(self, state: dict[str, Any]) -> str:
-        """Return rendered long-term memory context from graph state."""
+        """Return rendered long-term memory context from graph state.
 
-        memory = state.get(USER_LONG_TERM_MEMORY_STATE_KEY)
-        if not isinstance(memory, dict):
+        Stable resident documents are merged in here so query rewrite sees the same
+        long-term facts that message composition already uses for the final prompt.
+        """
+
+        memory = merge_resident_long_term_memory(
+            state.get(USER_LONG_TERM_MEMORY_STATE_KEY),
+            state,
+        )
+        if not memory:
             return ""
         return render_user_long_term_memory_context(memory)
 
-    def _memory_context(self, short_term_context: str, long_term_context: str) -> str:
-        """Return read-only memory text used only for reference resolution."""
+    def _attachment_reference_context(self, state: dict[str, Any]) -> str:
+        """Return attachment-aware reference guidance for this-turn query rewriting."""
 
-        return "\n\n".join(
+        attachment = state.get(ATTACHMENT_CONTEXT_STATE_KEY)
+        if not isinstance(attachment, dict) or not attachment:
+            return ""
+        filename = str(attachment.get("filename", "")).strip() or "未命名附件"
+        mime_type = str(attachment.get("mime_type", "")).strip()
+        size = attachment.get("size_bytes")
+        meta_bits = [f"文件名：{filename}"]
+        if mime_type:
+            meta_bits.append(f"MIME：{mime_type}")
+        if size is not None:
+            meta_bits.append(f"大小：{size} bytes")
+        return "\n".join(
             [
-                "短期记忆上下文：",
-                short_term_context or "无",
-                "长期记忆上下文：",
-                long_term_context or "无",
+                "当前用户输入随本轮附件一起提交。",
+                "用户输入中的“这个文档”“这个附件”“这个文件”“它”“这个”等指代，优先理解为本轮附件，而不是历史对话中的对象。",
+                "若当前输入是在总结、分析、提取或解释内容，任务对象就是本轮附件本身。",
+                "仅在当前输入明确指向历史内容时，才使用短期或长期记忆消解指代。",
+                "；".join(meta_bits),
             ]
         )
+
+    def _memory_context(
+        self,
+        short_term_context: str,
+        long_term_context: str,
+        attachment_context: str = "",
+    ) -> str:
+        """Return read-only memory and attachment hints used for reference resolution."""
+
+        sections = [
+            "短期记忆上下文：",
+            short_term_context or "无",
+            "长期记忆上下文：",
+            long_term_context or "无",
+        ]
+        if attachment_context.strip():
+            sections.extend(
+                [
+                    "附件上下文：",
+                    _CURRENT_TURN_ATTACHMENTS_START,
+                    attachment_context,
+                    _CURRENT_TURN_ATTACHMENTS_END,
+                ]
+            )
+        return "\n\n".join(sections)
 
     async def _prompt_memory_budget(
         self,
         user_input: str,
         short_memory: _ShortTermMemoryParts,
         long_term_context: str,
+        attachment_context: str,
         model: Any,
     ) -> _PromptMemoryBudget:
-        """Build memory context by priority, compressing lower-priority memory if required."""
+        """Build memory and attachment context, compressing lower-priority memory if required."""
 
         old_short_context = self._old_short_term_context(short_memory.old_turn_contexts)
         full_short_context = self._short_term_context(
             [*short_memory.old_turn_contexts, short_memory.last_turn_context]
         )
-        memory_chars_before = len(self._memory_context(full_short_context, long_term_context))
-        required_memory = self._memory_context(short_memory.last_turn_context, long_term_context)
+        memory_chars_before = len(
+            self._memory_context(full_short_context, long_term_context, attachment_context)
+        )
+        required_memory = self._memory_context(
+            short_memory.last_turn_context,
+            long_term_context,
+            attachment_context,
+        )
         if self._fits_prompt(user_input, required_memory):
             kept_old_turns = self._kept_old_short_turns(
                 user_input,
                 short_memory.old_turn_contexts,
                 short_memory.last_turn_context,
                 long_term_context,
+                attachment_context,
             )
             short_term_context = self._short_term_context(
                 [*kept_old_turns, short_memory.last_turn_context]
             )
-            memory_context = self._memory_context(short_term_context, long_term_context)
+            memory_context = self._memory_context(
+                short_term_context,
+                long_term_context,
+                attachment_context,
+            )
             return _PromptMemoryBudget(
                 memory_context=memory_context if memory_context.strip() else "",
                 memory_chars_before=memory_chars_before,
@@ -311,11 +410,13 @@ class QueryRewriteNode:
             user_input,
             short_memory.last_turn_context,
             compressed_memory,
+            attachment_context,
         )
         short_term_context = self._short_term_context([short_memory.last_turn_context])
         memory_context = self._memory_context(
             short_term_context,
             self._compressed_memory_context(compressed_memory),
+            attachment_context,
         )
         return _PromptMemoryBudget(
             memory_context=memory_context if memory_context.strip() else "",
@@ -334,6 +435,7 @@ class QueryRewriteNode:
         old_turn_contexts: list[str],
         last_turn_context: str,
         long_term_context: str,
+        attachment_context: str = "",
     ) -> list[str]:
         """Keep old short-term turns from newest to oldest within the remaining budget."""
 
@@ -343,6 +445,7 @@ class QueryRewriteNode:
             memory_context = self._memory_context(
                 self._short_term_context(candidate),
                 long_term_context,
+                attachment_context,
             )
             if self._fits_prompt(user_input, memory_context):
                 kept_reversed.append(turn_context)
@@ -378,12 +481,13 @@ class QueryRewriteNode:
         user_input: str,
         last_turn_context: str,
         compressed_memory: str,
+        attachment_context: str = "",
     ) -> str:
-        """Trim only compressed memory when protected input and last turn need the budget."""
+        """Trim compressed memory while preserving protected input and attachment hints."""
 
         short_context = self._short_term_context([last_turn_context])
         compressed_header = _COMPRESSED_MEMORY_PREFIX
-        baseline = self._memory_context(short_context, compressed_header)
+        baseline = self._memory_context(short_context, compressed_header, attachment_context)
         remaining = self._config.context_window - self._prompt_length(user_input, baseline)
         if remaining <= 0 or len(compressed_memory) <= remaining:
             return compressed_memory if remaining > 0 else ""
@@ -403,16 +507,26 @@ class QueryRewriteNode:
         """Return the rendered scaffold length without re-rendering the template.
 
         The scaffold embeds ``memory_context`` (or ``"无"`` when empty) verbatim, so the
-        total length equals a fixed per-input overhead plus the embedded section length.
-        The overhead is computed once per ``user_input`` and cached, which removes the
-        O(n) full-template renders previously incurred while trimming old short turns.
+        total length equals a fixed overhead plus the embedded section length. The overhead
+        is cached by ``user_input`` and by whether the attachment-priority instruction is
+        present, because attachment memory adds an extra final instruction outside the
+        memory section.
         """
 
         memory_section = memory_context or "无"
-        if self._prompt_overhead_input != user_input:
-            placeholder = "\x00"
+        has_attachment_context = _CURRENT_TURN_ATTACHMENTS_START in memory_section
+        if (
+            self._prompt_overhead_input != user_input
+            or self._prompt_overhead_has_attachment_context != has_attachment_context
+        ):
+            placeholder = (
+                f"\x00{_CURRENT_TURN_ATTACHMENTS_START}"
+                if has_attachment_context
+                else "\x00"
+            )
             rendered = self._prompt_scaffold(user_input, placeholder)
             self._prompt_overhead_input = user_input
+            self._prompt_overhead_has_attachment_context = has_attachment_context
             self._prompt_overhead_chars = len(rendered) - len(placeholder)
         return self._prompt_overhead_chars + len(memory_section)
 
@@ -503,11 +617,28 @@ class QueryRewriteNode:
             return ""
         return str(content)
 
-    def _validated_state_update(self, user_input: str, rewritten_query: str) -> dict[str, Any]:
+    def _validated_state_update(
+        self,
+        state: dict[str, Any],
+        user_input: str,
+        rewritten_query: str,
+    ) -> dict[str, Any]:
         """Return the model rewrite unless conservative drift checks require fallback."""
 
         if not rewritten_query.strip():
             return self._state_update(user_input, "empty_output")
+        if self._should_fallback_for_attachment_failure_drift(
+            state,
+            user_input,
+            rewritten_query,
+        ):
+            logger.warning(
+                "agent.graph.query_rewrite.fallback_attachment_failure_drift "
+                "original_input=%s rewritten_query=%s",
+                user_input,
+                rewritten_query,
+            )
+            return self._state_update(user_input, "attachment_failure_drift")
         if self._should_fallback_for_low_overlap(user_input, rewritten_query):
             logger.warning(
                 "agent.graph.query_rewrite.fallback_low_overlap "
@@ -517,6 +648,49 @@ class QueryRewriteNode:
             )
             return self._state_update(user_input, "low_overlap")
         return self._state_update(rewritten_query, "")
+
+    def _should_fallback_for_attachment_failure_drift(
+        self,
+        state: dict[str, Any],
+        user_input: str,
+        rewritten_query: str,
+    ) -> bool:
+        """Return whether an attachment task was rewritten into an unrelated failure topic."""
+
+        if not self._has_current_attachment(state):
+            return False
+        if not self._is_attachment_task_input(user_input):
+            return False
+        if self._contains_failure_topic(user_input):
+            return False
+        return self._contains_failure_topic(rewritten_query)
+
+    def _has_current_attachment(self, state: dict[str, Any]) -> bool:
+        """Return whether graph state carries a this-turn attachment target."""
+
+        attachment = state.get(ATTACHMENT_CONTEXT_STATE_KEY)
+        return isinstance(attachment, dict) and bool(attachment)
+
+    def _is_attachment_task_input(self, user_input: str) -> bool:
+        """Return whether the input is asking to process the current attachment."""
+
+        compact = self._normalized_compact_text(user_input)
+        if not compact:
+            return False
+        has_target = any(marker in compact for marker in _ATTACHMENT_TASK_MARKERS)
+        has_action = any(marker in compact for marker in _ATTACHMENT_ACTION_MARKERS)
+        return has_target and has_action
+
+    def _contains_failure_topic(self, text: str) -> bool:
+        """Return whether text explicitly discusses failures, errors, or timeouts."""
+
+        compact = self._normalized_compact_text(text)
+        return any(marker in compact for marker in _FAILURE_TOPIC_MARKERS)
+
+    def _normalized_compact_text(self, text: str) -> str:
+        """Return lowercase text without whitespace for marker checks."""
+
+        return re.sub(r"\s+", "", text.strip().lower())
 
     def _state_update(self, query: str, fallback_reason: str) -> dict[str, Any]:
         """Return the query rewrite state payload with an explicit fallback reason."""

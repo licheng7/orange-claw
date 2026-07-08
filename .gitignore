@@ -22,6 +22,11 @@ __pycache__/
 build/
 dist/
 
+# Frontend dependencies and generated Web UI assets
+node_modules/
+.npm-cache/
+orange-channel/src/orange_channel/web_ui/static/
+
 # Test/lint/tool caches
 .pytest_cache/
 .ruff_cache/

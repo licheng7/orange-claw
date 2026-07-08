@@ -142,7 +142,8 @@ def test_mongo_session_store_creates_required_indexes() -> None:
     MongoSessionStore(users, sessions, inputs)
 
     assert users.indexes == [
-        {"keys": [("user_id", 1)], "unique": True, "name": "user_id_unique"}
+        {"keys": [("user_id", 1)], "unique": True, "name": "user_id_unique"},
+        {"keys": [("onboarding_data.user_name", 1)], "name": "user_onboarding_user_name"},
     ]
     assert sessions.indexes == [
         {"keys": [("session_id", 1)], "unique": True, "name": "session_id_unique"},
@@ -193,6 +194,66 @@ def test_list_active_sessions_returns_projected_active_sessions() -> None:
             "updated_at": "time-1",
         }
     ]
+
+
+def test_list_active_sessions_for_user_filters_by_user_id() -> None:
+    """Verify user-scoped active session lookup only returns live sessions."""
+
+    sessions = FakeCollection()
+    store = MongoSessionStore(FakeCollection(), sessions, FakeCollection())
+    sessions.documents.extend(
+        [
+            {
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "status": ACTIVE_SESSION_STATUS,
+                "updated_at": "time-1",
+            },
+            {
+                "user_id": "user-1",
+                "session_id": "session-2",
+                "status": INVALID_SESSION_STATUS,
+                "updated_at": "time-2",
+            },
+            {
+                "user_id": "user-2",
+                "session_id": "session-3",
+                "status": ACTIVE_SESSION_STATUS,
+                "updated_at": "time-3",
+            },
+        ]
+    )
+
+    active_sessions = store.list_active_sessions_for_user(user_id=" user-1 ")
+
+    assert [session["session_id"] for session in active_sessions] == ["session-1"]
+
+
+def test_list_users_by_name_matches_normalized_onboarding_name() -> None:
+    """Verify user-name lookup matches exact whitespace-normalized onboarding names."""
+
+    users = FakeCollection()
+    store = MongoSessionStore(users, FakeCollection(), FakeCollection())
+    users.documents.extend(
+        [
+            {
+                "user_id": "user-1",
+                "onboarding_data": {"user_name": "张 三"},
+            },
+            {
+                "user_id": "user-2",
+                "onboarding_data": {"user_name": "张三"},
+            },
+            {
+                "user_id": "user-3",
+                "onboarding_data": {"user_name": "李四"},
+            },
+        ]
+    )
+
+    matched = store.list_users_by_name(" 张 三 ")
+
+    assert [user["user_id"] for user in matched] == ["user-1", "user-2"]
 
 
 def test_upsert_user_keeps_first_login_timestamp() -> None:
@@ -501,13 +562,14 @@ def test_create_new_session_invalidates_previous_active_session() -> None:
         terminal_info={"source": "tui"},
     )
 
-    new_session_id = store.create_new_session(
+    result = store.create_new_session(
         user_id="user-1",
         session_id="new-abc",
         terminal_info={"source": "tui"},
     )
 
-    assert new_session_id == "new-abc"
+    assert result.session_id == "new-abc"
+    assert result.invalidated_session_ids == ("abc",)
     assert [document["status"] for document in sessions.documents] == [
         INVALID_SESSION_STATUS,
         ACTIVE_SESSION_STATUS,

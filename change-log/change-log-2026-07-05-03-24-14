@@ -1,0 +1,9 @@
+本次变更：
+
+1. 新增 query_understanding 图节点，统一承载 query_rewrite 与 query_analysis 两类查询理解能力。
+2. 将 rewrite_only 路由改为通过 query_understanding 调用轻量 query_rewrite 策略。
+3. 将 full_recall 路由改为通过 query_understanding 调用 query_analysis 策略，保留一次 LLM 完成改写与意图拆分的行为。
+4. 调整运行时可选节点路由、生命周期日志和 StateGraph 条件边，避免 query_rewrite 与 query_analysis 在主流程中作为两个独立节点出现。
+5. 保留原有 query_rewrite、query_analysis 配置与状态字段，按路由 mode 选择对应节点 guard，降低兼容风险。
+6. 对 query_understanding 节点内部的未知 mode 和非 rewrite_only mode 做保守兜底，避免 fast_path、clarify 误触发改写模型。
+7. 补充 query_understanding 节点分发单测，并更新路由与流式服务相关断言。

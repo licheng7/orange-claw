@@ -1,0 +1,7 @@
+本次变更：
+
+1. 新增 orange_common.attachments 共享附件上传合同，统一附件大小、扩展名与 MIME 类型白名单。
+2. 调整 Agent 附件合同从 orange_common 复用常量，避免 Agent 与 Gateway 支持范围不一致。
+3. 调整 Gateway 附件校验，新增扩展名校验与扩展名/MIME 匹配校验，并让 LangChain Web HTTP channel 复用同一校验逻辑。
+4. 调整 TUI 附件准备逻辑复用共享扩展名/MIME 合同，并支持 html/htm 附件。
+5. 更新附件相关测试，覆盖 WebSocket 队列入站附件保留、LangChain Web 附件校验、TUI HTML 附件准备和无效附件拒绝。

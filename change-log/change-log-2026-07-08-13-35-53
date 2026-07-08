@@ -1,0 +1,9 @@
+本次变更：
+
+1. 更新 `config/templates/orange-agent.yaml`，补充 `agent.memory.long_term_update.llm_timeout_seconds` 配置项及中文说明。
+2. 更新 `tests/test_agent_config.py`，增加模板文档断言，避免长期记忆更新超时配置后续再次从模板中遗漏。
+
+验证：
+
+1. 已运行 `python -m pytest tests/test_agent_config.py::test_default_config_documents_long_term_update_timeout -q`，通过。
+2. 已手动加载 `config/templates/orange-agent.yaml`，确认 `agent.memory.long_term_update.llm_timeout_seconds` 解析为 `90.0`。

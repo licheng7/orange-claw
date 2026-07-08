@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from orange_agent.graph.nodes.long_term_memory_load.system_constraint import (
+from orange_agent.graph.nodes.user_resident_memory.system_constraint import (
     SYSTEM_CONSTRAINT_MESSAGE_HEADER,
     load_system_constraint_text,
     render_system_constraint_message,

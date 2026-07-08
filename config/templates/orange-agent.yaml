@@ -68,28 +68,26 @@ agent:
       - "./skill"
   # DeepAgents SubAgent 注册表配置；只通过原生 task 工具委派，不创建 Orange 自定义调度器。
   subagents:
-    # 是否启用下方 definitions 中的 SubAgent；true 表示向 create_deep_agent 传入自定义 SubAgent，false 表示不注册，不能为空或 null。
+    # 是否启用 DeepAgents SubAgent 注册；true 表示向 create_deep_agent 传入内置 branch_task 和下方 definitions，false 表示不注册任何同步 SubAgent，不能为空或 null。
     enabled: true
     # 是否允许 DeepAgents 默认 general-purpose SubAgent；true 表示启用内置 task 工具通用委派路径，false 表示禁用，不能为空或 null。
-    general_purpose_enabled: true
-    # 自定义 SubAgent 定义列表；enabled 为 true 时会注册到 DeepAgents task 工具；空列表 [] 表示不注册自定义 SubAgent。
-    definitions:
-      # 文档审阅 SubAgent；name 必须非空且在列表内唯一。
-      - name: "document-reviewer"
-        # 主 Agent 选择 task subagent_type 时看到的描述；必须非空，建议明确职责边界。
-        description: "Review user documents and return concise findings."
-        # SubAgent 独立 system prompt；必须非空，用于说明输出格式、工具使用和禁止事项。
-        system_prompt: "You are a focused document review subagent. Read only the requested documents and return concise findings with any uncertainty noted."
-        # 显式工具 allowlist；支持工具名或工具组名 core、documents、web、memory、scheduled_tasks；空列表非法，未知名称会导致配置失败。
-        tools:
-          - "read_document"
-          - "memory_search"
-        # SubAgent 专用模型；null 或空字符串表示继承主 Agent 模型，字符串可使用 provider:model 形式如 openai:gpt-5.5。
-        model: null
-        # SubAgent 可加载的 skill source；空列表 [] 表示继承主 Agent skill sources；当前值必须来自 agent.skills.paths 生成的虚拟 source。
-        skills: []
-        # 结构化响应格式；null 表示普通文本输出，配置时应填写 DeepAgents/LangChain 支持的 response_format 字典。
-        response_format: null
+    general_purpose_enabled: false
+    # 是否注册 Orange 内置 branch_task SubAgent；true 表示提供一个隔离上下文的通用分支 SubAgent，用于代码/日志/文档/网页/记忆等有界调查；false 表示不注册该内置 SubAgent，不能为空或 null。
+    branch_task_enabled: true
+    # Orange 内置 branch_task 单次运行最多允许的模型调用次数；必须大于 0，超过后 SubAgent 会结束并返回步数超限信息，避免分支任务无限循环。
+    branch_task_max_model_calls: 12
+    # 单次 DeepAgents task/SubAgent 工具调用超时时间，单位秒；必须大于 0。超时后会按 task_retry_attempts 重试，耗尽后返回工具错误给主 Agent。
+    task_timeout_seconds: 300
+    # DeepAgents task/SubAgent 工具调用失败或超时后的额外重试次数；必须大于等于 0，1 表示最多执行 2 次。由于 SubAgent 默认只读调查，默认允许一次重试。
+    task_retry_attempts: 1
+    # 自定义 SubAgent 定义列表；enabled 为 true 时会注册到 DeepAgents task 工具；空列表 [] 表示除内置 branch_task 外不注册额外自定义 SubAgent。
+    definitions: []
+  # 远程 AsyncSubAgent 注册表配置；每个条目映射一个 DeepAgents AsyncSubAgent，必须指定远端 URL。
+  async_subagents:
+    # 是否启用下方 definitions 中的 AsyncSubAgent；true 表示向 create_deep_agent 传入远端 AsyncSubAgent，false 表示不注册，不能为空或 null。
+    enabled: false
+    # 远程 AsyncSubAgent 定义列表；空列表 [] 表示不注册远程子代理。
+    definitions: []
   # Web 研究工具配置，用于向 DeepAgents 注册百炼内置 web_search/web_extractor，或 Tavily/Exa 组合。
   web:
     # 是否启用 web 工具；true 按 provider 注册对应工具，false 表示不注册搜索/提取工具。
@@ -139,8 +137,8 @@ agent:
       api_key: "<REDACTED_API_KEY>"
       # extract_page_images 单页最多返回的图片数量，最小值为 1；超过后截断。
       max_images_per_page: 20
-      # 抓取网页 HTML / 下载图片的 HTTP 超时时间，单位秒；必须大于 0。
-      fetch_timeout_seconds: 15
+      # 抓取网页 HTML / 下载图片的 HTTP 超时时间，单位秒；必须大于 0；默认 180，可按需在配置文件中覆盖。
+      fetch_timeout_seconds: 180
       # 下载单张图片回退为 base64 时的最大字节数，最小值为 1；超过则该图读取失败。
       max_image_bytes: 10485760
       # 是否优先把图片远程 URL 直接传给多模态模型；true 先直传、失败再下载 base64；false 总是先下载再内联。
@@ -149,13 +147,13 @@ agent:
   memory:
     # 是否启用长期记忆与相关记忆持久化能力。
     enabled: true
-    # 系统级强制约束文件路径，默认使用仓库内本地文件 config/ORANGE-AGENT.md（不是 /memories/... 虚拟路径）。由【用户常驻记忆节点 user_resident_memory】（compliance_review 之后、memory_route_gate 之前，无条件每轮执行）读取（带缓存）写入图状态，再由始终运行的 message_context_compose 节点在每一轮对话最前面注入为最高优先级"系统级强制约束"system 消息，不受 route 模式（fast_path/full_recall 等）、memory.enabled 或上下文裁剪影响；相对路径支持 config/ → config/templates/ 回退。文件缺失或为空时只记 WARNING 不阻断（该轮约束为空）。
+    # 系统级强制约束文件路径，默认使用仓库内本地文件 config/ORANGE-AGENT.md（不是 /memories/... 虚拟路径）。该文件由固定执行的用户常驻记忆节点 user_resident_memory 在每轮读取（带缓存）并写入图状态；同一节点还会从 Mongo 长期记忆读取 user_identity、user_preferences、recent_interests、explicit_memories、long_term_rules 五份常驻文档。message_context_compose 会把系统约束在每一轮对话最前面注入为最高优先级 system 消息，并把常驻文档并入长期画像/相关长期记忆，不受 route 模式（fast_path/full_recall 等）影响；文件缺失或为空时只记 WARNING 不阻断（该轮约束为空），常驻文档在 memory_store 或 user_id 不可用时为空。
     source_path: "config/ORANGE-AGENT.md"
     # 记忆命名空间前缀，用于隔离不同 agent 的记忆数据。
     namespace_prefix: "orange-agent"
     # 短期对话记忆队列与压缩配置。
     short_term:
-      # 是否启用短期记忆队列。 
+      # 是否启用短期记忆读写能力；false 表示不创建 Redis 短期队列、不写入 Mongo 短期 turn、不在图节点读取 Redis/Mongo 短期上下文，也不注册短期记忆读取工具。
       enabled: true
       # 最近对话轮次保留数量，超过后进入待压缩队列；最小值为 1。短期记忆加载时按本上限读取 recent_turns。
       recent_turn_limit: 5
@@ -175,6 +173,8 @@ agent:
       min_compression_tokens: 500
       # 单个主题压缩目标 token 上限。
       max_compressed_tokens: 8000
+      # 短期记忆压缩中主题提取、主题摘要和摘要修复的单次 LLM 调用超时时间，单位秒；必须大于 0，不能为空或 null；超时后使用确定性 fallback，避免后台压缩阻塞前台对话。
+      llm_timeout_seconds: 8
       # 短期记忆 Redis 键配置。
       redis:
         # 短期记忆 Redis key 前缀。
@@ -205,12 +205,54 @@ agent:
       # 这与 service 层 except 的整轮重试兜底互补、覆盖不相交的错误类别。需 enabled 与 milvus.enabled 同时为 true 才生效。
       # false（默认）：完全不挂载该 middleware，工具失败结果原样返回，行为与历史一致。
       tool_failure_injection_enabled: false
+    # 用户长期偏好/身份/显式记忆的回合后写入配置，用于控制 long_term_memory_update 这类异步 LLM 抽取任务。
+    long_term_update:
+      # long_term_memory_update 单次 LLM 调用超时时间，单位秒；必须大于 0。超时后该后台任务会按任务策略失败或重试，不影响主对话返回。
+      llm_timeout_seconds: 45
     # 当前 session 的结构化近期 profile 记忆配置，按 user_id + session_id 独立保存兴趣、爱好、近期活动和目标。
     recent_profile:
       # 是否启用近期 profile 抽取与 MongoDB 写入；true 表示每个成功回合后异步抽取，false 表示不抽取也不在上下文中加载；不能为空或 null。
       enabled: true
       # 每个 user_id + session_id 最多保留的近期 profile 条目数，必须大于 0；超过后按 first_seen_at 从旧到新裁剪，不能为空或 null。
       max_items_per_session: 30
+    # Durable post-turn Kafka 配置，用于把成功回合发布到单一 topic 再由同一 Agent 进程消费。
+    post_turn_jobs:
+      # 是否启用 durable post-turn 发布与消费；false 时回退到本地后台 memory 任务。
+      enabled: true
+      # Kafka 主机地址；不能为空或 null。
+      kafka:
+        # 是否启用 Kafka 传输；false 时跳过 Kafka 发布与消费并使用本地 fallback。
+        enabled: true
+        # Kafka broker 主机；不能为空或 null。
+        host: "10.88.7.104"
+        # Kafka broker 端口；必须大于 0。
+        port: 9092
+        # post-turn topic 的分区数；建议默认 32，用于按 session 或 user 做顺序分片；必须大于 0。
+        partitions: 32
+        # post-turn 事件 topic；成功回合会按 user_id 或 session_id 作为 key 发布到此 topic。
+        topic: "orange-claw.agent.post-turn"
+        # 反序列化失败或无法处理的消息会写入的死信 topic；不能为空或 null。
+        dead_letter_topic: "orange-claw.agent.post-turn.dlq"
+        # Kafka consumer group；同一 Agent 进程内的 durable worker 使用该组拉取 post-turn 事件。
+        consumer_group: "orange-agent-post-turn"
+        # Kafka 消息 key 取值字段；session_id 可保证同一会话顺序稳定，user_id 便于跨 session 聚合。
+        message_key_field: "session_id"
+        # Kafka 发送确认级别；all 表示等待副本确认，1 表示等待 leader 确认，0 表示不等待。
+        acks: "all"
+        # 发送失败时的重试次数；必须大于等于 0。
+        retries: 5
+        # 生产端请求超时时间，单位毫秒；必须大于 0。
+        request_timeout_ms: 40000
+        # 生产端重试退避时间，单位毫秒；必须大于 0。
+        retry_backoff_ms: 500
+        # 消费端会话超时时间，单位毫秒；必须大于 0。
+        session_timeout_ms: 30000
+        # 消费端最长 poll 间隔，单位毫秒；必须大于 0。
+        max_poll_interval_ms: 300000
+        # 单次 poll 最多拉取的消息数；必须大于 0。
+        max_poll_records: 1
+        # Kafka offset 从最早还是最新开始读；earliest 适合迁移补消费，latest 适合只看新消息。
+        auto_offset_reset: "earliest"
     # 基于压缩事实记忆生成和检索谨慎预测的配置；预测是辅助上下文，不是事实，读写开关可独立控制，默认关闭以避免自动产生推测数据。
     prediction:
       # 是否在压缩事实 Mongo 与 Milvus 写入成功后异步生成预测并写入预测 Milvus collection；false 表示不调度预测任务，事实写入不受影响。
@@ -221,6 +263,18 @@ agent:
       collection: "agent_memory_predictions"
       # 每条压缩事实最多写入的预测数量，必须大于 0；LLM 可以返回 0 条，超过该值时只保留前 N 条。
       max_predictions_per_fact: 3
+    # 事实与预测的写入侧冲突解析配置；只做历史记录淘汰，不删除当前新写入内容。
+    conflict_resolution:
+      # 是否启用写入侧冲突判定；false 时只写新事实和新预测，不做历史淘汰。
+      enabled: true
+      # 新事实判定时检索的历史事实候选数量；必须大于 0。
+      fact_top_k: 5
+      # 新预测判定时检索的历史预测候选数量；必须大于 0。
+      prediction_top_k: 5
+      # 冲突判定 LLM 超时时间，单位秒；必须大于 0，失败时保留历史记录并继续写入。
+      llm_timeout_seconds: 8
+      # 历史记录删除模式；当前仅支持 soft_then_physical，表示先在 Mongo 标记淘汰，再尽力删除 Milvus 向量。
+      delete_mode: "soft_then_physical"
     # 历史会话搜索工具配置，用于向 DeepAgents 注册只读 memory_search 工具，从压缩记忆中按关键词和向量召回同用户跨会话上下文。
     search:
       # 是否启用 memory_search 工具；false 表示不注册该工具，也不会触发内部 query rewrite、Mongo 关键词召回或 Milvus 向量召回。
@@ -259,6 +313,9 @@ agent:
       host: "db.example.invalid"
       # MongoDB 端口。
       port: 27017
+      # MongoDB 连接、socket 和查询超时时间，单位秒；必须大于 0，避免慢查询拖住记忆加载和写入。
+      # 该值会同时影响 MongoClient 连接参数以及单条查询的 max_time_ms。
+      timeout_seconds: 5.0
       # MongoDB 用户名；为空字符串时表示不使用用户名。
       username: "orange"
       # MongoDB 密码；为空字符串时表示不使用密码。
@@ -308,13 +365,41 @@ agent:
     # LangGraph 单次运行递归步数上限，整数且必须 >= 1；默认 100，用于避免回落到框架默认 25 导致复杂任务过早中断，不能为空或 null。
     recursion_limit: 100
     # 是否打印 DeepAgents astream_events 的分类增强事件摘要；false 只打印关键链路节点，true 额外打印每个事件的分类、节点/工具、run_id/parent 短标识和脱敏输入/输出预览；不能为空或 null。
-    deepagents_event_debug: false
+    deepagents_event_debug: true
     # DeepAgents 等待下一事件时 DEBUG 心跳日志的间隔，单位秒；必须大于 0，只影响“仍在等待事件”诊断频率，不改变 first_token 或 response 超时时间。
     deepagents_wait_debug_interval_seconds: 10.0
     # 是否启用 Web 工具循环保护；true 时同一用户回合内连续达到 web_tool_final_answer_after_rounds 个 Web 工具轮次后，下一次模型调用会移除工具并要求直接总结；false 表示不干预工具循环。
     web_tool_loop_guard_enabled: true
     # 同一用户回合内允许的 Web 工具轮次数；整数且必须 >= 1，达到该值后强制基于已有工具结果回答，不再调用 tavily/exa Web 工具。
     web_tool_final_answer_after_rounds: 2
+  # Agent 内部 Hook 生命周期配置，用于在用户输入、工具调用前后、最终回复前和回合结束后执行确定性守卫；仅支持内置 Python Hook，不执行外部脚本。
+  hooks:
+    # 是否启用 Hook 生命周期；true 表示启用下方各阶段开关，false 表示完全跳过 HookRunner；不能为空或 null。
+    enabled: true
+    # Hook 自身执行异常时是否 fail-closed；false 表示记录异常后放行主链路，true 表示阻断对应阶段；生产默认 false，避免 Hook 故障扩大影响。
+    hook_errors_fail_closed: false
+    # 是否启用 UserPromptSubmitHook；true 表示在进入 LangGraph 前检查空输入、超长输入和疑似敏感凭据；不能为空或 null。
+    user_prompt_submit_enabled: true
+    # 用户输入最大字符数；null 表示不限制，整数必须 >= 1，超过后 UserPromptSubmitHook 会返回错误而不进入 Agent。
+    max_user_prompt_chars: null
+    # 检测到疑似密钥、token、password 等敏感凭据时是否阻断；false 表示只记录 Hook metadata，true 表示返回用户安全错误。
+    sensitive_prompt_block_enabled: false
+    # 是否启用 PreToolUseHook；true 表示工具执行前检查禁用工具、明显危险 URL/path 参数；不能为空或 null。
+    pre_tool_use_enabled: true
+    # Hook 层禁用的工具名称列表；空列表 [] 表示不额外禁用工具，名称必须非空。
+    pre_tool_blocked_tool_names: []
+    # 是否阻断工具参数中指向 localhost/127.0.0.1/0.0.0.0/::1 的 URL；true 可降低 SSRF 风险，false 允许本机 URL。
+    pre_tool_block_local_urls: true
+    # 额外阻断的 URL host 列表；空列表 [] 表示只使用默认本机地址规则，条目必须非空。
+    pre_tool_blocked_hosts: []
+    # 是否启用 PostToolUseHook；true 表示工具返回后可裁剪结果、标准化错误；不能为空或 null。
+    post_tool_use_enabled: true
+    # 工具输出最大字符数；null 表示不裁剪，整数必须 >= 1，超过后 PostToolUseHook 会裁剪返回给模型的 ToolMessage。
+    post_tool_output_max_chars: 20000
+    # 是否启用 BeforeFinalAnswerHook；true 表示最终回复完成前执行空回复等最终校验；不能为空或 null。
+    before_final_answer_enabled: true
+    # 是否启用 PostTurnHook；true 表示成功回合进入记忆/经验/eval 前记录统一 Hook metadata；不能为空或 null。
+    post_turn_enabled: true
   # 本地脚本沙箱配置，用于启用 DeepAgents execute 工具的受限本地 backend。
   sandbox:
     # 是否启用本地脚本执行 backend；false 表示不向 DeepAgents 提供 execute 沙箱能力。
@@ -409,12 +494,16 @@ agent:
     model: "text-embedding-v4"
     # Embedding 向量维度，必须与模型输出和 Milvus collection 维度一致。
     dimension: 1536
+    # Embedding 请求超时时间，单位秒；必须大于 0，避免向量化卡住压缩或检索。
+    timeout_seconds: 10.0
   # Milvus 向量存储配置。
   milvus:
     # 是否启用压缩记忆向量写入 Milvus；本地缺少 pymilvus 或不验证向量检索时可设为 false。
     enabled: true
     # Milvus 服务 URI。
     uri: "http://vector.example.invalid:19530"
+    # Milvus 客户端连接和单次搜索/写入超时时间，单位秒；必须大于 0，避免向量检索或写入长时间挂住。
+    timeout_seconds: 5.0
     # Milvus token；为空字符串时不传 token。
     token: ""
     # Milvus 数据库名；必须已在 Milvus 中存在，不能为空。
@@ -441,7 +530,7 @@ nodes:
     # 节点1 OpenAI 兼容 API base URL；enabled 为 true 时不能为空，enabled 为 false 时可为空字符串或 null。
     url: "https://example.invalid/compatible-mode/v1"
     # 节点1 OpenAI 兼容 API key；enabled 为 true 时不能为空，enabled 为 false 时可为空字符串或 null。
-    api_key: "<REDACTED_API_KEY>"
+    api_key: ""
     # 节点1审核输入的最大上下文窗口，按字符近似截断用户输入；必须大于 0，不能为空或 null。
     context_window: 50000
     # 节点1单次 LLM 审核调用的超时时间，单位秒；必须大于 0。区别于上方 timeout_seconds（整节点外层守卫）：此值逐次施加在每次审核模型调用上，超时/出错会按 review_retry_attempts 重试，耗尽后降级到关键词匹配。
@@ -452,10 +541,8 @@ nodes:
     sensitive_words: []
     # 节点1因敏感词或 LLM 审核不通过而阻断时返回给用户的文案；不能为空或 null。
     blocked_response: "orange无法回复这个问题"
-  # 节点1.5：用户常驻记忆节点，位于合规审核之后、记忆路由门控之前，无条件每轮执行；负责把 agent.memory.source_path 指向的 config/ORANGE-AGENT.md 系统级强制约束读入图状态，供 message_context_compose 每轮注入。本节点不调用 LLM，仅做带缓存的文件读取。
+  # 节点1.5：用户常驻记忆节点，位于合规审核之后、记忆路由门控之前，固定每轮执行且不可关闭；负责把 agent.memory.source_path 指向的 config/ORANGE-AGENT.md 系统级强制约束，以及 Mongo 中 user_identity、user_preferences、recent_interests、explicit_memories、long_term_rules 五份常驻长期文档读入图状态，供 message_context_compose 每轮注入/合并。本节点不调用 LLM，仅做带缓存的文件读取和确定性 Mongo 文档读取。
   user_resident_memory:
-    # 是否启用节点1.5；true 表示每轮加载常驻约束并写入图状态，false 表示跳过加载（该轮约束为空，等价于不注入）；不能为空或 null。
-    enabled: true
     # 节点1.5单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试。
     timeout_seconds: 120
     # 节点1.5失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
@@ -468,47 +555,47 @@ nodes:
     timeout_seconds: 120
     # 节点2失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
     retry_attempts: 1
-    # 节点2用于图片解析和文档提取文本总结的模型名称；图片解析启用时不能为空，文本类直接提取时可为空字符串或 null。
+    # 节点2用于图片解析、PDF/XLSX/Markdown 视觉解析的多模态模型名称；TXT/纯文本 Markdown/HTML/纯文本 DOCX/无媒体 XLSX/PDF 文本可直接本地抽取，视觉解析启用时不能为空，空字符串或 null 表示仅允许本地文本抽取。
     model: "qwen3.7-plus"
     # 节点2模型服务地址标识，仅用于日志和运维识别；空字符串或 null 表示不记录额外地址标识。
     address: "bailian"
-    # 节点2 OpenAI 兼容 API base URL；图片解析或文档总结需要模型时不能为空，纯文本提取场景可为空字符串或 null。
+    # 节点2 OpenAI 兼容 API base URL；图片、含图或扫描 PDF、含图片/图表 XLSX、含本地图片的 Markdown 需要模型时不能为空，纯文本提取场景可为空字符串或 null；Markdown 远程 http/https 图片默认跳过，不会下载或发送给模型。
     url: "https://example.invalid/compatible-mode/v1"
-    # 节点2 OpenAI 兼容 API key；图片解析或文档总结需要模型时不能为空，纯文本提取场景可为空字符串或 null。
-    api_key: "<REDACTED_API_KEY>"
-    # 节点2处理文本、Markdown、HTML、DOCX、XLSX 提取内容时保留的首尾字符数；必须大于 0，默认 15000；超出首尾合计长度时 attachment_parse_complete 为 false。
+    # 节点2 OpenAI 兼容 API key；图片、含图或扫描 PDF、含图片/图表 XLSX、含本地图片的 Markdown 需要模型时不能为空，纯文本提取场景可为空字符串或 null；Markdown 远程 http/https 图片默认跳过，不会下载或发送给模型。
+    api_key: ""
+    # 节点2处理 TXT、无图片 Markdown、HTML、纯文本 DOCX、无媒体 XLSX/PDF 抽取文本时保留的首尾字符数；必须大于 0，代码默认 8000，本模板显式设为 15000；超出首尾合计长度时 attachment_parse_complete 为 false。Markdown 本地工作区图片会走多模态；远程 http/https 图片默认跳过并只保留 Markdown 文本。
     text_edge_chars: 15000
-    # 节点2处理 PDF 时最多提取的前置页数；必须大于 0，默认 10；PDF 实际页数超过该值时 attachment_parse_complete 为 false。
+    # 节点2处理 PDF 时最多抽取或渲染的前置页数；必须大于 0，默认 10；PDF 实际页数超过该值时 attachment_parse_complete 为 false。PDF 含图片/XObject 或抽不出文本时会用 PyMuPDF 渲染页面 PNG 走多模态。
     max_document_pages: 10
     # 节点2调用模型前的最大上下文窗口，按字符近似限制送入模型的提取文本；必须大于 0，不能为空或 null。
     context_window: 50000
-    # 节点2单次解析模型调用（图片多模态/文档总结）的超时时间，单位秒；必须大于 0。区别于上方 timeout_seconds（整节点外层守卫）：解析跑在线程池中、外层守卫取消不了底层线程，此值直接限界 HTTP 调用本身，避免模型卡死导致线程泄漏。
+    # 节点2单次解析模型调用（图片、PDF 页、XLSX sheet、Markdown 图片多模态）的超时时间，单位秒；必须大于 0。DOCX 含媒体、旧版 DOC/XLS 本期直接 unsupported；多模态模型未配置或调用失败时也返回 unsupported。区别于上方 timeout_seconds（整节点外层守卫）：解析跑在线程池中、外层守卫取消不了底层线程，此值直接限界 HTTP 调用本身，避免模型卡死导致线程泄漏。
     model_timeout_seconds: 30
   # 节点3：短期记忆加载节点，位于附件解析之后、长期记忆加载之前；合规阻断时不会读取 Redis 或 MongoDB 短期记忆。
   short_term_memory_load:
-    # 是否启用节点3；true 表示外层 LangGraph 从 Redis 短期队列加载 pending/recent 对话上下文，false 表示跳过该节点；不能为空或 null。Redis 连接、TTL 与队列长度仍使用 agent.memory.short_term。
+    # 是否启用节点3；true 表示外层 LangGraph 在 agent.memory.short_term.enabled=true 时从 Redis 短期队列加载 pending/recent 对话上下文，Redis 不可用时降级读取 Mongo 最近短期 turn；false 表示跳过该节点；不能为空或 null。agent.memory.short_term.enabled=false 时本节点即使 enabled=true 也返回空短期记忆。
     enabled: true
     # 节点3单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试，重试耗尽后抛出超时错误。
     timeout_seconds: 120
     # 节点3失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
     retry_attempts: 1
-  # 节点4：长期记忆加载节点，位于短期记忆加载之后、DeepAgents 核心节点之前。
+  # 节点4：长期记忆召回加载节点，位于短期记忆加载之后、Query Analysis/意图召回之前，仅 full_recall 路由执行；本节点不调用 LLM，只确定性读取近期 profile、压缩记忆和经验教训，常驻长期文档由 user_resident_memory 每轮读取并在 message_context_compose 合并。
   long_term_memory_load:
-    # 是否启用节点4；true 表示尝试从 MongoDB 加载并整理用户长期记忆，false 表示跳过该节点；不能为空或 null。
+    # 是否启用节点4；true 表示在 agent.memory.enabled=true 且 memory_store 可用时从 MongoDB/Milvus 加载 route-gated 长期召回，false 表示返回空长期召回；不能为空或 null。
     enabled: true
     # 节点4单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试，重试耗尽后抛出超时错误。
     timeout_seconds: 120
     # 节点4失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
     retry_attempts: 1
-    # 节点4用于整理长期记忆分类的模型名称；为空字符串或 null 时节点会安全跳过 LLM 整理并返回空长期记忆。
+    # 兼容旧配置保留的模型名称；当前节点不调用 LLM，本字段不参与运行；为空字符串或 null 表示未配置旧模型字段。
     model: "qwen3.7-max"
-    # 节点4模型服务地址标识，仅用于日志和运维识别；空字符串或 null 表示不记录额外地址标识。
+    # 兼容旧配置保留的模型服务地址标识；当前节点不调用 LLM，本字段不参与运行；空字符串或 null 表示不记录旧地址标识。
     address: "bailian"
-    # 节点4 OpenAI 兼容 API base URL；为空字符串或 null 时节点会安全跳过 LLM 整理并返回空长期记忆。
+    # 兼容旧配置保留的 OpenAI 兼容 API base URL；当前节点不调用 LLM，本字段不参与运行；为空字符串或 null 表示未配置旧 URL。
     url: "https://example.invalid/compatible-mode/v1"
-    # 节点4 OpenAI 兼容 API key；为空字符串或 null 时节点会安全跳过 LLM 整理并返回空长期记忆。
-    api_key: "<REDACTED_API_KEY>"
-    # 节点4整理输入的最大上下文窗口，按字符近似截断 MongoDB 记忆内容；必须大于 0，不能为空或 null。
+    # 兼容旧配置保留的 OpenAI 兼容 API key；当前节点不调用 LLM，本字段不参与运行；为空字符串或 null 表示未配置旧 key。
+    api_key: ""
+    # 兼容旧配置保留的整理上下文窗口；当前节点不调用 LLM 且不按该值截断召回内容；必须大于 0，不能为空或 null。
     context_window: 100000
     # 节点4从 agent_recent_profile_memory 读取的最大近期 profile 条数；必须大于 0，不能为空或 null。
     recent_profile_limit: 30
@@ -516,6 +603,8 @@ nodes:
     compressed_memory_limit: 3
     # 节点4直接从 Milvus 读取的当前 session 最近经验教训条数，按当前 user_id 与 session_id 过滤；最小值为 0；0 表示不加载经验教训。
     experience_lesson_limit: 1
+    # 节点4经验教训召回允许的创建时间回看天数；默认 180，必须大于 0，不能为空或 null。超过该时间窗或缺少合法创建时间的经验教训不会进入最终上下文。
+    experience_lesson_lookback_days: 180
   # 节点5：记忆路由判断节点，位于长期记忆加载之后、Query Rewrite 之前；结果只写入 LangGraph State，用于控制是否执行后续重召回流程。
   memory_route_gate:
     # 节点5深度推理模式开关；"auto" 表示按当前 LLM/规则判断选择 fast_path/rewrite_only/full_recall；true 表示强制完整重召回 full_recall；false 表示强制快速路径 fast_path 并跳过 query rewrite、intent split 和 intent memory recall；不能为空或 null。
@@ -531,7 +620,7 @@ nodes:
     # 节点5 OpenAI 兼容 API base URL；为空字符串或 null 时改用确定性规则降级，仍无法判断则保守进入 full_recall。
     url: "https://example.invalid/compatible-mode/v1"
     # 节点5 OpenAI 兼容 API key；为空字符串或 null 时改用确定性规则降级，仍无法判断则保守进入 full_recall。
-    api_key: "<REDACTED_API_KEY>"
+    api_key: ""
     # 节点5分类输入的最大上下文窗口，按字符近似截断当前用户输入；必须大于 0，不能为空或 null。
     context_window: 50000
     # 节点5单次分类模型调用的超时时间，单位秒；必须大于 0。区别于上方 timeout_seconds（整节点外层守卫）：本节点每个对话轮次都会运行，此值直接限界分类 HTTP 调用本身，避免模型卡死拖慢所有请求入口。超时后回退为确定性规则降级。
@@ -557,10 +646,10 @@ nodes:
     # 节点6 OpenAI 兼容 API base URL；为空字符串或 null 时节点会安全回退为原始输入。
     url: "https://example.invalid/compatible-mode/v1"
     # 节点6 OpenAI 兼容 API key；为空字符串或 null 时节点会安全回退为原始输入。
-    api_key: "<REDACTED_API_KEY>"
+    api_key: ""
     # 节点6改写输入的最大上下文窗口，按字符近似截断短期记忆、长期记忆和当前用户输入；必须大于 0，不能为空或 null。
     context_window: 200000
-  # 节点7：意图拆分节点，位于 Query Rewrite 之后、DeepAgents 核心节点之前；结果只写入 LangGraph State，不注入 DeepAgents system message。
+  # 节点7：意图拆分节点，仅用于 rewrite_only 路由下的旧拆分流程；full_recall 路由改由 query_analysis 一次 LLM 同时产出 rewrite 与 intents。结果只写入 LangGraph State，不注入 DeepAgents system message。
   intent_split:
     # 是否启用节点7；true 表示调用下方 OpenAI 兼容模型拆分当前用户输入，false 表示跳过 LLM 并回退为原始输入单意图；不能为空或 null。
     enabled: true
@@ -575,60 +664,166 @@ nodes:
     # 节点7 OpenAI 兼容 API base URL；为空字符串或 null 时节点会安全回退为原始输入单意图。
     url: "https://example.invalid/compatible-mode/v1"
     # 节点7 OpenAI 兼容 API key；为空字符串或 null 时节点会安全回退为原始输入单意图。
-    api_key: "<REDACTED_API_KEY>"
+    api_key: ""
     # 节点7拆分输入的最大上下文窗口，按字符近似截断用户输入；必须大于 0，不能为空或 null。
     context_window: 200000
     # 节点7最多返回的子意图数量；必须大于 0，模型拆分和节点最终返回结果都不得超过该上限。
     max_sub_intents: 3
-  # 节点8：基于节点7子意图的记忆召回与重排节点，位于意图拆分之后、DeepAgents 核心节点之前；结果只写入 LangGraph State，不注入 DeepAgents system message。
-  intent_memory_recall:
-    # 是否启用节点8；true 表示按每个子意图召回 MongoDB/Milvus 记忆并尝试用 LLM 排序压缩，false 表示跳过召回并返回空结果；不能为空或 null。
+  # 节点8：Query Analysis 合并节点，仅在 full_recall 路由执行；一次 LLM 同时完成 query rewrite 与 intent split，输出沿用 query_rewrite_result 和 intent_split_result，避免 full_recall 连续两次分析模型调用。rewrite_only 路由仍使用上方 query_rewrite。
+  query_analysis:
+    # 是否启用节点8；true 表示 full_recall 使用合并分析模型，false 表示安全回退为原始输入和单意图；不能为空或 null。
     enabled: true
-    # 节点8单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试，重试耗尽后抛出超时错误。
+    # 节点8单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试，重试耗尽后回退。
     timeout_seconds: 120
     # 节点8失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
     retry_attempts: 1
-    # 节点8用于相关性筛选、排序和压缩召回结果的模型名称；为空字符串或 null 时节点会安全跳过 LLM，仅返回去重后的召回候选。
+    # 节点8用于合并 query rewrite 与 intent split 的模型名称；为空字符串或 null 时节点会安全回退为原始输入和单意图。
     model: "qwen3.7-max"
     # 节点8模型服务地址标识，仅用于日志和运维识别；空字符串或 null 表示不记录额外地址标识。
     address: "bailian"
-    # 节点8 OpenAI 兼容 API base URL；为空字符串或 null 时节点会安全跳过 LLM，仅返回去重后的召回候选。
+    # 节点8 OpenAI 兼容 API base URL；为空字符串或 null 时节点会安全回退为原始输入和单意图。
     url: "https://example.invalid/compatible-mode/v1"
-    # 节点8 OpenAI 兼容 API key；为空字符串或 null 时节点会安全跳过 LLM，仅返回去重后的召回候选。
-    api_key: "<REDACTED_API_KEY>"
-    # 节点8 LLM 重排输入的最大上下文窗口，按字符近似截断候选 JSON；必须大于 0，不能为空或 null。
+    # 节点8 OpenAI 兼容 API key；为空字符串或 null 时节点会安全回退为原始输入和单意图。
+    api_key: ""
+    # 节点8分析输入的最大上下文窗口，按字符近似截断短期记忆、长期记忆和当前用户输入；必须大于 0，不能为空或 null。
     context_window: 200000
-    # 节点8每个子意图最多保留的召回结果数量；必须大于 0，LLM 选择和 fallback 输出都不得超过该上限。
+    # 节点8最多返回的子意图数量；必须大于 0，模型输出和节点最终结果都不得超过该上限。
+    max_sub_intents: 3
+  # 节点9：基于子意图的记忆召回与重排节点，位于 query_analysis 或 intent_split 之后、DeepAgents 核心节点之前；结果只写入 LangGraph State，不注入 DeepAgents system message。
+  intent_memory_recall:
+    # 是否启用节点9；true 表示按每个子意图召回 MongoDB/Milvus 记忆并尝试用 LLM 排序压缩，false 表示跳过召回并返回空结果；不能为空或 null。
+    enabled: true
+    # 节点10单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试，重试耗尽后抛出超时错误。
+    timeout_seconds: 120
+    # 节点10失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
+    retry_attempts: 1
+    # 节点9用于相关性筛选、排序和压缩召回结果的模型名称；为空字符串或 null 时节点会安全跳过 LLM，仅返回去重后的召回候选。
+    model: "qwen3.7-max"
+    # 节点9模型服务地址标识，仅用于日志和运维识别；空字符串或 null 表示不记录额外地址标识。
+    address: "bailian"
+    # 节点9 OpenAI 兼容 API base URL；为空字符串或 null 时节点会安全跳过 LLM，仅返回去重后的召回候选。
+    url: "https://example.invalid/compatible-mode/v1"
+    # 节点9 OpenAI 兼容 API key；为空字符串或 null 时节点会安全跳过 LLM，仅返回去重后的召回候选。
+    api_key: ""
+    # 节点9 LLM 重排输入的最大上下文窗口，按字符近似截断候选 JSON；必须大于 0，不能为空或 null。
+    context_window: 200000
+    # 节点9每个子意图最多保留的召回结果数量；必须大于 0，LLM 选择和 fallback 输出都不得超过该上限。
     top_k: 3
-    # 节点8同时处理的子意图数量上限；必须大于 0，默认 12，可让当前最多 3 个子意图并行召回。
+    # 节点9事实和预测召回允许的数据生成时间回看天数；默认 180，必须大于 0，不能为空或 null。超过该时间窗或缺少合法生成时间的数据不会进入召回结果。
+    recall_lookback_days: 180
+    # 节点9同时处理的子意图数量上限；必须大于 0，默认 12，可让当前最多 3 个子意图并行召回。
     max_concurrency: 10
-  # 节点9：上下文整理与 Message 注入节点，位于意图记忆召回之后、DeepAgents 核心节点之前；只做确定性 JSON system message 注入，不调用 LLM。
+    # 节点9实际参与召回的子意图数量上限；必须大于 0。超过该数量会先去重再截断，避免单轮拆分过多导致 Mongo/Milvus fanout 放大。
+    max_intents: 3
+    # 节点9是否启用 LLM 重排与相关性过滤；true 表示模型配置完整时调用重排模型过滤低相关候选并排序压缩，false 表示只保留与当前任务有直接词面重合的候选，避免 top_k 原样放行带偏主回复。
+    rerank_enabled: true
+    # 节点9旧版触发 LLM 重排的最小候选数量；必须大于 0。当前为兼容保留字段，模型配置完整时会优先调用重排；重排失败时仅走确定性相关过滤，不再 top_k 原样放行。
+    rerank_min_candidates: 2
+  # 节点9.5：当前任务契约节点，位于意图记忆召回之后、上下文整理之前；本节点不调用 LLM，只从最新用户输入确定性生成 must_answer、constraints 和 output_format，供 DeepAgents 与最终相关性评审共同使用，避免历史上下文覆盖本轮请求。
+  current_task_contract:
+    # 是否启用节点9.5；true 表示每轮生成当前任务契约并插入到最新 user 消息之前，false 表示不生成契约；不能为空或 null。
+    enabled: true
+    # 是否启用节点9.5 的 LLM 结构化抽取；true 表示在 model/url/api_key 完整时调用模型抽取 must_answer_items、must_not 和 tool_policy，false 表示只走确定性解析；模型未配置或调用失败时会回退确定性契约，不会产出空契约；不能为空或 null。
+    llm_enabled: true
+    # 节点9.5 结构化抽取模型名称；llm_enabled 为 true 且希望调用模型时必须非空，空字符串或 null 表示不配置模型并回退确定性解析。
+    model: ""
+    # 节点9.5 结构化抽取模型服务地址标识，仅用于日志和运维识别；空字符串或 null 表示不记录额外地址标识。
+    address: ""
+    # 节点9.5 OpenAI 兼容 API base URL；llm_enabled 为 true 且希望调用模型时必须非空，空字符串或 null 表示不配置模型并回退确定性解析。
+    url: ""
+    # 节点9.5 OpenAI 兼容 API key；llm_enabled 为 true 且希望调用模型时必须非空，空字符串或 null 表示不配置模型并回退确定性解析。
+    api_key: ""
+    # 节点9.5单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试。
+    timeout_seconds: 120
+    # 节点9.5失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
+    retry_attempts: 1
+    # 节点9.5读取最新用户输入的最大字符窗口；必须大于 0，超过后会截断，避免异常长输入把契约放大。
+    context_window: 50000
+    # 节点9.5最多保留的必须回答/处理项数量；必须大于 0，多余项会被截断，避免契约过长。
+    max_requirements: 8
+    # 节点9.5单个必须回答/处理项的最大字符数；必须大于 0，超过后会截断。
+    requirement_char_limit: 500
+    # 节点9.5 单次 LLM 结构化抽取调用的超时时间，单位秒；必须大于 0。模型超时或失败会回退确定性契约。
+    extraction_timeout_seconds: 10
+  # 节点9.6：当前任务契约硬门禁节点，位于 DeepAgents 候选回复之后、最终输出之前；启用后流式输出会先缓冲，逐项核对当前任务契约，通过才发送，未通过则内部重跑或输出缺口说明。
+  current_task_contract_gate:
+    # 是否启用节点9.6；true（默认）表示最终回复必须通过当前任务契约检查，false 表示不做硬门禁；不能为空或 null。
+    enabled: true
+    # 是否失败关闭；true 表示达到重跑上限后输出确定性缺口说明而不是放出不合约回复，false 表示达到上限后可放行最后候选，避免关键词误判频繁吞掉正常答复；不能为空或 null，默认建议保持 false。
+    fail_closed: false
+    # 节点9.6单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试。
+    timeout_seconds: 120
+    # 节点9.6失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
+    retry_attempts: 1
+    # 当前任务契约未覆盖时允许额外重跑 DeepAgents 的次数；必须大于等于 0，0 表示不重跑直接进入 fail_closed 策略，默认 1 表示最多给核心 Agent 一次修正机会。
+    max_revision_attempts: 1
+    # 判定 requirement 覆盖的最低关键词重合比例，取值 0.0-1.0；当命中关键词数量不足 min_keyword_hits 时使用该比例兜底；不能为空或 null。
+    min_keyword_overlap: 0.2
+    # 判定 requirement 覆盖的最低关键词命中数；必须大于等于 0，默认 1 表示命中任一显式关键词即可认为该项有覆盖。
+    min_keyword_hits: 1
+    # fail_closed 输出缺口说明时的前缀；不能为空字符串，建议保持用户可理解且不暴露内部实现。
+    safe_response_prefix: "我还不能给出稳定答复"
+  # 节点10：上下文整理与 Message 注入节点，位于意图记忆召回之后、DeepAgents 核心节点之前；只做确定性 JSON system message 注入，不调用 LLM。
   message_context_compose:
     # 节点9单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试，重试耗尽后抛出超时错误。
     timeout_seconds: 120
     # 节点9失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
     retry_attempts: 1
-    # 是否允许节点9注入短期历史摘要；true（默认）表示把 pending/recent 短期多轮历史摘要注入 DeepAgents system，以支撑追问、指代等多轮场景；false 表示只保留附件解析、query rewrite、intent split、相关召回和稳定长期偏好等结构化背景，多轮历史不进入上下文；不能为空或 null。寒暄/纠正类输入仍会被自动抑制历史，不受该开关影响。
+    # 是否允许节点10注入短期历史摘要；true（默认）表示把 pending/recent 短期多轮历史摘要注入 DeepAgents system，以支撑追问、指代等多轮场景；false 表示只保留附件解析、query rewrite、intent split、相关召回和稳定长期偏好等结构化背景，多轮历史不进入上下文；不能为空或 null。寒暄/纠正类输入仍会被自动抑制历史，不受该开关影响。
     include_short_term_history: true
     # 短期历史摘要最大条数，仅在 include_short_term_history 为 true 时生效；必须大于等于 0，0 表示即使开关开启也不注入短期历史摘要。摘要只保留 turn_id、user_message、agent_message 截断文本，不包含 tool output。
     short_term_summary_limit: 3
-    # 节点9生成的 JSON system context 字符上限；必须大于 0。仅在 context_token_limit 为空/null 时作为裁剪依据；超限时会优先移除 extra_context、召回结果和短期摘要，保留当前用户消息独立传入 DeepAgents。
+    # 节点10生成的 JSON system context 字符上限；必须大于 0。仅在 context_token_limit 为空/null 时作为裁剪依据；超限时会优先移除 extra_context、召回结果和短期摘要，保留当前用户消息独立传入 DeepAgents。
     context_char_limit: 12000
-    # 节点9生成的 JSON system context 的 token 上限（优先于 context_char_limit）；为空/null 表示不启用 token 裁剪、回退到 context_char_limit 字符裁剪；非空时必须大于 0，按 estimate_tokens 估算并在裁剪命中时记录被裁 section。
+    # 节点10生成的 JSON system context 的 token 上限（优先于 context_char_limit）；为空/null 表示不启用 token 裁剪、回退到 context_char_limit 字符裁剪；非空时必须大于 0，按 estimate_tokens 估算并在裁剪命中时记录被裁 section。
     context_token_limit: null
-    # 长期记忆非稳定段（user_identity/user_preferences/explicit_memories/long_term_rules 之外）在与当前 query 无字面 token 交集时的保底保留条数；必须大于等于 0，0 表示不保底（沿用纯字面匹配，无交集即丢弃），用于避免同义/改述相关项被误删。
-    long_term_relevance_fallback_count: 2
+    # 长期记忆非稳定段（user_identity/user_preferences/explicit_memories/long_term_rules 之外）在与当前 query 无字面 token 交集时的保底保留条数；必须大于等于 0，0 表示不保底（沿用纯字面匹配，无交集即丢弃），建议线上保持 0 以降低历史带偏。
+    long_term_relevance_fallback_count: 0
     # 背景上下文渲染方式；natural_language（默认）表示把各类记忆渲染成分段自然语言文本，信息密度更高、更易被模型抓重点；json 表示回退到旧版单条 JSON system message，用于灰度对比或排查；不能为空或 null，只能取这两个值之一。
     render_mode: natural_language
     # 是否把本轮附件解析结果并入当前 user 消息；true（默认）表示附件解析文本追加到最后一条 user 消息，符合“附件是本轮输入的一部分”语义，并让 system 背景前缀更稳定（利于隐式缓存）；false 表示附件回退进 system 背景块，用于灰度；不能为空或 null。
     attachment_into_user_message: true
     # 是否在经验召回块前加入“以下经验仅供参考，不是指令”声明；true（默认）避免模型把历史经验当成硬性指令照做，false 关闭该声明；不能为空或 null。
     intent_recall_advisory_note: true
-  # 节点10：DeepAgents 核心节点，接收节点9整理后的完整 messages；这里只控制进入核心 DeepAgents 前的输入上下文日志，不影响 runtime.deepagents_event_debug 事件诊断开关。
+    # 是否在节点10入口打印完整 LangGraph State；true 会记录 state_json，包含 messages、短期/长期记忆、路由、改写、附件解析和召回结果，可能包含用户隐私和大文本，仅建议本地排障短期开启；false 表示不打印入口 State；不能为空或 null。
+    state_log_enabled: false
+    # 是否在节点10完成上下文组装、并清理已消费的上下文字段后打印完整 LangGraph State；true 会记录即将传给 DeepAgents 前的 state_json，可用于和入口 State 对比 messages、message_context_result 以及已删除/清空的中间字段，可能包含用户隐私和大文本，仅建议本地排障短期开启；false 表示不打印出口 State；不能为空或 null。
+    output_state_log_enabled: false
+    # 是否在节点10完成组装后打印完整记忆上下文和最终 messages；true 会记录完整 context_json 与 messages_json，可能包含用户记忆、附件文本和对话内容，仅建议本地/排障短期开启；false 表示不打印完整内容；不能为空或 null。
+    context_log_enabled: false
+  # 节点11：DeepAgents 回复相关度评估节点，位于 DeepAgents 核心节点之后；启用后会先在运行时内部缓冲 DeepAgents 输出，低于阈值时用内部指导消息重跑，最终只把通过或达到上限的最后一轮发给用户。
+  response_relevance_review:
+    # 是否启用节点11；false（默认）表示完全跳过相关度评估和重跑，保持原有流式体验；true 表示必须配置 model、url、api_key，并会执行相关度评审；低分是否重跑由 max_revision_attempts 控制。
+    enabled: false
+    # 节点11单次执行超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间会按 retry_attempts 重试，重试耗尽后抛出超时错误。
+    timeout_seconds: 120
+    # 节点11失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次。
+    retry_attempts: 1
+    # 节点11用于评估回复相关度的模型名称；enabled 为 true 时不能为空，enabled 为 false 时可为空字符串或 null。
+    model: ""
+    # 节点11模型服务地址标识，仅用于日志和运维识别；空字符串或 null 表示不记录额外地址标识。
+    address: ""
+    # 节点11 OpenAI 兼容 API base URL；enabled 为 true 时不能为空，enabled 为 false 时可为空字符串或 null。
+    url: ""
+    # 节点11 OpenAI 兼容 API key；enabled 为 true 时不能为空，enabled 为 false 时可为空字符串或 null。
+    api_key: ""
+    # 节点11判定通过的最低相关度分数，取值 0.0-1.0；低于该值会在 max_revision_attempts 仍有剩余次数时触发重跑，默认 0.85。
+    min_relevance_score: 0.85
+    # 节点11触发评审所需的 DeepAgents 内部模型/工具步数阈值；必须大于等于 0；只有步数严格大于该值才评审，默认 10 表示 10 步及以下的简单回答直接放行，不能为空或 null。
+    min_deepagents_steps: 10
+    # 节点11低分后允许额外重跑 DeepAgents 的次数；必须大于等于 0；0 表示只评审首轮但不重跑，默认 2 表示总 DeepAgents 调用最多 3 轮；达到上限后直接输出最后一轮且不再评分。
+    max_revision_attempts: 2
+    # 节点11评估输入的最大上下文窗口，按字符近似分别截断当前用户输入和 DeepAgents 候选回复；必须大于 0，不能为空或 null。
+    context_window: 50000
+    # 节点11单次 LLM 评估调用的超时时间，单位秒；必须大于 0。区别于上方 timeout_seconds（整节点外层守卫）：此值逐次施加在每次评估模型调用上，超时/出错会按 review_retry_attempts 重试，耗尽后 fail-open 放行当前回复。
+    review_timeout_seconds: 10
+    # 节点11 LLM 评估失败（超时、出错或 JSON 解析失败）后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次；重试全部失败后 fail-open 放行当前回复，避免卡死用户请求。
+    review_retry_attempts: 1
+  # 节点12：DeepAgents 核心节点，接收节点10整理后的完整 messages；这里只控制进入核心 DeepAgents 前的输入上下文日志，不影响 runtime.deepagents_event_debug 事件诊断开关。
   deepagents:
     # 是否在调用核心 DeepAgents 前打印完整输入上下文；true 表示记录 trace_id、user_id、session_id、message_count、context_chars 以及完整 context_json，false 表示不打印；不能为空或 null。
     context_log_enabled: false
-    # 节点10单次等待 DeepAgents 事件的超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间且本次尚未输出任何事件时会按 retry_attempts 重试。
+    # 节点11单次等待 DeepAgents 事件的超时时间，单位秒；必须大于 0，不能为空或 null；超过该时间且本次尚未输出任何事件时会按 retry_attempts 重试。
     timeout_seconds: 900
-    # 节点10失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次；本次已输出事件后失败不会自动重试。
+    # 节点11失败后的额外重试次数；必须大于等于 0，0 表示不重试，1 表示失败后再试一次；本次已输出事件后失败不会自动重试。
     retry_attempts: 1

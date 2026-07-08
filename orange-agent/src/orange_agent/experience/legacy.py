@@ -18,6 +18,10 @@ from orange_agent.memory_compression import (
     _build_embeddings,
     estimate_tokens,
 )
+from orange_agent.milvus_normalization import (
+    _escape_filter_value,
+    _normalize_search_results,
+)
 from orange_agent.prompts.experience import (
     render_experience_error_filter_prompt,
     render_experience_lesson_compression_prompt,
@@ -184,6 +188,8 @@ class ExperienceLessonMemory:
             return
         embeddings = self._get_embeddings()
         vector_store = self._get_vector_store()
+        if turn.source_turn_id and await self._lesson_already_stored(turn, vector_store):
+            return
         scenario = str(lesson["scenario"])
         scenario_vector = await asyncio.to_thread(embeddings.embed_documents, [scenario])
         vector = _first_vector(scenario_vector, self._config.embedding.dimension)
@@ -195,6 +201,11 @@ class ExperienceLessonMemory:
             since=_lookback_start(self._config.memory.experience.lookback_days),
             top_k=self._config.memory.experience.similarity_top_k,
         )
+        if turn.source_turn_id and any(
+            str(candidate.get("source_turn_id", "")).strip() == turn.source_turn_id
+            for candidate in candidates
+        ):
+            return
         action = "insert"
         selected_candidate: dict[str, Any] | None = None
         stored_lesson = lesson
@@ -219,6 +230,34 @@ class ExperienceLessonMemory:
             await asyncio.to_thread(vector_store.upsert, metadata)
         else:
             await asyncio.to_thread(vector_store.insert, metadata)
+
+    async def _lesson_already_stored(
+        self,
+        turn: ExperienceLessonTurn,
+        vector_store: Any,
+    ) -> bool:
+        """Return whether list_recent can prove this source turn was already stored.
+
+        Custom vector stores may only implement the legacy search/insert/upsert
+        surface, so list_recent remains an optional fast pre-check and search
+        dedupe later in store_from_turn stays authoritative.
+        """
+
+        list_recent = getattr(vector_store, "list_recent", None)
+        if not callable(list_recent):
+            return False
+        recent_lessons = await asyncio.to_thread(
+            list_recent,
+            user_id=turn.user_id,
+            session_id=turn.session_id,
+            limit=200,
+            since=_lookback_start(self._config.memory.experience.lookback_days),
+        )
+        source_turn_id = str(turn.source_turn_id).strip()
+        return any(
+            str(lesson.get("source_turn_id", "")).strip() == source_turn_id
+            for lesson in recent_lessons
+        )
 
     async def retrieve(
         self,
@@ -637,8 +676,9 @@ class MilvusExperienceLessonStore:
         user_id: str,
         session_id: str,
         limit: int,
+        since: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List recent lessons for one user/session without returning vector data."""
+        """List recent lessons for one user/session with optional time filtering."""
 
         if limit <= 0:
             return []
@@ -646,6 +686,8 @@ class MilvusExperienceLessonStore:
             f'user_id == "{_escape_filter_value(user_id)}" and '
             f'session_id == "{_escape_filter_value(session_id)}"'
         )
+        if since:
+            filter_expr = f'{filter_expr} and extracted_at >= "{_escape_filter_value(since)}"'
         results = self._client.query(
             collection_name=self._collection_name,
             filter=filter_expr,
@@ -856,7 +898,11 @@ def _has_reusable_success_pattern(turn: ExperienceLessonTurn) -> bool:
         for part in (
             turn.user_message,
             turn.agent_output,
-            " ".join(str(call.get("name", "")) for call in turn.tool_calls if isinstance(call, dict)),
+            " ".join(
+                str(call.get("name", ""))
+                for call in turn.tool_calls
+                if isinstance(call, dict)
+            ),
             " ".join(
                 str(event.get("event", "")) + " " + str(event.get("name", ""))
                 for event in turn.runtime_events
@@ -1375,35 +1421,6 @@ def _first_vector(vectors: list[list[float]], dimension: int) -> list[float]:
     return vector
 
 
-def _normalize_search_results(results: Any) -> list[dict[str, Any]]:
-    """Normalize common Milvus search result shapes into metadata dictionaries."""
-
-    rows = results[0] if isinstance(results, list) and results else results
-    if rows is None:
-        return []
-    normalized: list[dict[str, Any]] = []
-    for row in rows:
-        entity = row.get("entity", row) if isinstance(row, dict) else getattr(row, "entity", {})
-        if not isinstance(entity, dict):
-            entity = {}
-        record = dict(entity)
-        if isinstance(row, dict):
-            score = row.get("score", row.get("distance"))
-        else:
-            score = getattr(row, "score", getattr(row, "distance", None))
-        if score is not None:
-            record["score"] = float(score)
-        if "id" not in record:
-            row_id = row.get("id") if isinstance(row, dict) else getattr(row, "id", None)
-            if row_id is not None:
-                record["id"] = str(row_id)
-        if "id" in record:
-            record["id"] = str(record["id"])
-        record["trigger_reasons"] = _normalize_trigger_reasons(record.get("trigger_reasons", []))
-        normalized.append(record)
-    return normalized
-
-
 def _normalize_query_results(results: Any) -> list[dict[str, Any]]:
     """Normalize Milvus query rows into metadata dictionaries without scores."""
 
@@ -1470,9 +1487,3 @@ def _utc_now() -> str:
     """Return the current UTC timestamp as ISO text."""
 
     return datetime.now(UTC).isoformat()
-
-
-def _escape_filter_value(value: str) -> str:
-    """Escape quotes in Milvus filter string values."""
-
-    return value.replace("\\", "\\\\").replace('"', '\\"')

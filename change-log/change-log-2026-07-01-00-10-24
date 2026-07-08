@@ -1,0 +1,3 @@
+将 Gateway conversation worker 的 Kafka producer 启动改为惰性模式，避免 gateway 启动时因 Kafka broker 广播地址异常而直接失败。
+
+新增 conversation worker 启动惰性的回归测试，确认 worker 空跑时不会提前触发 Kafka producer.start。

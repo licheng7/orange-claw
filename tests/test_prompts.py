@@ -10,6 +10,7 @@ from orange_agent.prompts.agent import render_agent_system_prompt
 from orange_agent.prompts.attachment import (
     render_attachment_document_summary_prompt,
     render_attachment_image_prompt,
+    render_attachment_visual_unit_prompt,
     render_multimodal_attachment_parse_prompt,
 )
 from orange_agent.prompts.audit import (
@@ -25,16 +26,22 @@ from orange_agent.prompts.experience import (
 )
 from orange_agent.prompts.graph_nodes import (
     render_compliance_review_system_prompt,
+    render_intent_memory_recall_batch_rank_prompt,
     render_intent_memory_recall_rank_prompt,
     render_intent_memory_recall_system_prompt,
     render_intent_split_system_prompt,
     render_long_term_memory_load_system_prompt,
     render_memory_route_gate_system_prompt,
+    render_query_analysis_prompt,
+    render_query_analysis_system_prompt,
     render_query_rewrite_memory_compression_human_prompt,
     render_query_rewrite_memory_compression_system_prompt,
     render_query_rewrite_messages,
     render_query_rewrite_prompt,
     render_query_rewrite_system_prompt,
+    render_response_relevance_review_system_prompt,
+    render_response_relevance_review_user_prompt,
+    render_response_relevance_revision_system_message,
 )
 from orange_agent.prompts.heartbeat import (
     render_heartbeat_organize_prompt,
@@ -95,6 +102,7 @@ def _all_rendered_prompts() -> list[PromptSpec | PromptMessages]:
         render_agent_system_prompt(_agent_config()),
         render_attachment_document_summary_prompt("document text"),
         render_attachment_image_prompt(),
+        render_attachment_visual_unit_prompt("PDF 第 1 页"),
         render_multimodal_attachment_parse_prompt(),
         render_shell_audit_system_prompt(),
         render_shell_audit_user_prompt("ls", Path("/tmp/workspace")),
@@ -121,15 +129,31 @@ def _all_rendered_prompts() -> list[PromptSpec | PromptMessages]:
             candidates=[candidate],
             top_k=1,
         ),
+        render_intent_memory_recall_batch_rank_prompt(
+            intent_groups=[
+                {
+                    "intent": {"sub_intent": "pytest preference", "intent_type": "read"},
+                    "candidates": [candidate],
+                }
+            ],
+            top_k=1,
+        ),
         render_intent_memory_recall_system_prompt(),
         render_intent_split_system_prompt(3),
         render_long_term_memory_load_system_prompt(),
         render_memory_route_gate_system_prompt(),
         render_query_rewrite_memory_compression_human_prompt("memory"),
         render_query_rewrite_memory_compression_system_prompt(),
+        render_query_analysis_prompt("它呢", "memory"),
+        render_query_analysis_system_prompt(3),
         render_query_rewrite_messages("它呢", "last turn"),
         render_query_rewrite_prompt("它呢", "last turn"),
         render_query_rewrite_system_prompt(),
+        render_response_relevance_review_system_prompt(),
+        render_response_relevance_review_user_prompt(
+            user_input="当前问题",
+            response_text="候选回复",
+        ),
         render_heartbeat_organize_prompt([{"heartbeat_id": "hb-1"}], 20),
         render_heartbeat_selection_prompt(heartbeat_request, [{"heartbeat_id": "hb-1"}]),
         render_long_term_memory_update_prompt(
@@ -254,6 +278,21 @@ def test_prompt_renderers_use_chinese_user_facing_text() -> None:
     assert "普通问答、单轮成功、普通追问、新需求" in extract_text
     assert "scenario 写未来可复用的具体场景" in extract_text
     assert "solved 只有在本轮已经成功处理时才为 true" in extract_text
+    review_system_text = render_response_relevance_review_system_prompt().text
+    review_user_text = render_response_relevance_review_user_prompt(
+        user_input="当前问题",
+        response_text="候选回复",
+        task_contract={"must_answer": ["当前问题"]},
+    ).text
+    assert "最终回复相关度评估节点" in review_system_text
+    assert "missing_requirements" in review_system_text
+    assert "<<<CURRENT_USER_INPUT>>>" in review_user_text
+    assert "<<<CURRENT_TASK_CONTRACT>>>" in review_user_text
+    assert "严禁提及评分" in render_response_relevance_revision_system_message(
+        relevance_score=0.2,
+        reason="跑题",
+        suggestions=["回答当前问题"],
+    )
 
 
 def test_agent_prompt_routes_unclear_intent_to_ask_user() -> None:
@@ -293,17 +332,86 @@ def test_intent_split_prompt_is_pure_split_contract() -> None:
     assert '"intent_type":"read"' in prompt.text
 
 
+def test_intent_memory_recall_rank_prompt_constrains_ids_and_empty_results() -> None:
+    """Verify recall rerank prompt prevents hallucinated ids and careless empty output."""
+
+    prompt = render_intent_memory_recall_rank_prompt(
+        intent={"sub_intent": "对比 Redis 和 Mongo", "intent_type": "read"},
+        candidates=[{"id": "candidate-1", "text": "Redis checkpoint fact"}],
+        top_k=1,
+        current_user_input="原始输入",
+        rewritten_query="转写输入",
+    )
+
+    assert "选择结果必须使用 Payload candidates 中已有的 id" in prompt.text
+    assert "用户原始输入、转写后输入和 sub_intent" in prompt.text
+    assert "相关度差、只共享宽泛词汇" in prompt.text
+    assert '"current_user_input": "原始输入"' in prompt.text
+    assert '"rewritten_query": "转写输入"' in prompt.text
+    assert '"id": "candidate-1"' in prompt.text
+
+
+def test_intent_memory_recall_batch_rank_prompt_keeps_intents_grouped() -> None:
+    """Verify batch recall rerank prompt keeps per-intent grouping explicit."""
+
+    prompt = render_intent_memory_recall_batch_rank_prompt(
+        intent_groups=[
+            {
+                "intent": {"sub_intent": "对比 Redis", "intent_type": "read"},
+                "candidates": [{"id": "redis-1", "text": "Redis fact"}],
+            },
+            {
+                "intent": {"sub_intent": "对比 Mongo", "intent_type": "read"},
+                "candidates": [{"id": "mongo-1", "text": "Mongo fact"}],
+            },
+        ],
+        top_k=1,
+        current_user_input="原始对比输入",
+        rewritten_query="转写后的对比输入",
+    )
+
+    assert "不能跨 intent 移动候选" in prompt.text
+    assert "query_context.current_user_input" in prompt.text
+    assert "query_context.rewritten_query" in prompt.text
+    assert "相关度差、只共享宽泛词汇" in prompt.text
+    assert "即使该 intent 没有相关候选也要返回空 results" in prompt.text
+    assert '"current_user_input": "原始对比输入"' in prompt.text
+    assert '"rewritten_query": "转写后的对比输入"' in prompt.text
+    assert '"intent_index": 0' in prompt.text
+    assert '"intent_index": 1' in prompt.text
+
+
 def test_memory_route_gate_prompt_includes_clarify_contract() -> None:
-    """Verify route gate can ask for clarification before rewrite or recall."""
+    """Verify route gate prompt defines all modes without over-biasing clarify."""
 
     prompt = render_memory_route_gate_system_prompt()
 
     assert "fast_path|rewrite_only|full_recall|clarify" in prompt.output_contract
     assert '"question":"..."' in prompt.output_contract
     assert '"options":["...","..."]' in prompt.output_contract
-    assert "clarify 表示无法识别用户想让 Orange 做什么" in prompt.text
-    assert "options 是 2-3 个可推测方向" in prompt.text
+    assert "不要假设你能看到完整历史" in prompt.text
+    assert "系统仍会自动加载短期记忆" in prompt.text
+    assert "需要用短期上下文改写" in prompt.text
+    assert "full_recall 只在明确依赖历史" in prompt.text
+    assert "clarify 只用于用户确实在提任务" in prompt.text
+    assert "寒暄、问候、夸赞、感谢、情绪反馈和轻闲聊一律优先 fast_path" in prompt.text
+    assert "默认指 Orange 管理的 agent workspace" in prompt.text
+    assert "不要仅因用户没有提供本地路径而 clarify" in prompt.text
+    assert "低于 0.35 表示只是猜测" in prompt.text
+    assert "不需要用户继续补充即可执行的可能性预测" in prompt.text
+    assert "不要把 options 写成" in prompt.text
     assert "优先使用 rewrite_only" in prompt.text
+    assert "你该叫我什么" in prompt.text
+    assert "必须使用 full_recall" in prompt.text
+    assert '{"mode":"fast_path","reason":"self_contained","confidence":0.9}' in prompt.text
+    assert (
+        '{"mode":"rewrite_only","reason":"reference_to_previous_turn","confidence":0.85}'
+        in prompt.text
+    )
+    assert (
+        '{"mode":"full_recall","reason":"explicit_memory_dependency","confidence":0.9}'
+        in prompt.text
+    )
 
 
 def test_query_rewrite_prompt_includes_clarification_json_marker() -> None:
@@ -315,7 +423,45 @@ def test_query_rewrite_prompt_includes_clarification_json_marker() -> None:
         prompt.output_contract
     )
     assert '{"action":"clarify"' in prompt.text
-    assert "options 必须是 2-3 个可推测方向" in prompt.text
+    assert "更适合后续上下文组装和 Agent 理解" in prompt.text
+    assert "后续意图拆分" not in prompt.text
+    assert "不需要用户继续补充即可执行的可能方向" in prompt.text
+    assert "不要写成" in prompt.text
+    assert "CURRENT_USER_INPUT > 本轮附件 > 最后一轮短期记忆 > 长期记忆和更早短期记忆" in (
+        prompt.text
+    )
+    assert "文件路径、URL、命令行、错误码" in prompt.text
+    assert "配置 key、函数名、类名、变量名、代码标识符" in prompt.text
+    assert "不要添加“改写后：”等前缀" in prompt.text
+    assert "本轮附件" in prompt.text
+    assert "这个文档" in prompt.text
+
+
+def test_query_analysis_prompt_includes_rewrite_safety_rules() -> None:
+    """Verify combined analysis uses the same core rewrite safety boundaries."""
+
+    prompt = render_query_analysis_system_prompt(3)
+
+    assert '{"action":"clarify","question":"...","options":["...","..."],"reason":"..."}' in (
+        prompt.output_contract
+    )
+    assert '{"action":"rewrite","rewritten_query":"改写后的 query"' in prompt.text
+    assert "CURRENT_USER_INPUT > 本轮附件 > 最后一轮短期记忆 > 长期记忆和更早短期记忆" in (
+        prompt.text
+    )
+    assert "文件路径、URL、命令行、错误码" in prompt.text
+    assert "配置 key、函数名、类名、变量名、代码标识符" in prompt.text
+    assert "只允许补入记忆中明确出现且与当前输入直接相关的事实" in prompt.text
+    assert "多对象对比规则" in prompt.text
+    assert "比较、对比、权衡或选择多个" in prompt.text
+    assert "按被比较对象或方案拆成多个子意图" in prompt.text
+    assert "不要只拆成“比较差异”“给出结论”这类空泛子意图" in prompt.text
+    assert "连续任务或一条工作流不要机械拆碎" in prompt.text
+    assert "澄清要克制" in prompt.text
+    assert "寒暄、感谢、情绪反馈、闲聊" in prompt.text
+    assert "具体可执行方向" in prompt.text
+    assert "不需要用户继续补充即可开始" in prompt.text
+    assert "不要把请求改写成附件解析失败" in prompt.text
 
 
 def test_prompt_ids_are_unique() -> None:

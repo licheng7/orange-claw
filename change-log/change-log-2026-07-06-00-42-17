@@ -1,0 +1,22 @@
+本次变更：
+
+1. 增强 Gateway conversation worker 的 recovery loop 稳定性：
+   - 将过期 running 会话扫描拆成单轮 recovery scan。
+   - Mongo/存储扫描发生临时异常时记录错误、进入 recovering 状态并退避重试。
+   - 单个过期会话恢复失败时只记录该项错误并继续处理本轮其他过期会话。
+   - 避免一次 Mongo OperationCancelled 或网络抖动导致整个 gateway-conversation-worker 后台任务退出。
+
+2. 增强 Gateway readiness 可观测性：
+   - worker health snapshot 增加 last_recovery_error 与 recovery_failure_count。
+   - /ready 在 recovery loop 正在重试时返回 degraded，真正 failed/cancelled 时返回 unready。
+
+3. 增加回归测试：
+   - 覆盖 recovery store 首次抛错后 worker 仍保持运行并继续下一轮扫描。
+   - 覆盖 /ready 能识别 recovery retrying 状态并暴露最近错误。
+
+验证：
+
+- python -m pytest tests/test_conversation_worker.py -q
+- python -m pytest tests/test_gateway.py -k "ready or health" -q
+- python -m pytest tests/test_conversation_worker.py::test_conversation_worker_recovery_store_error_does_not_stop_worker tests/test_conversation_worker.py::test_conversation_worker_health_snapshot_documents_redis_ingress tests/test_gateway.py::test_gateway_ready_degrades_when_conversation_recovery_is_retrying tests/test_gateway.py::test_gateway_ready_reports_failed_conversation_worker_loop -q
+- python -m ruff check orange-gateway/src/orange_gateway/conversation/worker.py orange-gateway/src/orange_gateway/api/factory.py tests/test_conversation_worker.py tests/test_gateway.py

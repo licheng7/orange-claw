@@ -1,0 +1,5 @@
+实现阶段补充：
+1. 引入 Mongo 持久 mailbox，实现 claim/ack 和可回收的 visibility timeout。
+2. 删除 send 对 recipient 在线状态的强依赖。
+3. 新增 mailbox ack API，并把默认工厂切到 Mongo 存储。
+4. 补充并发领取、断线重放和配置回归测试。

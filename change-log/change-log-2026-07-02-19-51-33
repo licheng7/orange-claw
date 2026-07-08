@@ -1,0 +1,5 @@
+本次变更：
+
+1. 打开 Agent 配置中的 DeepAgents 回复相关度评估节点 response_relevance_review。
+2. 为该节点配置百炼 qwen3.7-max、API 地址和 API key，避免 enabled=true 后因必填项为空导致启动校验失败。
+3. 该变更用于验证当前 LangGraph 链路中 DeepAgents 后置评分节点是否实际生效。

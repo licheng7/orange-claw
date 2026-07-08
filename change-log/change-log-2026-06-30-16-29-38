@@ -1,0 +1,4 @@
+本次变更计划：
+1. 将 orange-agent 的 durable post-turn Mongo 队列替换为 Kafka 事件流。
+2. 新增 Kafka 事件生产与消费逻辑，保留短期记忆、长期记忆、近期画像、经验教训等异步处理顺序。
+3. 更新相关配置、健康检查和测试，保证 Kafka 不可用时仍可走本地 fallback。

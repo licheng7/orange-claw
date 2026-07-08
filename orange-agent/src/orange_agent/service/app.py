@@ -3,7 +3,10 @@
 import asyncio
 import json
 import logging
+import os
 import re
+import socket
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -41,6 +44,10 @@ from orange_agent.config import (
     load_graph_config,
 )
 from orange_agent.experience.models import ExperienceLessonTurn
+from orange_agent.graph.clarification import (
+    is_clarification_interrupt_id,
+    is_default_clarification_option,
+)
 from orange_agent.graph.runtime import (
     GRAPH_NODE_START_EVENT_NAME,
     GRAPH_NODE_START_KIND,
@@ -49,6 +56,14 @@ from orange_agent.heartbeat import (
     HeartbeatPrepare,
     HeartbeatPrepareResult,
     HeartbeatPrepareService,
+)
+from orange_agent.hooks import (
+    BEFORE_FINAL_ANSWER,
+    POST_TURN,
+    USER_PROMPT_SUBMIT,
+    HookContext,
+    HookResult,
+    build_default_hook_runner,
 )
 from orange_agent.long_term_memory import LongTermMemoryTurn
 from orange_agent.memory_compression import estimate_tokens
@@ -74,11 +89,19 @@ from orange_agent.onboarding_memory import (
     write_onboarding_identity,
     write_onboarding_identity_with_data,
 )
-from orange_agent.post_turn_jobs import (
-    JOB_TYPE_MEMORY_COMPRESSION,
-    JOB_TYPE_SHORT_TERM_MEMORY,
-    MongoPostTurnJobStore,
-    PostTurnRecord,
+from orange_agent.post_turn_kafka import (
+    KafkaJsonConsumer,
+    KafkaJsonProducer,
+    PostTurnJobProducer,
+    PostTurnJobProductionInput,
+    PostTurnJobProductionResult,
+    run_post_turn_worker,
+)
+from orange_agent.pseudo_tool_text import (
+    PSEUDO_TOOL_FALLBACK_MESSAGE,
+    contains_pseudo_tool_call_text,
+    guard_public_text,
+    strip_pseudo_tool_calls_from_text,
 )
 from orange_agent.recent_profile_memory import RecentProfileTurn
 from orange_agent.service.cancel_bus import ActiveRunHandle, ActiveRunRegistry, RedisCancelBus
@@ -105,18 +128,28 @@ from orange_agent.short_term_memory import (
 )
 from orange_agent.short_term_turn_compactor import ShortTermTurnCompactor
 from orange_agent.tools.future_intent_registry import current_intent
+from orange_agent.workspace import resolve_workspace_mode
 
 logger = logging.getLogger("orange_agent")
 
 EXPERIENCE_RETRY_NOTICE = "我正在从历史经验中寻找解决办法，找到后发起重试。"
+INTERRUPT_ATTACHMENT_REPLY_MESSAGE = (
+    "正在等待你回复上一个中断问题，此时不能同时上传附件。"
+    "请先仅发送文字回复该问题；如需解析新附件，请等本轮完成后重新发起一次带附件的消息。"
+)
 REPORT_PROGRESS_TOOL = "report_progress"
+WRITE_TODOS_TOOL = "write_todos"
 PROGRESS_MESSAGE_MAX_CHARS = 500
+TODO_PLAN_MAX_ITEMS = 12
+TODO_PLAN_ITEM_MAX_CHARS = 180
+TODO_PLAN_TRACE_GROUP = "plan"
 RUNTIME_EVENT_PREVIEW_CHARS = 160
 CHAT_LOG_PREVIEW_CHARS = 120
 SECRET_PATTERNS = [
     re.compile(r"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?[^'\"\s]+"),
     re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
 ]
+LEGACY_CLARIFICATION_INTERRUPT_ID_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
 _NO_RUNTIME_EVENT = object()
 # Sentinel runtime event the wait loop returns on each idle heartbeat tick so the
 # outer stream can refresh the active progress line instead of staying silent.
@@ -128,9 +161,11 @@ GRAPH_NODE_TRACE_GROUP = "graph_node"
 HEARTBEAT_TRACE_KIND = "heartbeat"
 HEARTBEAT_TRACE_GROUP = "heartbeat"
 SUCCESSFUL_TURN_BACKGROUND_CONCURRENCY = 2
+SUCCESSFUL_TURN_BACKGROUND_SHUTDOWN_GRACE_SECONDS = 10.0
 SHORT_TERM_MEMORY_SKIP_SOURCES = {"heartbeat", "scheduler"}
 SYSTEM_MEMORY_SKIP_SOURCES = {"heartbeat", "scheduler"}
 SUCCESSFUL_TURN_BACKGROUND_MANAGER_NAME = "orange-agent.successful-turn-background"
+POST_TURN_KAFKA_BACKGROUND_MANAGER_NAME = "orange-agent.post-turn-kafka-background"
 
 
 @dataclass(frozen=True)
@@ -228,6 +263,7 @@ class ObservationRecorder:
         self._tail = task
         return task
 
+
 def _request_trace_id(request: ChatStreamRequest) -> str:
     """Return the request trace ID, mutating compatible models when missing."""
 
@@ -302,6 +338,54 @@ def _resolve_app_config(app: FastAPI) -> AgentConfig:
     return app.state.config
 
 
+def _post_turn_publisher_for_app(app: FastAPI, config: AgentConfig) -> KafkaJsonProducer:
+    """Return the cached Kafka publisher for durable post-turn events."""
+
+    publisher = getattr(app.state, "post_turn_publisher", None)
+    if publisher is not None:
+        return publisher
+    lock = app.state.post_turn_publisher_lock
+    with lock:
+        publisher = getattr(app.state, "post_turn_publisher", None)
+        if publisher is not None:
+            return publisher
+        publisher = KafkaJsonProducer(config.memory.post_turn_jobs.kafka)
+        app.state.post_turn_publisher = publisher
+        return publisher
+
+
+async def _close_post_turn_publisher(app: FastAPI) -> None:
+    """Close the cached Kafka publisher if one was opened."""
+
+    publisher = getattr(app.state, "post_turn_publisher", None)
+    if publisher is None:
+        return
+    closer = getattr(publisher, "stop", None)
+    if closer is not None:
+        await closer()
+    app.state.post_turn_publisher = None
+
+
+def _post_turn_kafka_background_manager() -> BackgroundTaskManager:
+    """Return the shared manager for the durable post-turn Kafka worker."""
+
+    return get_background_task_manager(
+        POST_TURN_KAFKA_BACKGROUND_MANAGER_NAME,
+        max_concurrency=1,
+        logger_name="orange_agent",
+    )
+
+
+def _post_turn_kafka_worker_id(config: AgentConfig) -> str:
+    """Return a stable worker ID for the service-local Kafka consumer."""
+
+    return (
+        f"orange-agent-post-turn-kafka-"
+        f"{config.memory.post_turn_jobs.kafka.consumer_group}-"
+        f"{socket.gethostname()}-{os.getpid()}"
+    )
+
+
 def _agent_readiness(app: FastAPI) -> dict[str, Any]:
     """Return the current Agent readiness snapshot."""
 
@@ -313,35 +397,43 @@ def _agent_readiness(app: FastAPI) -> dict[str, Any]:
 
 
 def _refresh_post_turn_job_readiness(app: FastAPI, health: RuntimeHealth) -> None:
-    """Update durable post-turn queue diagnostics when the Agent is already built."""
+    """Update durable post-turn Kafka diagnostics when the Agent is already built."""
 
     agent = getattr(app.state, "agent", None)
     config = getattr(agent, "config", None) or getattr(app.state, "config", None)
     if config is None or not config.memory.post_turn_jobs.enabled:
-        health.mark_disabled("post_turn_job_backlog")
+        health.mark_disabled("post_turn_kafka")
+        return
+    kafka_config = config.memory.post_turn_jobs.kafka
+    if not kafka_config.enabled:
+        health.mark_disabled("post_turn_kafka")
         return
     if agent is None:
         health.mark_degraded(
-            "post_turn_job_backlog",
+            "post_turn_kafka",
             message="agent runtime not built",
             required=False,
         )
         return
     try:
-        store = MongoPostTurnJobStore.from_config(config)
-        stats = store.queue_stats()
+        publisher = _post_turn_publisher_for_app(app, config)
+        _ = publisher
     except Exception as exc:
         health.mark_degraded(
-            "post_turn_job_backlog",
-            message=f"stats unavailable: {type(exc).__name__}",
+            "post_turn_kafka",
+            message=f"publisher unavailable: {type(exc).__name__}",
             required=False,
         )
         return
     health.mark_ok(
-        "post_turn_job_backlog",
-        message="stats available",
+        "post_turn_kafka",
+        message="publisher available",
         required=False,
-        details=stats,
+        details={
+            "topic": kafka_config.topic,
+            "group_id": kafka_config.consumer_group,
+            "message_key_field": kafka_config.message_key_field,
+        },
     )
 
 
@@ -381,6 +473,24 @@ class RuntimeAttemptCapture:
     first_delta_ms: int | None = None
     route_mode: str = ""
     skipped_nodes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ToolMarkupFilterState:
+    """Track streamed pseudo tool-call markup so it never reaches users."""
+
+    pending: str = ""
+    inside_markup: bool = False
+    inside_json_object: bool = False
+    end_marker: str = ""
+    end_markers: tuple[str, ...] = ()
+    json_candidate: str = ""
+    json_depth: int = 0
+    json_in_string: bool = False
+    json_escape: bool = False
+    stripped_chars: int = 0
+    stripped_any: bool = False
+    public_chars_after_markup: int = 0
 
 
 @dataclass
@@ -657,6 +767,373 @@ def _extract_text_delta(chunk: Any) -> str:
     return ""
 
 
+_PSEUDO_TOOL_START_MARKERS = (
+    "<tool_calls",
+    "<tool_call",
+    "<tool_use",
+    "<tool_code",
+    "<tool>",
+    "<function name=",
+    "<function=",
+    "<invoke name=",
+    "<invoke",
+    "<eval",
+)
+_PSEUDO_TOOL_JSON_START_MARKERS: tuple[str, ...] = ()
+_PSEUDO_TOOL_JSON_END_MARKERS = ("__json_tool_object__",)
+_PSEUDO_TOOL_END_MARKERS = {
+    "<tool_calls": ("</tool_calls>",),
+    "<tool_call": ("</tool_call>",),
+    "<tool_use": ("</tool_use>",),
+    "<tool_code": ("</tool_code>",),
+    "<tool>": ("</tool>",),
+    "<function name=": ("</function>",),
+    "<function=": ("</function>",),
+    "<invoke name=": ("</invoke>",),
+    "<invoke": ("</invoke>",),
+    "<eval": ("</eval>",),
+    **{marker: _PSEUDO_TOOL_JSON_END_MARKERS for marker in _PSEUDO_TOOL_JSON_START_MARKERS},
+}
+_PSEUDO_TOOL_FALLBACK_MESSAGE = PSEUDO_TOOL_FALLBACK_MESSAGE
+_STREAM_JSON_OBJECT_END_MARKERS = ("__json_object__",)
+_INCOMPLETE_TOOL_JSON_MARKERS = (
+    '"tool"',
+    '"tool_calls"',
+    '"function"',
+    '"arguments"',
+    '"args"',
+)
+_PSEUDO_TOOL_PREFIX_HOLD_CHARS = max(len(marker) for marker in _PSEUDO_TOOL_START_MARKERS) - 1
+
+
+def _filter_streamed_tool_markup(text: str, state: ToolMarkupFilterState) -> str:
+    """Remove streamed pseudo tool-call markup, including chunks split mid-marker.
+
+    Some providers may return failed tool use as ordinary text instead of structured
+    ``tool_calls``. The filter treats known pseudo-tool tag families and bare JSON
+    tool objects as internal markup and buffers partial prefixes so split markers
+    never reach the public stream.
+    """
+
+    if not text:
+        return ""
+    combined = state.pending + text
+    state.pending = ""
+    output_parts: list[str] = []
+    index = 0
+    while index < len(combined):
+        if state.inside_markup:
+            index = _consume_pseudo_tool_markup(combined, index, state)
+            if index < 0:
+                return "".join(output_parts)
+            continue
+        if state.inside_json_object:
+            index, safe_json = _consume_streamed_json_object(combined, index, state)
+            if safe_json:
+                output_parts.append(safe_json)
+            if index < 0:
+                return "".join(output_parts)
+            continue
+        match = _find_next_stream_boundary(combined, index)
+        if match is None:
+            safe_text = _split_safe_text_before_partial_marker(combined, index, state)
+            output_parts.append(safe_text)
+            if state.stripped_any:
+                state.public_chars_after_markup += len(safe_text)
+            return "".join(output_parts)
+        start, marker = match
+        safe_text = combined[index:start]
+        output_parts.append(safe_text)
+        if state.stripped_any:
+            state.public_chars_after_markup += len(safe_text)
+        if marker == "{":
+            _start_streamed_json_object(state)
+            index = start
+            continue
+        _start_pseudo_tool_markup(marker, state)
+        index = start + len(marker)
+    return "".join(output_parts)
+
+
+def _flush_streamed_tool_markup(state: ToolMarkupFilterState) -> str:
+    """Flush pending safe text or emit a fallback when a pseudo tool block was open."""
+
+    if state.inside_json_object:
+        return _flush_streamed_json_object(state)
+    if state.inside_markup:
+        state.stripped_chars += len(state.pending)
+        state.stripped_any = True
+        state.pending = ""
+        _clear_active_pseudo_tool_markup(state)
+        return _PSEUDO_TOOL_FALLBACK_MESSAGE
+    pending = state.pending
+    state.pending = ""
+    if _looks_like_partial_pseudo_tool_start(pending):
+        state.stripped_chars += len(pending)
+        state.stripped_any = True
+        return _PSEUDO_TOOL_FALLBACK_MESSAGE
+    if pending and state.stripped_any:
+        state.public_chars_after_markup += len(pending)
+    if not pending and state.stripped_any and state.public_chars_after_markup == 0:
+        return _PSEUDO_TOOL_FALLBACK_MESSAGE
+    return pending
+
+
+def _find_next_stream_boundary(text: str, start: int) -> tuple[int, str] | None:
+    """Return the next pseudo-tool marker or generic JSON object start."""
+
+    marker_match = _find_pseudo_tool_start(text, start)
+    json_start = text.find("{", start)
+    if json_start == -1:
+        return marker_match
+    if marker_match is None or json_start < marker_match[0]:
+        return json_start, "{"
+    return marker_match
+
+
+def _start_streamed_json_object(state: ToolMarkupFilterState) -> None:
+    """Enter generic JSON buffering mode until the object can be classified."""
+
+    state.inside_json_object = True
+    state.end_markers = _STREAM_JSON_OBJECT_END_MARKERS
+    state.end_marker = state.end_markers[0]
+    state.json_candidate = ""
+    state.json_depth = 0
+    state.json_in_string = False
+    state.json_escape = False
+
+
+def _consume_streamed_json_object(
+    text: str,
+    start: int,
+    state: ToolMarkupFilterState,
+) -> tuple[int, str]:
+    """Buffer a streamed JSON object and emit it only when it is not a tool call."""
+
+    index = start
+    while index < len(text):
+        char = text[index]
+        state.json_candidate += char
+        _advance_pseudo_tool_json_state(char, state)
+        index += 1
+        if state.json_depth <= 0 and not state.json_in_string:
+            candidate = state.json_candidate
+            _clear_streamed_json_object(state)
+            if contains_pseudo_tool_call_text(candidate):
+                state.stripped_chars += len(candidate)
+                state.stripped_any = True
+                return index, ""
+            if state.stripped_any:
+                state.public_chars_after_markup += len(candidate)
+            return index, candidate
+    return -1, ""
+
+
+def _flush_streamed_json_object(state: ToolMarkupFilterState) -> str:
+    """Flush or suppress an incomplete buffered JSON object at stream end."""
+
+    candidate = state.json_candidate + state.pending
+    state.pending = ""
+    _clear_streamed_json_object(state)
+    if _looks_like_incomplete_tool_json(candidate):
+        state.stripped_chars += len(candidate)
+        state.stripped_any = True
+        return _PSEUDO_TOOL_FALLBACK_MESSAGE
+    if state.stripped_any:
+        state.public_chars_after_markup += len(candidate)
+    return candidate
+
+
+def _clear_streamed_json_object(state: ToolMarkupFilterState) -> None:
+    """Reset generic JSON buffering state after classification or flush."""
+
+    state.inside_json_object = False
+    state.end_marker = ""
+    state.end_markers = ()
+    state.json_candidate = ""
+    state.json_depth = 0
+    state.json_in_string = False
+    state.json_escape = False
+
+
+def _looks_like_incomplete_tool_json(candidate: str) -> bool:
+    """Return whether an incomplete JSON buffer contains tool-call key markers."""
+
+    lowered = candidate.lower()
+    return any(marker in lowered for marker in _INCOMPLETE_TOOL_JSON_MARKERS)
+
+
+def _consume_pseudo_tool_markup(text: str, start: int, state: ToolMarkupFilterState) -> int:
+    """Consume an active pseudo tool block and return the next public-text index."""
+
+    end_markers = state.end_markers or (state.end_marker or "</tool_calls>",)
+    if end_markers == _PSEUDO_TOOL_JSON_END_MARKERS:
+        return _consume_pseudo_tool_json(text, start, state)
+    end_match = _find_pseudo_tool_end(text, start, end_markers)
+    end_index = end_match[0] if end_match is not None else -1
+    if end_index == -1:
+        segment = text[start:]
+        hold_chars = _pseudo_tool_end_partial_suffix_length(segment, end_markers)
+        state.stripped_chars += len(segment) - hold_chars
+        state.pending = segment[-hold_chars:] if hold_chars else ""
+        return -1
+    end_marker = end_match[1] if end_match is not None else end_markers[0]
+    stripped_end = end_index + len(end_marker)
+    state.stripped_chars += stripped_end - start
+    state.pending = ""
+    _clear_active_pseudo_tool_markup(state)
+    return stripped_end
+
+
+def _start_pseudo_tool_markup(marker: str, state: ToolMarkupFilterState) -> None:
+    """Enter pseudo tool filtering mode for the matched marker."""
+
+    state.inside_markup = True
+    state.end_markers = _PSEUDO_TOOL_END_MARKERS[marker]
+    state.end_marker = state.end_markers[0]
+    state.stripped_chars += len(marker)
+    state.stripped_any = True
+    state.json_depth = 0
+    state.json_in_string = False
+    state.json_escape = False
+    if state.end_markers == _PSEUDO_TOOL_JSON_END_MARKERS:
+        _advance_pseudo_tool_json_state(marker, state)
+
+
+def _clear_active_pseudo_tool_markup(state: ToolMarkupFilterState) -> None:
+    """Reset active pseudo tool block parser state after consuming a block."""
+
+    state.inside_markup = False
+    state.end_marker = ""
+    state.end_markers = ()
+    state.json_candidate = ""
+    state.json_depth = 0
+    state.json_in_string = False
+    state.json_escape = False
+
+
+def _consume_pseudo_tool_json(text: str, start: int, state: ToolMarkupFilterState) -> int:
+    """Consume a streamed bare JSON pseudo tool call using balanced braces."""
+
+    index = start
+    while index < len(text):
+        _advance_pseudo_tool_json_state(text[index], state)
+        index += 1
+        if state.json_depth <= 0 and not state.json_in_string:
+            state.stripped_chars += index - start
+            state.pending = ""
+            _clear_active_pseudo_tool_markup(state)
+            return index
+    state.stripped_chars += len(text) - start
+    state.pending = ""
+    return -1
+
+
+def _advance_pseudo_tool_json_state(text: str, state: ToolMarkupFilterState) -> None:
+    """Advance the streaming JSON parser state for a pseudo tool object."""
+
+    for char in text:
+        if state.json_escape:
+            state.json_escape = False
+            continue
+        if state.json_in_string:
+            if char == "\\":
+                state.json_escape = True
+            elif char == '"':
+                state.json_in_string = False
+            continue
+        if char == '"':
+            state.json_in_string = True
+        elif char == "{":
+            state.json_depth += 1
+        elif char == "}":
+            state.json_depth -= 1
+
+
+def _split_safe_text_before_partial_marker(
+    text: str,
+    start: int,
+    state: ToolMarkupFilterState,
+) -> str:
+    """Return safe suffix text while buffering a possible split pseudo marker."""
+
+    hold_chars = _pseudo_tool_partial_suffix_length(text[start:])
+    tail_start = len(text) - hold_chars
+    state.pending = text[tail_start:]
+    return text[start:tail_start]
+
+
+def _find_pseudo_tool_start(text: str, start: int = 0) -> tuple[int, str] | None:
+    """Return the next pseudo tool-call marker and its position, if present."""
+
+    lower_text = text.lower()
+    best: tuple[int, str] | None = None
+    for marker in _PSEUDO_TOOL_START_MARKERS:
+        index = lower_text.find(marker, start)
+        if index == -1:
+            continue
+        if best is None or index < best[0] or (
+            index == best[0] and len(marker) > len(best[1])
+        ):
+            best = (index, marker)
+    return best
+
+
+def _find_pseudo_tool_end(
+    text: str,
+    start: int,
+    end_markers: tuple[str, ...],
+) -> tuple[int, str] | None:
+    """Return the next matching pseudo-tool end marker using case-insensitive search."""
+
+    lower_text = text.lower()
+    best: tuple[int, str] | None = None
+    for marker in end_markers:
+        index = lower_text.find(marker, start)
+        if index == -1:
+            continue
+        if best is None or index < best[0]:
+            best = (index, marker)
+    return best
+
+
+def _looks_like_partial_pseudo_tool_start(text: str) -> bool:
+    """Return whether buffered tail text is only the start of pseudo tool XML."""
+
+    if not text:
+        return False
+    lowered = text.lower()
+    return any(marker.startswith(lowered) for marker in _PSEUDO_TOOL_START_MARKERS)
+
+
+def _pseudo_tool_partial_suffix_length(text: str) -> int:
+    """Return how many trailing chars could still become a pseudo tool marker."""
+
+    return max(
+        _partial_suffix_length(text, marker) for marker in _PSEUDO_TOOL_START_MARKERS
+    )
+
+
+def _pseudo_tool_end_partial_suffix_length(
+    text: str,
+    end_markers: tuple[str, ...],
+) -> int:
+    """Return trailing chars that may complete any active pseudo-tool end marker."""
+
+    return max(_partial_suffix_length(text, marker) for marker in end_markers)
+
+
+def _partial_suffix_length(text: str, marker: str) -> int:
+    """Return trailing text length that could become the given marker."""
+
+    lowered_text = text.lower()
+    max_len = min(len(text), len(marker) - 1)
+    for length in range(max_len, 0, -1):
+        if marker.startswith(lowered_text[-length:]):
+            return length
+    return 0
+
+
 _REASONING_BLOCK_TYPES = {"reasoning", "reasoning_content", "thinking"}
 
 
@@ -696,13 +1173,29 @@ def _extract_reasoning_delta(chunk: Any) -> str:
     return ""
 
 
-def _emit_agent_reasoning(request: ChatStreamRequest, content: str) -> str:
+def _sanitize_agent_public_text(
+    content: str,
+    *,
+    fallback_on_empty: bool,
+) -> tuple[str, bool]:
+    """Remove pseudo tool-call text before it can cross a public or memory boundary."""
+
+    if not content:
+        return "", False
+    result = guard_public_text(content, fallback_on_empty=fallback_on_empty)
+    return result.text, result.sanitized
+
+
+def _emit_agent_reasoning(request: ChatStreamRequest, content: str) -> str | None:
     """Format one model reasoning delta as a chat.reasoning SSE event.
 
     Reasoning is display-only: it is intentionally NOT recorded into the captured
     assistant output, so it never leaks into the final answer or memory writes.
     """
 
+    content, _ = _sanitize_agent_public_text(content, fallback_on_empty=False)
+    if not content:
+        return None
     return _format_request_sse(
         request,
         "reasoning",
@@ -766,9 +1259,11 @@ def _message_role(value: Any) -> str:
 
     if isinstance(value, dict):
         return str(value.get("role") or value.get("type") or "").strip().lower()
-    return str(
-        getattr(value, "role", None) or getattr(value, "type", None) or type(value).__name__
-    ).strip().lower()
+    return (
+        str(getattr(value, "role", None) or getattr(value, "type", None) or type(value).__name__)
+        .strip()
+        .lower()
+    )
 
 
 def _extract_assistant_message_text(value: Any) -> str:
@@ -820,20 +1315,80 @@ def _log_runtime_debug(config: AgentConfig, message: str, *args: Any) -> None:
         logger.info(message, *args)
 
 
+async def _run_user_prompt_submit_hook(
+    request: ChatStreamRequest,
+    config: AgentConfig,
+) -> HookResult:
+    """Run UserPromptSubmitHook with request metadata before runtime work starts."""
+
+    return await build_default_hook_runner(config.hooks).arun(
+        HookContext(
+            event=USER_PROMPT_SUBMIT,
+            trace_id=_request_trace_id(request),
+            session_id=request.session_id,
+            user_id=request.user_id,
+            source=request.source,
+            payload={
+                "message": request.message,
+                "attachment_count": len(request.attachments),
+                "reply_to_interrupt_id": request.reply_to_interrupt_id,
+            },
+        )
+    )
+
+
+def _apply_user_prompt_hook_result(
+    request: ChatStreamRequest,
+    result: HookResult,
+) -> ChatStreamRequest:
+    """Return a request with hook-rewritten message content when provided."""
+
+    payload = result.payload or {}
+    message = payload.get("message")
+    if not isinstance(message, str) or message == request.message:
+        return request
+    return request.model_copy(update={"message": message})
+
+
+async def _run_before_final_answer_hook(
+    request: ChatStreamRequest,
+    agent: AgentHandle,
+    agent_answer: str,
+    capture: RuntimeAttemptCapture,
+) -> HookResult:
+    """Run final-answer hooks with the completed answer and runtime summary."""
+
+    return await build_default_hook_runner(agent.config.hooks).arun(
+        HookContext(
+            event=BEFORE_FINAL_ANSWER,
+            trace_id=_request_trace_id(request),
+            session_id=request.session_id,
+            user_id=request.user_id,
+            source=request.source,
+            payload={
+                "message": request.message,
+                "answer": agent_answer,
+                "tool_calls": [dict(call) for call in capture.tool_calls],
+                "runtime_event_count": len(capture.runtime_events),
+            },
+        )
+    )
+
+
 async def _runtime_stream(
     request: ChatStreamRequest,
     agent: AgentHandle,
     run_handle: ActiveRunHandle,
     attachment_parser: Any | None = None,
 ) -> AsyncIterator[str]:
-    """Stream runtime output as SSE while collecting tool call summaries."""
+    """Stream runtime output as SSE while attaching memory and workspace policy metadata."""
 
     trace_id = _request_trace_id(request)
     started_at = time.perf_counter()
     logger.info(
         (
             "agent.chat.request trace=%s session=%s user=%s source=%s chars=%s "
-            "preview_chars=%s preview=\"%s\""
+            'preview_chars=%s preview="%s"'
         ),
         trace_id,
         request.session_id,
@@ -845,7 +1400,7 @@ async def _runtime_stream(
     )
     _log_runtime_debug(
         agent.config,
-        "收到用户输入：trace=%s session=%s user=%s 来源=%s 字符数=%s 内容=\"%s\"",
+        '收到用户输入：trace=%s session=%s user=%s 来源=%s 字符数=%s 内容="%s"',
         trace_id,
         request.session_id,
         request.user_id,
@@ -853,6 +1408,60 @@ async def _runtime_stream(
         len(request.message),
         _sanitize_log_text(request.message, config=agent.config),
     )
+    prompt_hook_result = await _run_user_prompt_submit_hook(request, agent.config)
+    if not prompt_hook_result.allow:
+        logger.info(
+            "agent.hook.user_prompt_submit.denied trace_id=%s session_id=%s user_id=%s reason=%s",
+            trace_id,
+            request.session_id,
+            request.user_id,
+            prompt_hook_result.reason,
+        )
+        yield _format_request_sse(
+            request,
+            "error",
+            {
+                "session_id": request.session_id,
+                "message": prompt_hook_result.message or "用户输入未通过 Hook 检查。",
+            },
+        )
+        return
+    request = _apply_user_prompt_hook_result(request, prompt_hook_result)
+    workspace_intent = resolve_workspace_mode(
+        request.message,
+        has_attachments=bool(request.attachments),
+    )
+    logger.info(
+        (
+            "agent.workspace.intent trace_id=%s session_id=%s user_id=%s "
+            "workspace_mode=%s reason=%s"
+        ),
+        trace_id,
+        request.session_id,
+        request.user_id,
+        workspace_intent.mode,
+        workspace_intent.reason,
+    )
+    if _request_has_interrupt_reply_attachment(request):
+        logger.info(
+            (
+                "agent.attachment.interrupt_reply_rejected "
+                "trace_id=%s session_id=%s user_id=%s attachment_count=%s"
+            ),
+            trace_id,
+            request.session_id,
+            request.user_id,
+            len(request.attachments),
+        )
+        yield _format_request_sse(
+            request,
+            "error",
+            {
+                "session_id": request.session_id,
+                "message": INTERRUPT_ATTACHMENT_REPLY_MESSAGE,
+            },
+        )
+        return
     stage_started_at = time.perf_counter()
     attachment_context = await _attachment_context_for_request(
         request,
@@ -885,6 +1494,8 @@ async def _runtime_stream(
             "user_id": request.user_id,
             "execution_id": request.execution_id or trace_id,
             "timezone": request.timezone,
+            "workspace_mode": workspace_intent.mode,
+            "workspace_mode_reason": workspace_intent.reason,
         },
         "metadata": {
             "trace_id": trace_id,
@@ -892,6 +1503,8 @@ async def _runtime_stream(
             "user_id": request.user_id,
             "execution_id": request.execution_id or trace_id,
             "timezone": request.timezone,
+            "workspace_mode": workspace_intent.mode,
+            "workspace_mode_reason": workspace_intent.reason,
         },
     }
     stream_context = {
@@ -900,6 +1513,8 @@ async def _runtime_stream(
         "trace_id": trace_id,
         "execution_id": request.execution_id or trace_id,
         "timezone": request.timezone,
+        "workspace_mode": workspace_intent.mode,
+        "workspace_mode_reason": workspace_intent.reason,
     }
     capture = RuntimeAttemptCapture(
         agent_output=[],
@@ -972,7 +1587,50 @@ async def _runtime_stream(
         reset_current_run_handle(token)
     if not capture.interrupted and capture.model_output_chars == 0:
         raise RuntimeError("Agent returned no response content.")
-    agent_answer = "".join(capture.agent_output)
+    agent_answer, answer_stripped = _sanitize_agent_public_text(
+        "".join(capture.agent_output),
+        fallback_on_empty=True,
+    )
+    if answer_stripped:
+        capture.agent_output = [agent_answer]
+        logger.warning(
+            (
+                "agent.chat.response.pseudo_tool_text_guarded "
+                "trace_id=%s session_id=%s user_id=%s answer_chars=%s"
+            ),
+            trace_id,
+            request.session_id,
+            request.user_id,
+            len(agent_answer),
+        )
+    final_hook_result = await _run_before_final_answer_hook(
+        request,
+        agent,
+        agent_answer,
+        capture,
+    )
+    if not final_hook_result.allow:
+        fallback_answer = final_hook_result.message or "当前回复未通过最终校验，请重试。"
+        logger.warning(
+            (
+                "agent.hook.before_final_answer.denied "
+                "trace_id=%s session_id=%s user_id=%s reason=%s"
+            ),
+            trace_id,
+            request.session_id,
+            request.user_id,
+            final_hook_result.reason,
+        )
+        yield _format_request_sse(
+            request,
+            "delta",
+            {
+                "session_id": request.session_id,
+                "content": fallback_answer,
+            },
+        )
+        agent_answer = fallback_answer
+        capture.agent_output = [agent_answer]
     total_output_chars = len(agent_answer)
     context_estimate = _estimate_runtime_context_tokens(last_runtime_input)
     logger.info(
@@ -994,7 +1652,7 @@ async def _runtime_stream(
     logger.info(
         (
             "agent.chat.response trace=%s session=%s user=%s elapsed_ms=%s "
-            "answer_chars=%s preview_chars=%s preview=\"%s\""
+            'answer_chars=%s preview_chars=%s preview="%s"'
         ),
         trace_id,
         request.session_id,
@@ -1005,10 +1663,7 @@ async def _runtime_stream(
         _preview(agent_answer, limit=CHAT_LOG_PREVIEW_CHARS, config=agent.config),
     )
     logger.info(
-        (
-            "agent.chat.latency trace=%s session=%s user=%s first_delta_ms=%s "
-            "total_ms=%s"
-        ),
+        ("agent.chat.latency trace=%s session=%s user=%s first_delta_ms=%s total_ms=%s"),
         trace_id,
         request.session_id,
         request.user_id,
@@ -1050,6 +1705,7 @@ def _schedule_successful_turn_recording(
 ) -> None:
     """Schedule completed-turn persistence without blocking the SSE done event."""
 
+    agent_output, _ = _sanitize_agent_public_text(agent_output, fallback_on_empty=True)
     _schedule_background_memory_task(
         _record_successful_turn(
             request,
@@ -1059,6 +1715,32 @@ def _schedule_successful_turn_recording(
             runtime_events,
         ),
         name="record-successful-turn",
+    )
+
+
+async def _run_post_turn_hook(
+    request: ChatStreamRequest,
+    agent: AgentHandle,
+    agent_output: str,
+    tool_calls: list[ToolCallSummary],
+    runtime_events: list[dict[str, Any]],
+) -> HookResult:
+    """Run post-turn hooks before durable memory and eval side effects."""
+
+    return await build_default_hook_runner(agent.config.hooks).arun(
+        HookContext(
+            event=POST_TURN,
+            trace_id=_request_trace_id(request),
+            session_id=request.session_id,
+            user_id=request.user_id,
+            source=request.source,
+            payload={
+                "message": request.message,
+                "agent_output": agent_output,
+                "tool_calls": [dict(call) for call in tool_calls],
+                "runtime_events": [dict(event) for event in runtime_events],
+            },
+        )
     )
 
 
@@ -1079,8 +1761,10 @@ async def _stream_runtime_attempt(
     first_model_stream_seen = False
     first_delta_seen = False
     reasoning_logged = [False]  # one-element list: mutable first-reasoning-chunk flag
+    tool_markup_filter = ToolMarkupFilterState()
     tool_started_at_by_run_id: dict[str, float] = {}
     progress_report_run_ids: set[str] = set()
+    todo_plan_run_ids: set[str] = set()
     # Latest user-facing step (message, group) used to render idle heartbeat traces
     # on the same collapsing line. Set on node/tool start, cleared once the answer
     # streams or the step ends; None falls back to a generic heartbeat line.
@@ -1230,8 +1914,16 @@ async def _stream_runtime_attempt(
                     if trace is not None:
                         yield trace
                     continue
+                if _is_write_todos_event(event):
+                    if run_id:
+                        todo_plan_run_ids.add(run_id)
+                    trace = _format_todo_plan_trace_sse(request, agent.config, event)
+                    if trace is not None:
+                        active_step = ("正在更新执行计划", TODO_PLAN_TRACE_GROUP)
+                        yield trace
+                    continue
                 logger.info(
-                    "工具开始：trace=%s session=%s user=%s 耗时=%sms 工具=%s 输入预览=\"%s\"",
+                    '工具开始：trace=%s session=%s user=%s 耗时=%sms 工具=%s 输入预览="%s"',
                     trace_id,
                     request.session_id,
                     request.user_id,
@@ -1252,16 +1944,18 @@ async def _stream_runtime_attempt(
             if event_name == "on_tool_end":
                 run_id = str(event.get("run_id", "")).strip()
                 tool_started_at = tool_started_at_by_run_id.pop(run_id, None)
-                if (
-                    (run_id and run_id in progress_report_run_ids)
-                    or _is_report_progress_event(event, capture.tool_call_by_run_id)
+                if (run_id and run_id in progress_report_run_ids) or _is_report_progress_event(
+                    event, capture.tool_call_by_run_id
                 ):
                     progress_report_run_ids.discard(run_id)
+                    continue
+                if (run_id and run_id in todo_plan_run_ids) or _is_write_todos_event(event):
+                    todo_plan_run_ids.discard(run_id)
                     continue
                 logger.info(
                     (
                         "工具完成：trace=%s session=%s user=%s 总耗时=%sms "
-                        "工具耗时=%s 工具=%s 输出预览=\"%s\""
+                        '工具耗时=%s 工具=%s 输出预览="%s"'
                     ),
                     trace_id,
                     request.session_id,
@@ -1323,6 +2017,17 @@ async def _stream_runtime_attempt(
             if event_name != "on_chat_model_stream":
                 final_content = _extract_final_event_response_text(event)
                 if capture.model_output_chars == 0 and final_content:
+                    final_content = _filter_streamed_tool_markup(
+                        final_content,
+                        tool_markup_filter,
+                    )
+                    _log_stripped_pseudo_tool_markup(
+                        request,
+                        tool_markup_filter,
+                        agent.config,
+                    )
+                    if not final_content:
+                        continue
                     async for item in _emit_agent_delta(
                         request,
                         agent,
@@ -1351,8 +2056,14 @@ async def _stream_runtime_attempt(
                     if not reasoning_logged[0]:
                         reasoning_logged[0] = True
                         _log_reasoning_chunk_shape(agent.config, chunk)
-                    yield _emit_agent_reasoning(request, reasoning)
+                    reasoning_event = _emit_agent_reasoning(request, reasoning)
+                    if reasoning_event is not None:
+                        yield reasoning_event
             content = _extract_text_delta(chunk)
+            if not content:
+                continue
+            content = _filter_streamed_tool_markup(content, tool_markup_filter)
+            _log_stripped_pseudo_tool_markup(request, tool_markup_filter, agent.config)
             if not content:
                 continue
             async for item in _emit_agent_delta(
@@ -1366,6 +2077,18 @@ async def _stream_runtime_attempt(
                 yield item
             first_delta_seen = True
             active_step = None
+        fallback_content = _flush_streamed_tool_markup(tool_markup_filter)
+        _log_stripped_pseudo_tool_markup(request, tool_markup_filter, agent.config)
+        if fallback_content:
+            async for item in _emit_agent_delta(
+                request,
+                agent,
+                capture,
+                fallback_content,
+                attempt_started_at,
+                first_delta_seen=first_delta_seen,
+            ):
+                yield item
     except BaseException:
         lifecycle_tracker.abort_open_runs()
         raise
@@ -1384,17 +2107,28 @@ async def _emit_agent_delta(
     *,
     first_delta_seen: bool,
 ) -> AsyncIterator[str]:
-    """Record and emit one assistant response delta for the current stream."""
+    """Record and emit one sanitized assistant response delta for the current stream."""
 
+    content, stripped = _sanitize_agent_public_text(content, fallback_on_empty=True)
+    if stripped:
+        logger.warning(
+            (
+                "agent.runtime.stream.pseudo_tool_text_guarded "
+                "trace_id=%s session_id=%s user_id=%s sanitized_chars=%s"
+            ),
+            _request_trace_id(request),
+            request.session_id,
+            request.user_id,
+            len(content),
+        )
+    if not content:
+        return
     capture.agent_output.append(content)
     capture.model_output_chars += len(content)
     if not first_delta_seen:
         capture.first_delta_ms = _elapsed_ms(attempt_started_at)
         logger.info(
-            (
-                "首个响应片段已发送：trace=%s session=%s user=%s "
-                "耗时=%sms 字符数=%s 内容预览=\"%s\""
-            ),
+            ('首个响应片段已发送：trace=%s session=%s user=%s 耗时=%sms 字符数=%s 内容预览="%s"'),
             _request_trace_id(request),
             request.session_id,
             request.user_id,
@@ -1410,6 +2144,39 @@ async def _emit_agent_delta(
             "content": content,
         },
     )
+
+
+def _log_stripped_pseudo_tool_markup(
+    request: ChatStreamRequest,
+    state: ToolMarkupFilterState,
+    config: AgentConfig,
+) -> None:
+    """Log and reset stripped pseudo tool-call character counts for diagnostics."""
+
+    if not state.stripped_chars:
+        return
+    logger.warning(
+        (
+            "agent.runtime.stream.pseudo_tool_markup_stripped "
+            "trace_id=%s session_id=%s user_id=%s stripped_chars=%s"
+        ),
+        _request_trace_id(request),
+        request.session_id,
+        request.user_id,
+        state.stripped_chars,
+    )
+    _log_runtime_debug(
+        config,
+        (
+            "agent.runtime.stream.pseudo_tool_markup_filter_state "
+            "trace_id=%s session_id=%s pending_chars=%s inside_markup=%s"
+        ),
+        _request_trace_id(request),
+        request.session_id,
+        len(state.pending),
+        state.inside_markup,
+    )
+    state.stripped_chars = 0
 
 
 def _extract_final_event_response_text(event: dict[str, Any]) -> str:
@@ -1485,9 +2252,7 @@ async def _next_runtime_event(
         # Resume the in-flight read carried over from a prior heartbeat tick, or
         # start a fresh one. Reusing the task avoids dropping a runtime event that
         # may have arrived while a heartbeat sentinel was being surfaced.
-        next_event_task = diagnostics.pending_event_task or asyncio.create_task(
-            anext(event_stream)
-        )
+        next_event_task = diagnostics.pending_event_task or asyncio.create_task(anext(event_stream))
         diagnostics.pending_event_task = None
         cancel_task = asyncio.create_task(run_handle.event.wait())
         while True:
@@ -1699,9 +2464,9 @@ def _format_runtime_event_debug(
     input_preview = _runtime_event_input_preview(event, config)
     output_preview = _runtime_event_output_preview(event, config)
     if input_preview:
-        parts.append(f"输入预览=\"{input_preview}\"")
+        parts.append(f'输入预览="{input_preview}"')
     if output_preview:
-        parts.append(f"输出预览=\"{output_preview}\"")
+        parts.append(f'输出预览="{output_preview}"')
     return " ".join(parts)
 
 
@@ -1804,6 +2569,12 @@ def _is_report_progress_event(
     return call is not None and str(call.get("name") or "").strip() == REPORT_PROGRESS_TOOL
 
 
+def _is_write_todos_event(event: dict[str, Any]) -> bool:
+    """Return whether a runtime event belongs to DeepAgents' internal todo tool."""
+
+    return str(event.get("name") or "").strip() == WRITE_TODOS_TOOL
+
+
 def _format_progress_report_trace_sse(
     request: ChatStreamRequest,
     config: AgentConfig,
@@ -1844,6 +2615,86 @@ def _extract_progress_report(raw_input: Any) -> dict[str, str]:
         "kind": kind,
         "message": message or "Working on it.",
     }
+
+
+def _format_todo_plan_trace_sse(
+    request: ChatStreamRequest,
+    config: AgentConfig,
+    event: dict[str, Any],
+) -> str | None:
+    """Build a public plan-update trace from a DeepAgents write_todos call."""
+
+    plan = _extract_todo_plan(_event_data(event).get("input"))
+    if plan is None:
+        return None
+    todos, total = plan
+    return _format_trace_sse(
+        request,
+        config,
+        kind="plan_update",
+        message=_todo_plan_trace_message(todos, total),
+        group=TODO_PLAN_TRACE_GROUP,
+        extra={"todos": todos, "total": total},
+    )
+
+
+def _extract_todo_plan(raw_input: Any) -> tuple[list[dict[str, str]], int] | None:
+    """Normalize write_todos input into sanitized public todo items."""
+
+    payload: Any = raw_input
+    if isinstance(raw_input, str):
+        try:
+            payload = json.loads(raw_input)
+        except json.JSONDecodeError:
+            return None
+    raw_todos = payload.get("todos") if isinstance(payload, dict) else payload
+    if not isinstance(raw_todos, list):
+        return None
+    total = len(raw_todos)
+    todos: list[dict[str, str]] = []
+    for raw_item in raw_todos[:TODO_PLAN_MAX_ITEMS]:
+        if not isinstance(raw_item, dict):
+            continue
+        content = _sanitize_todo_content(str(raw_item.get("content", "")).strip())
+        if not content:
+            continue
+        status = str(raw_item.get("status", "pending")).strip()
+        if status not in {"pending", "in_progress", "completed"}:
+            status = "pending"
+        todos.append({"content": content, "status": status})
+    return todos, total
+
+
+def _sanitize_todo_content(content: str) -> str:
+    """Redact secrets and cap one todo item to a compact public display size."""
+
+    sanitized = _sanitize_progress_message(content)
+    if len(sanitized) <= TODO_PLAN_ITEM_MAX_CHARS:
+        return sanitized
+    return sanitized[: TODO_PLAN_ITEM_MAX_CHARS - 3].rstrip() + "..."
+
+
+def _todo_plan_trace_message(todos: list[dict[str, str]], total: int) -> str:
+    """Return a compact one-line summary for a sanitized todo plan snapshot."""
+
+    if total == 0:
+        return "执行计划已清空"
+    if not todos:
+        return "执行计划已更新"
+    status_labels = {
+        "in_progress": "进行中",
+        "pending": "待处理",
+        "completed": "已完成",
+    }
+    item_summaries = [
+        f"{status_labels.get(todo['status'], '待处理')}：{todo['content']}" for todo in todos[:3]
+    ]
+    suffix = ""
+    hidden = max(0, total - len(todos[:3]))
+    if hidden:
+        suffix = f"；另 {hidden} 项"
+    message = "执行计划更新：" + "；".join(item_summaries) + suffix
+    return _sanitize_progress_message(message)
 
 
 def _sanitize_progress_message(message: str) -> str:
@@ -1900,11 +2751,7 @@ def _tool_trace_message(
         return _memory_search_trace_message(event, kind=kind)
     if tool_name == LONG_TERM_MEMORY_MANAGER_TOOL_NAME:
         return _memory_inspect_trace_message(event, kind=kind)
-    return (
-        f"正在调用工具: {tool_name}"
-        if kind == "tool_start"
-        else f"工具完成: {tool_name}"
-    )
+    return f"正在调用工具: {tool_name}" if kind == "tool_start" else f"工具完成: {tool_name}"
 
 
 def _tool_trace_group(event: dict[str, Any]) -> str | None:
@@ -1928,10 +2775,7 @@ def _format_graph_node_trace_sse(
     Returns None for non-node events so the caller's dispatch stays stable.
     """
 
-    if (
-        event.get("event") != "on_custom_event"
-        or event.get("name") != GRAPH_NODE_START_EVENT_NAME
-    ):
+    if event.get("event") != "on_custom_event" or event.get("name") != GRAPH_NODE_START_EVENT_NAME:
         return None
     data = _event_data(event)
     if data.get("kind") != GRAPH_NODE_START_KIND:
@@ -2084,13 +2928,14 @@ def _format_trace_sse(
     kind: str,
     message: str,
     group: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> str | None:
     """Build a trace SSE payload when sanitized progress exposure is enabled.
 
     ``group`` is an optional stable key that lets the client collapse repeated
     traces of one logical step (tool start/end, successive graph nodes, idle
-    heartbeats) onto a single thinking-stream line that updates in place. When
-    empty/None no ``group`` field is emitted, preserving the prior payload shape.
+    heartbeats) onto a single thinking-stream line that updates in place. ``extra``
+    appends pre-sanitized structured fields such as a public todo snapshot.
     """
 
     if not config.expose_thinking:
@@ -2102,6 +2947,10 @@ def _format_trace_sse(
     }
     if group:
         data["group"] = group
+    if extra:
+        for key, value in extra.items():
+            if key not in data:
+                data[key] = value
     return _format_request_sse(request, "trace", data)
 
 
@@ -2111,7 +2960,13 @@ async def _runtime_input(
     extra_context: str | None = None,
     attachment_context: dict[str, Any] | None = None,
 ) -> dict[str, Any] | Command:
-    """Build graph runtime input for a new user message or an interrupt resume."""
+    """Build runtime input for new turns, graph clarifications, or checkpoint resumes.
+
+    Orange outer-graph clarifications are synthetic SSE asks rather than persisted
+    DeepAgents checkpoints. Their replies must therefore re-enter the graph as a
+    visible user message; only true inner-runtime interrupts should become
+    ``Command(resume=...)``.
+    """
 
     _log_runtime_debug(
         agent.config,
@@ -2122,7 +2977,8 @@ async def _runtime_input(
         request.reply_to_interrupt_id is not None,
     )
     if request.reply_to_interrupt_id is not None:
-        return Command(resume={request.reply_to_interrupt_id: request.message})
+        if not _is_outer_graph_clarification_resume(request):
+            return Command(resume={request.reply_to_interrupt_id: request.message})
     return _runtime_input_from_messages(
         await _runtime_messages(request, agent),
         extra_context,
@@ -2132,14 +2988,37 @@ async def _runtime_input(
 
 
 def _validate_interrupt_resume_ready(request: ChatStreamRequest, agent: AgentHandle) -> None:
-    """Fail fast when an interrupt reply cannot be resumed without a checkpointer."""
+    """Fail fast when a true checkpoint interrupt cannot resume without storage."""
 
     if request.reply_to_interrupt_id is None:
+        return
+    if _is_outer_graph_clarification_resume(request):
         return
     if _agent_has_checkpointer(agent):
         return
     raise RuntimeError(
         "Interrupt resume requires agent.checkpoint.enabled with a configured checkpointer."
+    )
+
+
+def _is_outer_graph_clarification_resume(request: ChatStreamRequest) -> bool:
+    """Return whether an interrupt reply should be treated as graph clarification text."""
+
+    interrupt_id = request.reply_to_interrupt_id
+    if interrupt_id is None:
+        return False
+    if is_clarification_interrupt_id(interrupt_id):
+        return True
+    return _is_legacy_outer_graph_clarification_resume(request)
+
+
+def _is_legacy_outer_graph_clarification_resume(request: ChatStreamRequest) -> bool:
+    """Recognize pre-prefix clarification replies from already-open conversations."""
+
+    interrupt_id = str(request.reply_to_interrupt_id or "").strip()
+    return bool(
+        LEGACY_CLARIFICATION_INTERRUPT_ID_PATTERN.fullmatch(interrupt_id)
+        and is_default_clarification_option(request.message)
     )
 
 
@@ -2294,6 +3173,8 @@ def _format_interrupt_sse_data(
     options = [str(option) for option in raw_options] if isinstance(raw_options, list) else []
 
     interrupt_id = str(interrupt_payload.get("interrupt_id", "")).strip()
+    if not interrupt_id:
+        interrupt_id = f"agent-{request.trace_id}-{uuid.uuid4().hex}"
     message = str(
         interrupt_payload.get("message")
         or interrupt_payload.get("question")
@@ -2421,23 +3302,53 @@ async def _record_successful_turn(
     tool_calls: list[ToolCallSummary],
     runtime_events: list[dict[str, Any]],
 ) -> None:
-    """Persist a completed turn through durable jobs or local fallback memory tasks."""
+    """Persist a completed turn through durable Kafka jobs or local fallback memory tasks."""
 
+    agent_output, output_stripped = _sanitize_agent_public_text(
+        agent_output,
+        fallback_on_empty=True,
+    )
+    if output_stripped:
+        logger.warning(
+            (
+                "agent.memory.pseudo_tool_text_guarded "
+                "trace_id=%s session_id=%s user_id=%s output_chars=%s"
+            ),
+            _request_trace_id(request),
+            request.session_id,
+            request.user_id,
+            len(agent_output),
+        )
+    post_turn_hook_result = await _run_post_turn_hook(
+        request,
+        agent,
+        agent_output,
+        tool_calls,
+        runtime_events,
+    )
+    if not post_turn_hook_result.allow:
+        logger.info(
+            "agent.hook.post_turn.denied trace_id=%s session_id=%s user_id=%s reason=%s",
+            _request_trace_id(request),
+            request.session_id,
+            request.user_id,
+            post_turn_hook_result.reason,
+        )
+        return
     mentioned_at = datetime.now(UTC).isoformat()
     if _should_skip_system_memory(request):
         _log_runtime_debug(
             agent.config,
-            (
-                "agent.memory.system.skip_source trace_id=%s session_id=%s "
-                "user_id=%s source=%s"
-            ),
+            ("agent.memory.system.skip_source trace_id=%s session_id=%s user_id=%s source=%s"),
             _request_trace_id(request),
             request.session_id,
             request.user_id,
             request.source,
         )
         return
-    recent_history = await _experience_extraction_history(request, agent)
+    recent_history = _sanitize_recent_history_pseudo_tools(
+        await _experience_extraction_history(request, agent)
+    )
     memory_plan = await _build_memory_write_plan(
         request=request,
         agent=agent,
@@ -2445,7 +3356,7 @@ async def _record_successful_turn(
         runtime_events=runtime_events,
         recent_history=recent_history,
     )
-    if _persist_post_turn_jobs(
+    if await _persist_post_turn_jobs(
         request,
         agent,
         agent_output,
@@ -2466,6 +3377,7 @@ async def _record_successful_turn(
         mentioned_at,
         recent_history,
         memory_plan,
+        long_term_already_scheduled=True,
     )
     if agent.short_term_queue is None:
         return
@@ -2489,12 +3401,13 @@ async def _record_successful_turn(
         agent_message=agent_output,
         tool_calls=tool_calls,
         source=request.source,
+        memory_id=_successful_turn_memory_id(request),
     )
     try:
         started_at = time.perf_counter()
         compaction = await ShortTermTurnCompactor(config=agent.config).compact_for_queue(turn)
         _log_short_term_turn_compaction(request, agent.config, compaction)
-        _schedule_short_term_mongo_write(request, agent, compaction.turn)
+        await _schedule_short_term_mongo_write(request, agent, compaction.turn)
         snapshot = await agent.short_term_queue.aappend_turn(compaction.turn)
     except Exception:  # noqa: BLE001
         logger.exception(
@@ -2506,8 +3419,10 @@ async def _record_successful_turn(
         return
     _log_runtime_debug(
         agent.config,
-        ("agent.memory.short_term.write trace_id=%s session_id=%s user_id=%s "
-         "elapsed_ms=%s snapshot_turns=%s"),
+        (
+            "agent.memory.short_term.write trace_id=%s session_id=%s user_id=%s "
+            "elapsed_ms=%s snapshot_turns=%s"
+        ),
         _request_trace_id(request),
         request.session_id,
         request.user_id,
@@ -2518,7 +3433,7 @@ async def _record_successful_turn(
         _schedule_compression(request, agent, snapshot)
 
 
-def _persist_post_turn_jobs(
+async def _persist_post_turn_jobs(
     request: ChatStreamRequest,
     agent: AgentHandle,
     agent_output: str,
@@ -2528,45 +3443,30 @@ def _persist_post_turn_jobs(
     recent_history: list[dict[str, Any]],
     memory_plan: MemoryWritePlan,
 ) -> bool:
-    """Persist durable post-turn facts and return whether durable mode owns side effects."""
+    """Publish one durable post-turn event or fall back to legacy Mongo durability."""
 
-    if not agent.config.memory.enabled or not agent.config.memory.post_turn_jobs.enabled:
-        return False
     try:
-        store = MongoPostTurnJobStore.from_config(agent.config)
-        turn = PostTurnRecord.create(
-            trace_id=_request_trace_id(request),
-            user_id=request.user_id,
-            session_id=request.session_id,
-            source=request.source,
-            user_message=request.message,
-            agent_output=agent_output,
-            tool_calls=[dict(call) for call in tool_calls],
-            runtime_events=[dict(event) for event in runtime_events],
-            mentioned_at=mentioned_at,
-            recent_history=list(recent_history),
+        result = await asyncio.to_thread(
+            _produce_post_turn_jobs,
+            request,
+            agent,
+            agent_output,
+            tool_calls,
+            runtime_events,
+            mentioned_at,
+            recent_history,
+            memory_plan,
         )
-        job_types = list(
-            dict.fromkeys(
-                [
-                    JOB_TYPE_SHORT_TERM_MEMORY,
-                    JOB_TYPE_MEMORY_COMPRESSION,
-                    *memory_plan.enabled_job_types(),
-                ]
-            )
-        )
-        job_ids = _create_turn_and_jobs_compatibly(store, turn, job_types)
+        if not result.durable_owned:
+            return False
         _log_runtime_debug(
             agent.config,
-            (
-                "agent.post_turn_job.created trace_id=%s user_id=%s session_id=%s "
-                "turn_id=%s jobs=%s"
-            ),
+            ("agent.post_turn_job.created trace_id=%s user_id=%s session_id=%s turn_id=%s jobs=%s"),
             _request_trace_id(request),
             request.user_id,
             request.session_id,
-            turn.turn_id,
-            len(job_ids),
+            result.turn_id,
+            len(result.job_ids),
         )
         return True
     except Exception:  # noqa: BLE001
@@ -2577,25 +3477,43 @@ def _persist_post_turn_jobs(
             request.session_id,
         )
         # Durable persistence failed, so the durable path does NOT own side effects.
-        # Return False to let the caller run the in-process fallback memory writes,
-        # otherwise this turn's long-term/experience/short-term memory is silently lost.
+        # Return False to let the caller run the in-process fallback memory writes.
         return False
 
 
-def _create_turn_and_jobs_compatibly(
-    store: Any,
-    turn: PostTurnRecord,
-    job_types: list[str],
-) -> list[str]:
-    """Call the durable job store with or without job type overrides."""
+def _produce_post_turn_jobs(
+    request: ChatStreamRequest,
+    agent: AgentHandle,
+    agent_output: str,
+    tool_calls: list[ToolCallSummary],
+    runtime_events: list[dict[str, Any]],
+    mentioned_at: str,
+    recent_history: list[dict[str, Any]],
+    memory_plan: MemoryWritePlan,
+) -> PostTurnJobProductionResult:
+    """Build and publish one durable post-turn Kafka event."""
 
-    create_turn_and_jobs = store.create_turn_and_jobs
-    try:
-        return create_turn_and_jobs(turn, job_types=job_types)
-    except TypeError as exc:
-        if "job_types" not in str(exc):
-            raise
-        return create_turn_and_jobs(turn)
+    agent_output, _ = _sanitize_agent_public_text(agent_output, fallback_on_empty=True)
+    recent_history = _sanitize_recent_history_pseudo_tools(recent_history)
+    producer = PostTurnJobProducer()
+    return asyncio.run(
+        producer.produce(
+            PostTurnJobProductionInput(
+                config=agent.config,
+                trace_id=_request_trace_id(request),
+                user_id=request.user_id,
+                session_id=request.session_id,
+                source=request.source,
+                user_message=request.message,
+                agent_output=agent_output,
+                tool_calls=[dict(call) for call in tool_calls],
+                runtime_events=[dict(event) for event in runtime_events],
+                mentioned_at=mentioned_at,
+                recent_history=list(recent_history),
+                memory_plan=memory_plan,
+            )
+        )
+    )
 
 
 async def _build_memory_write_plan(
@@ -2608,6 +3526,8 @@ async def _build_memory_write_plan(
 ) -> MemoryWritePlan:
     """Classify one completed turn into the memory systems that should receive it."""
 
+    agent_output, _ = _sanitize_agent_public_text(agent_output, fallback_on_empty=True)
+    recent_history = _sanitize_recent_history_pseudo_tools(recent_history)
     return await build_memory_write_plan(
         config=agent.config,
         memory_store=agent.memory_store,
@@ -2629,10 +3549,12 @@ def _schedule_memory_updates(
     mentioned_at: str,
     recent_history: list[dict[str, Any]],
     memory_plan: MemoryWritePlan,
+    *,
+    long_term_already_scheduled: bool = False,
 ) -> None:
-    """Launch only the background memory tasks selected by the routing plan."""
+    """Launch planned background memory tasks without duplicating long-term extraction."""
 
-    if memory_plan.write_user_preferences:
+    if memory_plan.write_user_preferences and not long_term_already_scheduled:
         _schedule_long_term_memory_update(request, agent, mentioned_at)
     if memory_plan.write_recent_profile:
         _schedule_recent_profile_memory_update(
@@ -2675,49 +3597,52 @@ def _should_skip_system_memory(request: ChatStreamRequest) -> bool:
     return source in SYSTEM_MEMORY_SKIP_SOURCES or request.message.lstrip().startswith("HEARTBEAT:")
 
 
-def _schedule_short_term_mongo_write(
+async def _schedule_short_term_mongo_write(
     request: ChatStreamRequest,
     agent: AgentHandle,
     turn: ShortTermTurn,
 ) -> None:
-    """Launch asynchronous Mongo persistence for the compacted short-term turn."""
+    """Persist one compacted short-term turn to Mongo."""
 
     store = agent.memory_store
     writer = getattr(store, "ainsert_short_term_turn", None)
     if writer is None:
         return
 
-    async def run() -> None:
-        started_at = time.perf_counter()
-        try:
-            document_id = await writer(turn)
-            _log_runtime_debug(
-                agent.config,
-                (
-                    "agent.memory.short_term.mongo_write trace_id=%s session_id=%s "
-                    "user_id=%s turn_id=%s document_id=%s elapsed_ms=%s"
-                ),
-                _request_trace_id(request),
-                request.session_id,
-                request.user_id,
-                turn.turn_id,
-                document_id,
-                _elapsed_ms(started_at),
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                (
-                    "agent.memory.short_term.mongo_write_failed trace_id=%s session_id=%s "
-                    "user_id=%s turn_id=%s elapsed_ms=%s"
-                ),
-                _request_trace_id(request),
-                request.session_id,
-                request.user_id,
-                turn.turn_id,
-                _elapsed_ms(started_at),
-            )
+    started_at = time.perf_counter()
+    try:
+        document_id = await writer(turn)
+        _log_runtime_debug(
+            agent.config,
+            (
+                "agent.memory.short_term.mongo_write trace_id=%s session_id=%s "
+                "user_id=%s turn_id=%s document_id=%s elapsed_ms=%s"
+            ),
+            _request_trace_id(request),
+            request.session_id,
+            request.user_id,
+            turn.turn_id,
+            document_id,
+            _elapsed_ms(started_at),
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            (
+                "agent.memory.short_term.mongo_write_failed trace_id=%s session_id=%s "
+                "user_id=%s turn_id=%s elapsed_ms=%s"
+            ),
+            _request_trace_id(request),
+            request.session_id,
+            request.user_id,
+            turn.turn_id,
+            _elapsed_ms(started_at),
+        )
 
-    _schedule_background_memory_task(run(), name="short-term-mongo-write")
+
+def _successful_turn_memory_id(request: ChatStreamRequest) -> str:
+    """Return the canonical short-term memory ID for one successful turn."""
+
+    return f"{request.session_id}:{_request_trace_id(request)}"
 
 
 def _log_short_term_turn_compaction(
@@ -2770,8 +3695,10 @@ def _schedule_compression(
             await agent.short_term_queue.aclear_pending(request.user_id, request.session_id)
             _log_runtime_debug(
                 agent.config,
-                ("agent.memory.compression.done trace_id=%s session_id=%s user_id=%s "
-                 "elapsed_ms=%s turns=%s"),
+                (
+                    "agent.memory.compression.done trace_id=%s session_id=%s user_id=%s "
+                    "elapsed_ms=%s turns=%s"
+                ),
                 _request_trace_id(request),
                 request.session_id,
                 request.user_id,
@@ -2780,8 +3707,10 @@ def _schedule_compression(
             )
         except Exception:  # noqa: BLE001
             logger.exception(
-                ("agent.memory.compression.failed trace_id=%s session_id=%s user_id=%s "
-                 "elapsed_ms=%s turns=%s"),
+                (
+                    "agent.memory.compression.failed trace_id=%s session_id=%s user_id=%s "
+                    "elapsed_ms=%s turns=%s"
+                ),
                 _request_trace_id(request),
                 request.session_id,
                 request.user_id,
@@ -2892,6 +3821,22 @@ async def _experience_extraction_history(
     return [dict(turn) for turn in snapshot[-limit:] if isinstance(turn, dict)]
 
 
+def _sanitize_recent_history_pseudo_tools(
+    recent_history: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return recent-history copies with assistant pseudo tool text removed."""
+
+    sanitized_history: list[dict[str, Any]] = []
+    for turn in recent_history:
+        sanitized_turn = dict(turn)
+        for key in ("agent_message", "agent_output"):
+            value = sanitized_turn.get(key)
+            if isinstance(value, str):
+                sanitized_turn[key] = strip_pseudo_tool_calls_from_text(value)
+        sanitized_history.append(sanitized_turn)
+    return sanitized_history
+
+
 def _schedule_long_term_memory_update(
     request: ChatStreamRequest,
     agent: AgentHandle,
@@ -2917,6 +3862,7 @@ def _schedule_long_term_memory_update(
                     session_id=request.session_id,
                     user_message=request.message,
                     mentioned_at=mentioned_at,
+                    source_turn_id=_successful_turn_memory_id(request),
                     suppress_explicit_memories=suppress_explicit_memories,
                 )
             )
@@ -3488,7 +4434,7 @@ async def _attachment_context_for_request(
     if not request.attachments:
         return None
     if request.reply_to_interrupt_id is not None:
-        raise AttachmentProcessingError("附件不能作为 interrupt 回复发送。")
+        return None
     _ = attachment_parser
     try:
         return await prepare_attachment_context(
@@ -3500,6 +4446,12 @@ async def _attachment_context_for_request(
         raise
     except Exception as exc:
         raise AttachmentProcessingError(f"附件保存失败：{exc}") from exc
+
+
+def _request_has_interrupt_reply_attachment(request: ChatStreamRequest) -> bool:
+    """Return whether a request mixes interrupt reply semantics with new attachments."""
+
+    return request.reply_to_interrupt_id is not None and bool(request.attachments)
 
 
 def create_app(
@@ -3526,6 +4478,8 @@ def create_app(
     app.state.agent = agent
     app.state.observation_store = observation_store
     app.state.observation_store_disabled = False
+    app.state.post_turn_publisher = None
+    app.state.post_turn_publisher_lock = threading.Lock()
     app.state.attachment_parser = attachment_parser
     app.state.onboarding_normalizer_model = onboarding_normalizer_model
     app.state.heartbeat_prepare_service = heartbeat_prepare_service
@@ -3560,7 +4514,7 @@ def create_app(
         logger.info(
             (
                 "收到流式对话请求：trace=%s session=%s user=%s 来源=%s 字符数=%s "
-                "预览字符数=%s 用户输入预览=\"%s\""
+                '预览字符数=%s 用户输入预览="%s"'
             ),
             trace_id,
             request.session_id,
@@ -3590,10 +4544,7 @@ def create_app(
         )
         status = "canceled" if canceled_count else "not_found"
         logger.info(
-            (
-                "收到取消对话请求：trace=%s session=%s user=%s status=%s "
-                "canceled_count=%s"
-            ),
+            ("收到取消对话请求：trace=%s session=%s user=%s status=%s canceled_count=%s"),
             trace_id,
             request.session_id,
             request.user_id,
@@ -3854,19 +4805,71 @@ def create_app(
                 required=False,
             )
 
+    async def start_post_turn_kafka() -> None:
+        """Start the durable post-turn Kafka worker when Kafka transport is enabled."""
+
+        config = getattr(app.state, "config", None)
+        agent = getattr(app.state, "agent", None)
+        if (
+            config is None
+            or agent is None
+            or not config.memory.enabled
+            or not config.memory.post_turn_jobs.enabled
+            or not config.memory.post_turn_jobs.kafka.enabled
+        ):
+            app.state.runtime_health.mark_disabled("post_turn_kafka")
+            return
+        manager = _post_turn_kafka_background_manager()
+        await asyncio.to_thread(_post_turn_publisher_for_app, app, config)
+        manager.spawn(
+            lambda: run_post_turn_worker(
+                config=config,
+                agent_factory=lambda: agent,
+                consumer=KafkaJsonConsumer(
+                    config.memory.post_turn_jobs.kafka,
+                    [config.memory.post_turn_jobs.kafka.topic],
+                    group_id=config.memory.post_turn_jobs.kafka.consumer_group,
+                ),
+                dead_letter_publisher=KafkaJsonProducer(
+                    config.memory.post_turn_jobs.kafka
+                ),
+                worker_id=_post_turn_kafka_worker_id(config),
+            ),
+            name="post-turn-kafka-worker",
+            daemon=True,
+        )
+        app.state.runtime_health.mark_ok(
+            "post_turn_kafka",
+            message="consuming",
+            required=False,
+            details={
+                "topic": config.memory.post_turn_jobs.kafka.topic,
+                "group_id": config.memory.post_turn_jobs.kafka.consumer_group,
+            },
+        )
+
     async def close_background_tasks() -> None:
         """Cancel process-local background tasks and optional Redis cancel bus."""
 
         cancel_bus = getattr(app.state, "cancel_bus", None)
         if cancel_bus is not None:
             await cancel_bus.stop()
-        await close_background_task_manager(SUCCESSFUL_TURN_BACKGROUND_MANAGER_NAME)
+        await close_background_task_manager(
+            SUCCESSFUL_TURN_BACKGROUND_MANAGER_NAME,
+            grace_seconds=SUCCESSFUL_TURN_BACKGROUND_SHUTDOWN_GRACE_SECONDS,
+        )
+        await close_background_task_manager(
+            POST_TURN_KAFKA_BACKGROUND_MANAGER_NAME,
+            grace_seconds=SUCCESSFUL_TURN_BACKGROUND_SHUTDOWN_GRACE_SECONDS,
+        )
+        await _close_post_turn_publisher(app)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         """Run Agent startup and shutdown hooks through FastAPI lifespan."""
 
         await start_cancel_bus()
+        await start_post_turn_kafka()
         try:
             yield
         finally:

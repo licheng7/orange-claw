@@ -1,0 +1,4 @@
+本次变更：
+1. 修复了压缩测试中的 FakeCompressedMemoryStore，补齐 update_compressed_memory_vector_status 的 vector_id 兼容参数。
+2. 在 config/orange-agent.yaml、config/templates/orange-agent.yaml、config/templates/orange-claw.yaml 中补充了 memory.conflict_resolution 配置块与中文注释。
+3. 新增了记忆软淘汰与 active 过滤相关的回归测试，覆盖压缩记忆、配置默认值和长期记忆读路径。

@@ -1,0 +1,4 @@
+本次变更：
+1. 补充会话 mailbox 工具的构建路径，确保在 tavily 依赖缺失时也会继续注册 send_session_mailbox_message。
+2. 更新 agent 构建测试与 gateway session store 索引预期，包含 mailbox 工具和用户姓名索引。
+3. 增加 session mailbox 目标解析接口与工具行为的回归测试，覆盖解析、确认、拒绝和发送流程。

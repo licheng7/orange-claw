@@ -1,0 +1,11 @@
+本次变更：
+
+1. 调整 Web UI 思考过程展示逻辑：`chat.reasoning` 和 `chat.trace` 不再持续追加多条 thinking 消息，而是替换为当前最新一条 thinking 气泡，避免页面被思考过程刷屏；底部状态栏继续只展示“正在思考/排队”等通用状态，避免和 thinking 气泡重复。
+2. 调整 Web UI 当前页面消息保留策略：每次追加可见消息时按最近 10 个用户回合裁剪，只保留倒数第 10 条用户消息之后的页面消息，旧回合从当前页面移除。
+3. 增加前端 reducer 回归测试，覆盖 thinking 消息只保留最后一条，以及 12 轮对话后页面只保留最近 10 轮。
+4. 重新构建 Web UI 静态产物，确保通过 bundled Web UI 服务访问时使用最新前端逻辑。
+
+验证：
+
+- `npm test -- chatReducer.test.js`
+- `npm run build`

@@ -1,0 +1,4 @@
+本次修改：
+- 修正工具预校验 middleware 的落点，避免与 orange_agent.middleware 包/模块命名冲突。
+- 准备将工具参数校验逻辑移入 middleware 包内独立模块。
+- 继续沿用统一的 ToolCallRequest 拦截思路，不改各工具执行体。

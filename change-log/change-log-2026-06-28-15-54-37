@@ -1,0 +1,6 @@
+本次变更新增上下文组装节点的完整记忆日志开关：
+
+1. 在 MessageContextComposeNodeConfig 中新增 context_log_enabled，默认 false，避免默认打印用户记忆、附件文本和完整对话。
+2. message_context_compose 节点在 context_log_enabled=true 时，会在组装完成后打印完整 context_json 和最终 messages_json，并附带 session_id、user_id、message_count、context_chars。
+3. 更新 config/templates/orange-agent.yaml 与 config/templates/graph-config.yaml，补充 context_log_enabled 配置项及中文风险说明。
+4. 增加测试覆盖配置读取、默认关闭行为，以及开关开启后会打印完整记忆上下文。

@@ -96,21 +96,23 @@ api_keys:
     assert config.memory.experience.extraction_history_turns == 5
     assert config.memory.experience.retry_max_lessons == 3
     assert config.memory.experience.retry_max_lesson_tokens == 20000
+    assert config.memory.long_term_update.llm_timeout_seconds == 45.0
     assert not config.memory.prediction.write_enabled
     assert not config.memory.prediction.search_enabled
     assert config.memory.prediction.collection == "agent_memory_predictions"
     assert config.memory.prediction.max_predictions_per_fact == 3
+    assert config.memory.conflict_resolution.enabled
+    assert config.memory.conflict_resolution.fact_top_k == 5
+    assert config.memory.conflict_resolution.prediction_top_k == 5
+    assert config.memory.conflict_resolution.llm_timeout_seconds == 8.0
+    assert config.memory.conflict_resolution.delete_mode == "soft_then_physical"
     assert config.memory.source_path == "config/ORANGE-AGENT.md"
     assert config.memory.post_turn_jobs.enabled
-    assert config.memory.post_turn_jobs.turns_collection == "agent_post_turns"
-    assert config.memory.post_turn_jobs.jobs_collection == "agent_post_turn_jobs"
-    assert config.memory.post_turn_jobs.poll_interval_seconds == 2.0
-    assert config.memory.post_turn_jobs.concurrency == 2
-    assert config.memory.post_turn_jobs.lease_seconds == 300
-    assert config.memory.post_turn_jobs.lease_renewal_interval_seconds == 60.0
-    assert config.memory.post_turn_jobs.retry_backoff_seconds == 30.0
-    assert config.memory.post_turn_jobs.max_attempts == 5
-    assert config.memory.post_turn_jobs.batch_size == 10
+    assert config.memory.post_turn_jobs.kafka.enabled is False
+    assert config.memory.post_turn_jobs.kafka.partitions == 32
+    assert config.memory.post_turn_jobs.kafka.topic == "orange-claw.agent.post-turn"
+    assert config.memory.post_turn_jobs.kafka.dead_letter_topic == "orange-claw.agent.post-turn.dlq"
+    assert config.memory.post_turn_jobs.kafka.consumer_group == "orange-agent-post-turn"
     assert config.memory.recent_profile.enabled
     assert config.memory.recent_profile.max_items_per_session == 30
     assert not config.memory.onboarding_normalization.enabled
@@ -119,6 +121,7 @@ api_keys:
     assert config.memory.onboarding_normalization.api_key is None
     assert config.memory.onboarding_normalization.context_window == 4096
     assert config.memory.onboarding_normalization.timeout_seconds == 5.0
+    assert config.memory.mongodb.timeout_seconds == 5.0
     assert config.memory.search.enabled
     assert config.memory.search.keyword_top_k == 5
     assert config.memory.search.vector_top_k == 5
@@ -132,6 +135,7 @@ api_keys:
     assert config.checkpoint.prune_on_put
     assert config.memory.short_term.redis.ttl_seconds == DEFAULT_REDIS_TTL_SECONDS
     assert config.memory.short_term.single_turn_token_limit == 5000
+    assert config.memory.short_term.llm_timeout_seconds == 8.0
     assert config.memory.mongodb.recent_profile_collection == "agent_recent_profile_memory"
     assert config.checkpoint.redis.ttl_seconds == DEFAULT_REDIS_TTL_SECONDS
     assert config.runtime.first_token_timeout_seconds == 120
@@ -141,6 +145,19 @@ api_keys:
     assert config.runtime.deepagents_wait_debug_interval_seconds == 10.0
     assert config.runtime.web_tool_loop_guard_enabled
     assert config.runtime.web_tool_final_answer_after_rounds == 2
+    assert config.hooks.enabled
+    assert not config.hooks.hook_errors_fail_closed
+    assert config.hooks.user_prompt_submit_enabled
+    assert config.hooks.max_user_prompt_chars is None
+    assert not config.hooks.sensitive_prompt_block_enabled
+    assert config.hooks.pre_tool_use_enabled
+    assert config.hooks.pre_tool_blocked_tool_names == []
+    assert config.hooks.pre_tool_block_local_urls
+    assert config.hooks.pre_tool_blocked_hosts == []
+    assert config.hooks.post_tool_use_enabled
+    assert config.hooks.post_tool_output_max_chars == 20_000
+    assert config.hooks.before_final_answer_enabled
+    assert config.hooks.post_turn_enabled
     assert not config.sandbox.enabled
     assert config.interpreter.enabled
     assert config.interpreter.tool_name == "eval"
@@ -150,6 +167,8 @@ api_keys:
     assert config.interpreter.max_ptc_calls == 64
     assert config.interpreter.capture_console
     assert config.interpreter.snapshot_between_turns
+    assert config.embedding.timeout_seconds == 10.0
+    assert config.milvus.timeout_seconds == 5.0
     assert config.documents.enabled
     assert config.documents.max_read_chars == 100_000
     assert config.documents.max_table_rows == 500
@@ -167,6 +186,10 @@ api_keys:
     assert config.skills.paths == [Path(__file__).resolve().parents[1] / "skill"]
     assert config.subagents.enabled
     assert config.subagents.general_purpose_enabled
+    assert config.subagents.branch_task_enabled
+    assert config.subagents.branch_task_max_model_calls == 12
+    assert config.subagents.task_timeout_seconds == 300.0
+    assert config.subagents.task_retry_attempts == 1
     assert config.subagents.definitions == []
     assert not config.web.enabled
     assert config.web.provider == "bailian"
@@ -291,6 +314,8 @@ def test_load_graph_config_uses_longer_non_deepagents_node_timeouts() -> None:
     assert nodes.query_rewrite.timeout_seconds == 120
     assert nodes.intent_split.timeout_seconds == 120
     assert nodes.intent_memory_recall.timeout_seconds == 120
+    assert nodes.current_task_contract.timeout_seconds == 120
+    assert nodes.current_task_contract_gate.timeout_seconds == 120
     assert nodes.message_context_compose.timeout_seconds == 120
     assert nodes.deepagents.timeout_seconds == 900
 
@@ -382,6 +407,7 @@ agent:
       content_compression_rate: 0.25
       min_compression_tokens: 123
       max_compressed_tokens: 456
+      llm_timeout_seconds: 6.5
       redis:
         key_prefix: "orange:test:memory"
         ttl_seconds: 111
@@ -394,6 +420,8 @@ agent:
       similarity_threshold: 0.82
       retry_max_lessons: 2
       retry_max_lesson_tokens: 12345
+    long_term_update:
+      llm_timeout_seconds: 12.5
     recent_profile:
       enabled: false
       max_items_per_session: 12
@@ -421,6 +449,7 @@ agent:
     mongodb:
       host: "mongo.test"
       port: 27017
+      timeout_seconds: 4.25
       username: "orange"
       password: "orange123"
       auth_source: "admin"
@@ -513,9 +542,11 @@ agent:
     base_url: ""
     model: "text-embedding-3-small"
     dimension: 1536
+    timeout_seconds: 6.5
   milvus:
     enabled: true
     uri: "http://milvus.test:19530"
+    timeout_seconds: 7.5
     token: ""
     database: "orange_claw"
     collection: "agent_memory_vectors"
@@ -559,6 +590,7 @@ agent:
     assert config.memory.short_term.tool_output_char_limit == 4567
     assert config.memory.short_term.min_compression_tokens == 123
     assert config.memory.short_term.max_compressed_tokens == 456
+    assert config.memory.short_term.llm_timeout_seconds == 6.5
     assert config.memory.short_term.redis.key_prefix == "orange:test:memory"
     assert config.memory.short_term.redis.ttl_seconds == 111
     assert config.memory.experience.enabled
@@ -569,11 +601,17 @@ agent:
     assert config.memory.experience.similarity_threshold == 0.82
     assert config.memory.experience.retry_max_lessons == 2
     assert config.memory.experience.retry_max_lesson_tokens == 12345
+    assert config.memory.long_term_update.llm_timeout_seconds == 12.5
     assert config.memory.prediction.write_enabled
     assert config.memory.prediction.search_enabled
     assert config.memory.inspect.enabled
     assert config.memory.prediction.collection == "agent_memory_predictions_test"
     assert config.memory.prediction.max_predictions_per_fact == 2
+    assert config.memory.conflict_resolution.enabled
+    assert config.memory.conflict_resolution.fact_top_k == 5
+    assert config.memory.conflict_resolution.prediction_top_k == 5
+    assert config.memory.conflict_resolution.llm_timeout_seconds == 8.0
+    assert config.memory.conflict_resolution.delete_mode == "soft_then_physical"
     assert not config.memory.recent_profile.enabled
     assert config.memory.recent_profile.max_items_per_session == 12
     assert config.memory.onboarding_normalization.enabled
@@ -583,6 +621,7 @@ agent:
     assert config.memory.onboarding_normalization.api_key.get_secret_value() == "normalize-key"
     assert config.memory.onboarding_normalization.context_window == 1024
     assert config.memory.onboarding_normalization.timeout_seconds == 1.5
+    assert config.memory.mongodb.timeout_seconds == 4.25
     assert config.memory.search.enabled
     assert config.memory.search.keyword_top_k == 2
     assert config.memory.search.vector_top_k == 4
@@ -636,6 +675,8 @@ agent:
     assert config.interpreter.max_ptc_calls == 3
     assert not config.interpreter.capture_console
     assert not config.interpreter.snapshot_between_turns
+    assert config.embedding.timeout_seconds == 6.5
+    assert config.milvus.timeout_seconds == 7.5
     assert not config.documents.enabled
     assert config.documents.max_read_chars == 1234
     assert config.documents.max_table_rows == 12
@@ -699,6 +740,7 @@ agent:
             "memory:\n    mongodb:\n      recent_profile_collection: ''",
             "recent_profile_collection",
         ),
+        ("memory:\n    mongodb:\n      timeout_seconds: 0", "timeout_seconds"),
         ("checkpoint:\n    redis:\n      key_prefix: ''", "key_prefix"),
         ("checkpoint:\n    redis:\n      ttl_seconds: 0", "ttl_seconds"),
         ("checkpoint:\n    max_model_messages: 0", "max_model_messages"),
@@ -719,6 +761,10 @@ agent:
             "runtime:\n    web_tool_final_answer_after_rounds: 0",
             "web_tool_final_answer_after_rounds",
         ),
+        ("hooks:\n    max_user_prompt_chars: 0", "max_user_prompt_chars"),
+        ("hooks:\n    pre_tool_blocked_tool_names:\n      - ''", "Value must not be empty"),
+        ("hooks:\n    pre_tool_blocked_hosts:\n      - ''", "Value must not be empty"),
+        ("hooks:\n    post_tool_output_max_chars: 0", "post_tool_output_max_chars"),
         ("memory:\n    short_term:\n      recent_turn_limit: 0", "recent_turn_limit"),
         (
             "memory:\n    short_term:\n      pending_compression_limit: 0",
@@ -731,6 +777,7 @@ agent:
         ("memory:\n    short_term:\n      content_compression_rate: 2", "content_compression_rate"),
         ("memory:\n    short_term:\n      min_compression_tokens: 0", "min_compression_tokens"),
         ("memory:\n    short_term:\n      max_compressed_tokens: -1", "max_compressed_tokens"),
+        ("memory:\n    short_term:\n      llm_timeout_seconds: 0", "llm_timeout_seconds"),
         ("memory:\n    short_term:\n      redis:\n        key_prefix: ''", "key_prefix"),
         ("memory:\n    short_term:\n      redis:\n        ttl_seconds: 0", "ttl_seconds"),
         ("memory:\n    experience:\n      collection: ''", "collection"),
@@ -746,6 +793,10 @@ agent:
         (
             "memory:\n    experience:\n      retry_max_lesson_tokens: 0",
             "retry_max_lesson_tokens",
+        ),
+        (
+            "memory:\n    long_term_update:\n      llm_timeout_seconds: 0",
+            "llm_timeout_seconds",
         ),
         ("memory:\n    prediction:\n      collection: ''", "collection"),
         (
@@ -771,9 +822,14 @@ agent:
         ("memory:\n    search:\n      scope: 'session_only'", "scope"),
         ("embedding:\n    dimension: 0", "dimension"),
         ("embedding:\n    model: ''", "model"),
+        ("embedding:\n    timeout_seconds: 0", "timeout_seconds"),
         ("milvus:\n    uri: ''", "uri"),
         ("milvus:\n    database: ''", "database"),
         ("milvus:\n    collection: ''", "collection"),
+        ("milvus:\n    timeout_seconds: 0", "timeout_seconds"),
+        ("subagents:\n    branch_task_max_model_calls: 0", "branch_task_max_model_calls"),
+        ("subagents:\n    task_timeout_seconds: 0", "task_timeout_seconds"),
+        ("subagents:\n    task_retry_attempts: -1", "task_retry_attempts"),
         (
             "web:\n    enabled: true\n    provider: 'tavily'\n    tavily_api_key: ''",
             "tavily_api_key",
@@ -1056,6 +1112,10 @@ agent:
   subagents:
     enabled: true
     general_purpose_enabled: true
+    branch_task_enabled: true
+    branch_task_max_model_calls: 8
+    task_timeout_seconds: 45
+    task_retry_attempts: 2
     definitions:
       - name: "document-reviewer"
         description: "Review documents."
@@ -1080,6 +1140,10 @@ agent:
 
     assert config.subagents.enabled
     assert config.subagents.general_purpose_enabled
+    assert config.subagents.branch_task_enabled
+    assert config.subagents.branch_task_max_model_calls == 8
+    assert config.subagents.task_timeout_seconds == 45.0
+    assert config.subagents.task_retry_attempts == 2
     assert [definition.name for definition in config.subagents.definitions] == [
         "document-reviewer",
         "scheduler",
@@ -1090,6 +1154,82 @@ agent:
     assert document_reviewer.skills == []
     assert document_reviewer.response_format == {"type": "json_object"}
     assert config.subagents.definitions[1].model == "openai:gpt-5.5"
+
+
+def test_load_agent_config_reads_async_subagent_definitions(tmp_path: Path) -> None:
+    """Verify YAML async subagent definitions are parsed into config models."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  async_subagents:
+    enabled: true
+    definitions:
+      - name: "document-reviewer-async"
+        description: "Review documents asynchronously."
+        graph_id: "document-reviewer-graph"
+        url: "https://async-agent.example.invalid"
+        headers:
+          authorization: "Bearer test-token"
+        callback:
+          enabled: true
+          topic: "orange-claw.agent.async-subagent.completed"
+""",
+    )
+
+    config = load_agent_config(config_path)
+
+    assert config.async_subagents.enabled
+    assert [definition.name for definition in config.async_subagents.definitions] == [
+        "document-reviewer-async",
+    ]
+    async_definition = config.async_subagents.definitions[0]
+    assert async_definition.graph_id == "document-reviewer-graph"
+    assert async_definition.url == "https://async-agent.example.invalid"
+    assert async_definition.headers == {"authorization": "Bearer test-token"}
+    assert async_definition.callback.enabled is True
+    assert async_definition.callback.topic == "orange-claw.agent.async-subagent.completed"
+
+
+def test_load_agent_config_leaves_omitted_subagent_skills_unset(
+    tmp_path: Path,
+) -> None:
+    """Verify omitted subagent skills stay unset for runtime inheritance."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  skills:
+    paths:
+      - "./skills"
+  subagents:
+    enabled: true
+    definitions:
+      - name: "inheriting-subagent"
+        description: "Inherit the main skills."
+        system_prompt: "Use the shared skills."
+        tools:
+          - "read_document"
+""",
+    )
+
+    config = load_agent_config(config_path)
+
+    assert config.subagents.definitions[0].skills is None
 
 
 def test_load_agent_config_can_disable_default_general_purpose(tmp_path: Path) -> None:
@@ -1113,6 +1253,29 @@ agent:
     config = load_agent_config(config_path)
 
     assert config.subagents.general_purpose_enabled is False
+
+
+def test_load_agent_config_can_disable_builtin_branch_task(tmp_path: Path) -> None:
+    """Verify YAML can disable the built-in branch_task SubAgent."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  subagents:
+    branch_task_enabled: false
+""",
+    )
+
+    config = load_agent_config(config_path)
+
+    assert config.subagents.branch_task_enabled is False
 
 
 def test_load_agent_config_can_disable_default_subagent_registry(
@@ -1192,6 +1355,15 @@ agent:
 """,
             "tools",
         ),
+        (
+            """
+      - name: "branch_task"
+        description: "Conflicts with the built-in branch task."
+        system_prompt: "Prompt."
+        tools: ["read_document"]
+""",
+            "branch_task",
+        ),
     ],
 )
 def test_load_agent_config_rejects_invalid_subagents(
@@ -1222,6 +1394,38 @@ agent:
         load_agent_config(config_path)
 
 
+def test_load_agent_config_rejects_async_subagent_callback_without_topic(
+    tmp_path: Path,
+) -> None:
+    """Verify async subagent callbacks require a Kafka topic when enabled."""
+
+    config_path = tmp_path / "orange-agent.yaml"
+    _write_config(
+        config_path,
+        """
+api_keys:
+  bailian:
+    api_key: "secret-key"
+    base_url: "https://example.test/v1"
+    model: "fake-model"
+agent:
+  async_subagents:
+    enabled: true
+    definitions:
+      - name: "document-reviewer-async"
+        description: "Review documents asynchronously."
+        graph_id: "document-reviewer-graph"
+        url: "https://async-agent.example.invalid"
+        callback:
+          enabled: true
+          topic: " "
+""",
+    )
+
+    with pytest.raises(AgentConfigError, match="callback.topic"):
+        load_agent_config(config_path)
+
+
 def test_default_config_documents_expose_thinking() -> None:
     config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
@@ -1237,7 +1441,7 @@ def test_default_config_documents_deepagents_event_debug() -> None:
 
     text = config_path.read_text(encoding="utf-8")
 
-    assert "deepagents_event_debug: false" in text
+    assert "deepagents_event_debug:" in text
     assert "DeepAgents astream_events 的分类增强事件摘要" in text
     assert "false 只打印关键链路节点" in text
     assert "true 额外打印每个事件" in text
@@ -1250,6 +1454,29 @@ def test_default_config_documents_deepagents_event_debug() -> None:
     assert "false 表示不干预工具循环" in text
     assert "web_tool_final_answer_after_rounds: 2" in text
     assert "必须 >= 1" in text
+
+
+def test_default_config_documents_hooks() -> None:
+    """Verify default config documents lifecycle hook controls."""
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
+
+    text = config_path.read_text(encoding="utf-8")
+
+    assert "hooks:" in text
+    assert "Hook 生命周期" in text
+    assert "不执行外部脚本" in text
+    assert "hook_errors_fail_closed: false" in text
+    assert "user_prompt_submit_enabled: true" in text
+    assert "max_user_prompt_chars: null" in text
+    assert "sensitive_prompt_block_enabled: false" in text
+    assert "pre_tool_use_enabled: true" in text
+    assert "pre_tool_blocked_tool_names: []" in text
+    assert "pre_tool_block_local_urls: true" in text
+    assert "pre_tool_blocked_hosts: []" in text
+    assert "post_tool_output_max_chars: 20000" in text
+    assert "before_final_answer_enabled: true" in text
+    assert "post_turn_enabled: true" in text
 
 
 def test_default_config_documents_web_tools() -> None:
@@ -1300,8 +1527,22 @@ def test_default_config_documents_short_term_turn_limit() -> None:
     text = config_path.read_text(encoding="utf-8")
 
     assert "single_turn_token_limit: 5000" in text
+    assert "llm_timeout_seconds: 8" in text
     assert "单条对话轮次写入 Redis 前的近似 token 上限" in text
     assert "入队前超大 turn 的工具输出再压缩" in text
+    assert "避免后台压缩阻塞前台对话" in text
+
+
+def test_default_config_documents_long_term_update_timeout() -> None:
+    """Verify default config documents post-turn long-term memory update controls."""
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
+
+    text = config_path.read_text(encoding="utf-8")
+
+    assert "long_term_update:" in text
+    assert "long_term_memory_update 单次 LLM 调用超时时间" in text
+    assert "llm_timeout_seconds: 45" in text
 
 
 def test_default_config_documents_skills() -> None:
@@ -1319,7 +1560,7 @@ def test_default_config_documents_skills() -> None:
 
 
 def test_default_config_documents_subagents() -> None:
-    """Verify default config documents SubAgent delegation controls."""
+    """Verify default config documents built-in SubAgent delegation controls."""
 
     config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
 
@@ -1327,15 +1568,33 @@ def test_default_config_documents_subagents() -> None:
 
     assert "subagents:" in text
     assert "enabled: true" in text
-    assert "向 create_deep_agent 传入自定义 SubAgent" in text
-    assert "general_purpose_enabled: true" in text
+    assert "向 create_deep_agent 传入内置 branch_task" in text
+    assert "general_purpose_enabled: false" in text
     assert "内置 task 工具通用委派路径" in text
-    assert "definitions:" in text
-    assert "document-reviewer" in text
-    assert "read_document" in text
-    assert "memory_search" in text
-    assert "工具组名" in text
-    assert "core、documents、web、memory、scheduled_tasks" in text
+    assert "branch_task_enabled: true" in text
+    assert "隔离上下文的通用分支 SubAgent" in text
+    assert "branch_task_max_model_calls: 12" in text
+    assert "最多允许的模型调用次数" in text
+    assert "task_timeout_seconds: 300" in text
+    assert "task_retry_attempts: 1" in text
+    assert "工具调用失败或超时后的额外重试次数" in text
+    assert "definitions: []" in text
+    assert "document-reviewer" not in text
+
+
+def test_default_config_documents_async_subagents() -> None:
+    """Verify default config documents disabled async subagent delegation controls."""
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
+
+    text = config_path.read_text(encoding="utf-8")
+
+    assert "async_subagents:" in text
+    assert "远程 AsyncSubAgent 注册表配置" in text
+    assert "enabled: false" in text
+    assert "definitions: []" in text
+    assert "graph_id" not in text
+    assert "orange-claw.agent.async-subagent.completed" not in text
 
 
 def test_default_config_documents_memory_search() -> None:

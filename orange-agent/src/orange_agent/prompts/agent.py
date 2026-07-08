@@ -7,13 +7,15 @@ from orange_agent.prompts.types import PromptKind, PromptSpec
 
 
 def render_agent_system_prompt(config: AgentConfig) -> PromptSpec:
-    """渲染主 DeepAgents 系统提示，包含路由、记忆、计划和澄清规则。"""
+    """渲染主 DeepAgents 系统提示，包含路由、记忆、workspace 和澄清规则。"""
 
     base_prompt = config.system_prompt.strip()
     namespace_rules = (
         "\n\n路径命名空间规则：\n"
-        "- 将 orange_workspace 和沙箱 workspace 视为真实的本地项目工作区，用于代码、文档、脚本、"
-        "生成文件和用户项目文件。\n"
+        "- 将 orange_workspace 和沙箱 workspace 视为按用户隔离的任务工作区，只用于附件处理、"
+        "明确交付物和编码任务；它不是记忆存储，也不是普通对话的默认草稿盘。\n"
+        "- 只有当前轮属于 attachment、deliverable 或 coding 工作区任务时，才写入 workspace "
+        "文件或用 execute 持久化修改 workspace；普通对话、纯记忆、身份和偏好不要写 workspace。\n"
         "- 如果 find、ls 或其他命令输出的是当前用户 workspace 内的宿主绝对路径，可以直接复用；"
         "删除、移动或重命名时不要再手工补 `/orange_workspace` 前缀。\n"
         "- 将 /memories/... 仅视为 MongoDB 内部记忆键。它们不是 workspace 路径、本地目录，"
@@ -24,6 +26,12 @@ def render_agent_system_prompt(config: AgentConfig) -> PromptSpec:
         "或执行 rm。\n"
         "- 不要使用 edit_document 或 write_document 保存那种需要 Orange Claw 未来自行触发的行为；"
         "这类请求应转给 HEARTBEAT。\n"
+        "- 当用户表达“以后你叫/以后叫我/记住我喜欢/从现在起用/以后保持”这类记忆、身份、称呼或"
+        "偏好请求时，不要调用 write_file、edit_file、write_document、edit_document 或 "
+        "write_todos 保存，也不要创建 agent_config.md、memory.md、preferences.md、identity.md "
+        "等伪记忆文件；只自然确认，实际持久化由对话后的 MongoDB 记忆流程完成。\n"
+        "- 只有用户明确要求创建或修改代码、README、报告、脚本、配置、项目文档等具体 workspace "
+        "文件时，才使用文件或文档写入工具。\n"
         "- 普通历史上下文检索可使用 memory_search；当用户要查看、列出、检查、审计、核对或枚举"
         "长期记忆时，再使用 long_term_memory_manager。"
     )
@@ -139,6 +147,15 @@ def render_agent_system_prompt(config: AgentConfig) -> PromptSpec:
             "时区的 first_fire_at。\n"
             "- 对于日历型重复任务，使用 daily、weekly 或 monthly 规则，并配合本地小时/分钟字段。"
         )
+    mailbox_rules = (
+        "\n\n会话 mailbox 路由：\n"
+        "- 当用户明确要给某个人、某个会话、某个在线用户发消息、通知、同步、转告或留言时，"
+        "使用 send_session_mailbox_message。\n"
+        "- 该工具先由 Gateway 解析目标会话，再要求选择和确认；不要跳过解析、不要自己猜 session_id，"
+        "也不要把它当成普通聊天。\n"
+        "- 如果用户同时给出多个目标字段，按 session_id、user_id、user_name 的优先级理解，"
+        "但冲突时必须让工具或网关报错，不要自行修正。"
+    )
     clarification_rules = (
         "\n\n澄清路由：\n"
         "- 只有在 agent 需要缺失信息才能继续时才使用 ask_user，例如必须做出的选择、时间、重复规则、"
@@ -175,13 +192,13 @@ def render_agent_system_prompt(config: AgentConfig) -> PromptSpec:
         text = (
             f"{base_prompt}{namespace_rules}{current_turn_priority_rules}"
             f"{memory_rules}{inspect_rules}"
-            f"{web_rules}{scheduled_task_rules}{clarification_rules}{heartbeat_rules}"
+            f"{web_rules}{scheduled_task_rules}{mailbox_rules}{clarification_rules}{heartbeat_rules}"
         )
         return _agent_system_spec(text)
     text = (
         f"{base_prompt}{namespace_rules}{current_turn_priority_rules}"
         f"{memory_rules}{inspect_rules}{web_rules}"
-        f"{scheduled_task_rules}{clarification_rules}{heartbeat_rules}\n\n"
+        f"{scheduled_task_rules}{mailbox_rules}{clarification_rules}{heartbeat_rules}\n\n"
         "公开计划/进度报告：\n"
         '- 对于复杂任务，在开始工作前先调用一次 report_progress，kind="planning"，并附带 1 到 3 '
         "条面向用户的简短计划项。\n"

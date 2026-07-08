@@ -1,0 +1,7 @@
+本次变更：
+
+1. 将长期记忆更新 long_term_memory_update 的默认单次 LLM 超时时间从 90 秒调整为 45 秒。
+2. 修复长期记忆更新懒加载模型时误用短期记忆压缩 8 秒 SDK timeout 的问题，改为显式使用 long_term_update.llm_timeout_seconds。
+3. 为 memory chat model 增加调用方可传入的 timeout 覆盖参数，保留短期记忆压缩默认使用 short_term.llm_timeout_seconds 的行为。
+4. 更新当前配置与模板配置中的 long_term_update 超时时间说明和值。
+5. 增加回归测试，覆盖长期记忆更新外层 LLM task timeout 与底层 OpenAI SDK client timeout 的配置来源。

@@ -8,14 +8,17 @@ from orange_agent.graph.nodes.attachment_parse import (
     ATTACHMENT_PARSE_COMPLETE_STATE_KEY,
     ATTACHMENT_PARSE_RESULT_STATE_KEY,
 )
+from orange_agent.graph.nodes.current_task_contract import CURRENT_TASK_CONTRACT_STATE_KEY
 from orange_agent.graph.nodes.intent_memory_recall import INTENT_MEMORY_RECALL_STATE_KEY
 from orange_agent.graph.nodes.intent_split import INTENT_SPLIT_STATE_KEY
 from orange_agent.graph.nodes.long_term_memory_load import USER_LONG_TERM_MEMORY_STATE_KEY
+from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 from orange_agent.graph.nodes.message_context_compose import (
     MESSAGE_CONTEXT_STATE_KEY,
     MessageContextComposeNode,
     SectionPlacement,
     SectionPriority,
+    SectionResult,
 )
 from orange_agent.graph.nodes.message_context_compose.renderers import (
     AttachmentRenderer,
@@ -26,9 +29,48 @@ from orange_agent.graph.nodes.message_context_compose.renderers import (
     QueryRewriteRenderer,
     ShortTermHistoryRenderer,
 )
+from orange_agent.graph.nodes.message_context_compose.renderers.intent_recall_renderer import (
+    render_recall_section_body,
+)
 from orange_agent.graph.nodes.query_rewrite import QUERY_REWRITE_STATE_KEY
 from orange_agent.graph.nodes.short_term_memory_load import SHORT_TERM_MEMORY_STATE_KEY
-from orange_agent.graph.nodes.user_resident_memory import SYSTEM_CONSTRAINTS_STATE_KEY
+from orange_agent.graph.nodes.user_resident_memory import (
+    RESIDENT_EXPLICIT_MEMORIES_STATE_KEY,
+    RESIDENT_LONG_TERM_RULES_STATE_KEY,
+    RESIDENT_USER_IDENTITY_STATE_KEY,
+    RESIDENT_USER_PREFERENCES_STATE_KEY,
+    SYSTEM_CONSTRAINTS_STATE_KEY,
+)
+
+# Document-owned sections now live in distinct resident state fields; the rest stays in the
+# recall key. The compose node fuses them at assembly time, so tests place data accordingly.
+_RESIDENT_BY_SECTION = {
+    "user_identity": RESIDENT_USER_IDENTITY_STATE_KEY,
+    "user_preferences": RESIDENT_USER_PREFERENCES_STATE_KEY,
+    "explicit_memories": RESIDENT_EXPLICIT_MEMORIES_STATE_KEY,
+    "long_term_rules": RESIDENT_LONG_TERM_RULES_STATE_KEY,
+}
+
+
+def _long_term_memory_state(memory: dict) -> dict:
+    """Split a logical long-term memory dict into resident doc fields + the recall key."""
+
+    state: dict = {}
+    recall: dict = {}
+    for section, value in (memory or {}).items():
+        target = _RESIDENT_BY_SECTION.get(section)
+        if target is not None:
+            state[target] = value
+        else:
+            recall[section] = value
+    state[USER_LONG_TERM_MEMORY_STATE_KEY] = recall
+    return state
+
+
+def _route_state(mode: str) -> dict:
+    """Build the memory route state fragment used by context-gating tests."""
+
+    return {MEMORY_ROUTE_RESULT_STATE_KEY: {"mode": mode, "reason": "unit-test"}}
 
 
 def _system_text(messages: list) -> str:
@@ -77,12 +119,12 @@ async def test_message_context_compose_injects_single_system_message_with_sectio
     state = {
         "messages": [user_message],
         SHORT_TERM_MEMORY_STATE_KEY: {"recent_turns": [{"user_message": "previous"}]},
-        USER_LONG_TERM_MEMORY_STATE_KEY: {
+        **_long_term_memory_state({
             "user_identity": [{"assistant_name": "小橘子", "user_name": "李雷"}],
             "user_preferences": [{"text": "concise"}],
-            "long_term_rules": [],
+            "long_term_rules": [{"text": "Always use pytest."}],
             "experience_lessons": [{"lesson": "Use focused tests after fixes."}],
-        },
+        }),
         QUERY_REWRITE_STATE_KEY: "rewritten fix pytest tests",
         INTENT_SPLIT_STATE_KEY: [
             {"sub_intent": "fix pytest", "keywords": ["pytest"], "intent_type": "read"}
@@ -125,6 +167,7 @@ async def test_message_context_compose_injects_single_system_message_with_sectio
     system_text = _system_text(messages)
     assert "当前用户消息具有最高优先级" in system_text
     assert "小橘子" in system_text
+    assert "Always use pytest." in system_text
     assert "rewritten fix pytest tests" in system_text
     assert "Prefer running the failing test first." in system_text
     # Attachment goes onto the user message, not the system block.
@@ -139,6 +182,223 @@ async def test_message_context_compose_injects_single_system_message_with_sectio
     assert "query_rewrite" in view
     assert "attachment_parse_result" in view
     assert "user_long_term_memory_stable" in view
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_places_task_contract_before_latest_user() -> None:
+    """Current task contract is injected near the latest user message."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(include_short_term_history=False)
+    )
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "解释第 6 点"}],
+            **_long_term_memory_state({
+                "user_preferences": [{"text": "concise"}],
+            }),
+            CURRENT_TASK_CONTRACT_STATE_KEY: {
+                "current_user_input": "解释第 6 点",
+                "must_answer": ["解释第 6 点"],
+                "constraints": ["详细解释"],
+                "output_format": "detailed_explanation",
+                "background_policy": "历史只能作为背景。",
+            },
+        }
+    )
+
+    messages = result["messages"]
+    assert messages[-2]["role"] == "system"
+    assert str(messages[-2]["content"]).startswith("# 当前任务契约")
+    assert "解释第 6 点" in messages[-2]["content"]
+    assert messages[-1] == {"role": "user", "content": "解释第 6 点"}
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_fast_path_keeps_stable_profile_and_attachment() -> None:
+    """fast_path keeps stable profile facts but drops stale memory/history noise."""
+
+    node = MessageContextComposeNode(MessageContextComposeNodeConfig())
+    state = {
+        "messages": [{"role": "user", "content": "你好"}],
+        **_route_state("fast_path"),
+        SHORT_TERM_MEMORY_STATE_KEY: {
+            "recent_turns": [{"user_message": "previous topic", "agent_message": "old answer"}]
+        },
+        **_long_term_memory_state({
+            "user_identity": [{"assistant_name": "小橘子"}],
+            "user_preferences": [{"text": "concise"}],
+            "recent_interested_topics": [{"text": "bubble sort"}],
+        }),
+        QUERY_REWRITE_STATE_KEY: "rewritten hello",
+        INTENT_SPLIT_STATE_KEY: [{"sub_intent": "hello"}],
+        INTENT_MEMORY_RECALL_STATE_KEY: [
+            {"sub_intent": "bubble sort", "results": [{"text": "old recall"}]}
+        ],
+        "extra_context": "runtime note",
+        ATTACHMENT_PARSE_RESULT_STATE_KEY: [
+            {
+                "filename": "note.txt",
+                "mime_type": "text/plain",
+                "size_bytes": 5,
+                "temporary_relative_path": "user/upload/note.txt",
+                "parsed_text": "attachment body",
+                "parse_mode": "text",
+                "parsed_units": [{"kind": "text", "chars": 15}],
+                "limits": {},
+            }
+        ],
+        ATTACHMENT_PARSE_COMPLETE_STATE_KEY: True,
+    }
+
+    result = await node(state)
+
+    system_text = _system_text(result["messages"])
+    user_text = _last_user_text(result["messages"])
+    assert "小橘子" in system_text
+    assert "concise" in system_text
+    assert "bubble sort" not in system_text
+    assert "previous topic" not in system_text
+    assert "rewritten hello" not in system_text
+    assert "old recall" not in system_text
+    assert "runtime note" not in system_text
+    assert "attachment body" in user_text
+    assert result[MESSAGE_CONTEXT_STATE_KEY] == {
+        "user_long_term_memory_stable": {
+            "user_identity": [{"assistant_name": "小橘子"}],
+            "user_preferences": [{"text": "concise"}],
+        },
+        "attachment_parse_result": state[ATTACHMENT_PARSE_RESULT_STATE_KEY]
+    }
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_rewrite_only_keeps_stable_profile_but_drops_recall() -> None:
+    """rewrite_only keeps local rewrite and stable profile while suppressing recall noise."""
+
+    node = MessageContextComposeNode(MessageContextComposeNodeConfig())
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "它怎么改"}],
+            **_route_state("rewrite_only"),
+            SHORT_TERM_MEMORY_STATE_KEY: {
+                "recent_turns": [{"user_message": "上一轮 topic", "agent_message": "old"}]
+            },
+            **_long_term_memory_state({
+                "user_preferences": [{"text": "concise"}],
+                "recent_interested_topics": [{"text": "old project"}],
+            }),
+            QUERY_REWRITE_STATE_KEY: "当前文件怎么改",
+            INTENT_MEMORY_RECALL_STATE_KEY: [
+                {"sub_intent": "old project", "results": [{"text": "old recall"}]}
+            ],
+            "extra_context": "runtime note",
+        }
+    )
+
+    system_text = _system_text(result["messages"])
+    assert "当前文件怎么改" in system_text
+    assert "上一轮 topic" in system_text
+    assert "concise" in system_text
+    assert "old project" not in system_text
+    assert "old recall" not in system_text
+    assert "runtime note" not in system_text
+    assert set(result[MESSAGE_CONTEXT_STATE_KEY]) == {
+        "query_rewrite",
+        "short_term_memory_summary",
+        "user_long_term_memory_stable",
+    }
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_full_recall_keeps_route_context() -> None:
+    """full_recall keeps memory and recall sections for genuinely contextual turns."""
+
+    node = MessageContextComposeNode(MessageContextComposeNodeConfig())
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "继续 pytest 修复"}],
+            **_route_state("full_recall"),
+            SHORT_TERM_MEMORY_STATE_KEY: {
+                "recent_turns": [{"user_message": "pytest failed", "agent_message": "ok"}]
+            },
+            **_long_term_memory_state({
+                "user_preferences": [{"text": "concise"}],
+                "experience_lessons": [{"lesson": "run focused pytest"}],
+            }),
+            QUERY_REWRITE_STATE_KEY: "继续 pytest 修复",
+            INTENT_MEMORY_RECALL_STATE_KEY: [
+                {
+                    "sub_intent": "pytest 修复",
+                    "results": [{"text": "Prefer focused pytest first."}],
+                }
+            ],
+            "extra_context": "runtime note",
+        }
+    )
+
+    system_text = _system_text(result["messages"])
+    assert "concise" in system_text
+    assert "run focused pytest" in system_text
+    assert "Prefer focused pytest first." in system_text
+    assert "runtime note" in system_text
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_unknown_route_defaults_to_full_recall() -> None:
+    """Unknown route values should not silently strip recall-capable context."""
+
+    node = MessageContextComposeNode(MessageContextComposeNodeConfig())
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "继续 pytest 修复"}],
+            **_route_state("bogus_mode"),
+            **_long_term_memory_state({
+                "user_preferences": [{"text": "concise"}],
+                "experience_lessons": [{"lesson": "run focused pytest"}],
+            }),
+            INTENT_MEMORY_RECALL_STATE_KEY: [
+                {
+                    "sub_intent": "pytest 修复",
+                    "results": [{"text": "Prefer focused pytest first."}],
+                }
+            ],
+        }
+    )
+
+    system_text = _system_text(result["messages"])
+    assert "concise" in system_text
+    assert "run focused pytest" in system_text
+    assert "Prefer focused pytest first." in system_text
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_json_fast_path_filters_background() -> None:
+    """Legacy JSON fast_path keeps stable profile while filtering volatile context."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(render_mode="json")
+    )
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "你好"}],
+            **_route_state("fast_path"),
+            SHORT_TERM_MEMORY_STATE_KEY: {"recent_turns": [{"user_message": "old"}]},
+            **_long_term_memory_state({"user_preferences": [{"text": "concise"}]}),
+            QUERY_REWRITE_STATE_KEY: "rewritten hello",
+            "extra_context": "runtime note",
+        }
+    )
+
+    assert result["messages"][0]["role"] == "system"
+    assert result["messages"][-1] == {"role": "user", "content": "你好"}
+    context = result[MESSAGE_CONTEXT_STATE_KEY]
+    assert context["user_long_term_memory"] == {
+        "user_preferences": [{"text": "concise"}]
+    }
+    assert "query_rewrite" not in context
+    assert "short_term_memory_summary" not in context
+    assert "extra_context" not in context
 
 
 @pytest.mark.asyncio
@@ -200,11 +460,11 @@ async def test_message_context_compose_ignores_history_for_social_input() -> Non
                 "pending_turns": [{"turn_id": "p-1", "user_message": "pending user"}],
                 "recent_turns": [{"turn_id": "r-1", "user_message": "recent user"}],
             },
-            USER_LONG_TERM_MEMORY_STATE_KEY: {
+            **_long_term_memory_state({
                 "user_identity": [{"assistant_name": "小橘子"}],
                 "user_preferences": [{"text": "concise"}],
                 "recent_interested_topics": [{"text": "bubble sort"}],
-            },
+            }),
             INTENT_MEMORY_RECALL_STATE_KEY: [
                 {"sub_intent": "bubble sort", "intent_type": "read", "results": [{"kind": "fact"}]}
             ],
@@ -233,7 +493,7 @@ async def test_message_context_compose_logs_context_and_message_token_estimates(
         SHORT_TERM_MEMORY_STATE_KEY: {
             "recent_turns": [{"user_message": "previous", "agent_message": "ack"}]
         },
-        USER_LONG_TERM_MEMORY_STATE_KEY: {"user_preferences": [{"text": "concise"}]},
+        **_long_term_memory_state({"user_preferences": [{"text": "concise"}]}),
         QUERY_REWRITE_STATE_KEY: "rewritten fix pytest tests",
         INTENT_SPLIT_STATE_KEY: [{"sub_intent": "fix pytest"}],
         INTENT_MEMORY_RECALL_STATE_KEY: [{"sub_intent": "fix pytest", "results": []}],
@@ -329,6 +589,69 @@ async def test_message_context_compose_does_not_log_context_estimates_by_default
     logs = "\n".join(record.getMessage() for record in caplog.records)
     assert "agent.graph.message_context_compose.组装前token粗估" not in logs
     assert "agent.graph.message_context_compose.组装后message粗估" not in logs
+    assert "agent.graph.message_context_compose.完整记忆上下文" not in logs
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_logs_full_memory_when_enabled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """context_log_enabled logs the fully composed memory and final messages."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(context_log_enabled=True)
+    )
+    state = {
+        "user_id": "user-1",
+        "session_id": "session-1",
+        "messages": [{"role": "user", "content": "fix pytest tests"}],
+        **_long_term_memory_state({"user_preferences": [{"text": "concise"}]}),
+        "extra_context": "runtime note",
+    }
+
+    with caplog.at_level(INFO, logger="orange_agent"):
+        await node(state)
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "agent.graph.message_context_compose.完整记忆上下文" in logs
+    assert "session_id=session-1" in logs
+    assert "user_id=user-1" in logs
+    assert "context_json=" in logs
+    assert "messages_json=" in logs
+    assert "runtime note" in logs
+    assert "concise" in logs
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_logs_full_input_state_when_enabled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """state_log_enabled logs the complete graph state received by the node."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(state_log_enabled=True)
+    )
+    state = {
+        "user_id": "user-1",
+        "session_id": "session-1",
+        "messages": [{"role": "user", "content": "fix pytest tests"}],
+        SHORT_TERM_MEMORY_STATE_KEY: {"recent_turns": [{"user_message": "previous"}]},
+        **_long_term_memory_state({"user_preferences": [{"text": "concise"}]}),
+        "extra_context": "runtime note",
+    }
+
+    with caplog.at_level(INFO, logger="orange_agent"):
+        await node(state)
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "agent.graph.message_context_compose.入口完整State" in logs
+    assert "session_id=session-1" in logs
+    assert "user_id=user-1" in logs
+    assert "state_chars=" in logs
+    assert "state_json=" in logs
+    assert '"short_term_memory"' in logs
+    assert "runtime note" in logs
+    assert "concise" in logs
 
 
 @pytest.mark.asyncio
@@ -365,7 +688,12 @@ async def test_message_context_compose_clears_consumed_large_fields() -> None:
         {
             "messages": [{"role": "user", "content": "hello"}],
             SHORT_TERM_MEMORY_STATE_KEY: {"recent_turns": [{"user_message": "previous"}]},
-            USER_LONG_TERM_MEMORY_STATE_KEY: {"user_preferences": [{"text": "concise"}]},
+            **_long_term_memory_state(
+                {
+                    "user_preferences": [{"text": "concise"}],
+                    "long_term_rules": [{"text": "always explain tradeoffs"}],
+                }
+            ),
             QUERY_REWRITE_STATE_KEY: "rewritten",
             INTENT_SPLIT_STATE_KEY: [{"sub_intent": "hello"}],
             INTENT_MEMORY_RECALL_STATE_KEY: [{"sub_intent": "hello", "results": []}],
@@ -375,6 +703,8 @@ async def test_message_context_compose_clears_consumed_large_fields() -> None:
 
     assert result[SHORT_TERM_MEMORY_STATE_KEY] is None
     assert result[USER_LONG_TERM_MEMORY_STATE_KEY] is None
+    assert result[RESIDENT_LONG_TERM_RULES_STATE_KEY] == []
+    assert result[SYSTEM_CONSTRAINTS_STATE_KEY] == ""
     assert result[QUERY_REWRITE_STATE_KEY] is None
     assert result[INTENT_SPLIT_STATE_KEY] == []
     assert result[INTENT_MEMORY_RECALL_STATE_KEY] == []
@@ -443,12 +773,12 @@ async def test_message_context_compose_filters_long_term_memory_with_rewritten_q
     result = await node(
         {
             "messages": [{"role": "user", "content": "它怎么实现"}],
-            USER_LONG_TERM_MEMORY_STATE_KEY: {
+            **_long_term_memory_state({
                 "recent_interested_topics": [
                     {"text": "冒泡排序算法实现"},
                     {"text": "无关的烹饪笔记"},
                 ],
-            },
+            }),
             QUERY_REWRITE_STATE_KEY: "冒泡排序算法怎么实现",
         }
     )
@@ -471,20 +801,96 @@ async def test_message_context_compose_keeps_recent_fallback_when_no_overlap() -
     result = await node(
         {
             "messages": [{"role": "user", "content": "unrelated request about zebras"}],
-            USER_LONG_TERM_MEMORY_STATE_KEY: {
+            **_long_term_memory_state({
                 "recent_interested_topics": [
                     {"text": "quicksort"},
                     {"text": "mergesort"},
                     {"text": "heapsort"},
                 ],
-            },
+            }),
         }
     )
 
     system_text = _system_text(result["messages"])
+    assert "用户近期围绕以下问题进行过对话讨论：" in system_text
     assert "mergesort" in system_text
     assert "heapsort" in system_text
     assert "quicksort" not in system_text
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_suppresses_stale_attachment_failure_memory() -> None:
+    """Current attachment summarize turns should not inherit old attachment failures."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(
+            include_short_term_history=False,
+            long_term_relevance_fallback_count=0,
+        )
+    )
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "总结这个附件"}],
+            ATTACHMENT_CONTEXT_STATE_KEY: {
+                "filename": "report.pdf",
+                "mime_type": "application/pdf",
+                "size_bytes": 1234,
+            },
+            **_long_term_memory_state({
+                "experience_lessons": [
+                    {"lesson": "附件解析失败，原因为模型调用超时。"},
+                    {"lesson": "附件 report.pdf 包含项目计划和里程碑。"},
+                ],
+            }),
+            INTENT_MEMORY_RECALL_STATE_KEY: [
+                {
+                    "sub_intent": "总结附件",
+                    "intent_type": "read",
+                    "results": [
+                        {"kind": "fact", "text": "附件解析失败，原因为模型调用超时。"},
+                        {"kind": "fact", "text": "附件 report.pdf 包含项目计划。"},
+                    ],
+                }
+            ],
+            QUERY_REWRITE_STATE_KEY: "总结这个附件",
+        }
+    )
+
+    system_text = _system_text(result["messages"])
+    assert "模型调用超时" not in system_text
+    assert "附件 report.pdf 包含项目计划" in system_text
+    recall_results = result[MESSAGE_CONTEXT_STATE_KEY]["intent_memory_recall"][0]["results"]
+    assert recall_results == [{"kind": "fact", "text": "附件 report.pdf 包含项目计划。"}]
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_keeps_attachment_failure_when_user_asks_failure() -> None:
+    """Explicit failure questions still retain attachment-failure memories."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(
+            include_short_term_history=False,
+            long_term_relevance_fallback_count=0,
+        )
+    )
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "为什么附件解析失败"}],
+            ATTACHMENT_CONTEXT_STATE_KEY: {
+                "filename": "report.pdf",
+                "mime_type": "application/pdf",
+                "size_bytes": 1234,
+            },
+            **_long_term_memory_state({
+                "experience_lessons": [
+                    {"lesson": "附件解析失败，原因为模型调用超时。"},
+                ],
+            }),
+            QUERY_REWRITE_STATE_KEY: "为什么附件解析失败",
+        }
+    )
+
+    assert "模型调用超时" in _system_text(result["messages"])
 
 
 @pytest.mark.asyncio
@@ -501,7 +907,7 @@ async def test_message_context_compose_trims_by_token_limit_and_logs(
     )
     state = {
         "messages": [{"role": "user", "content": "hello"}],
-        USER_LONG_TERM_MEMORY_STATE_KEY: {"user_preferences": [{"text": "concise"}]},
+        **_long_term_memory_state({"user_preferences": [{"text": "concise"}]}),
         "extra_context": "x" * 400,
     }
 
@@ -526,9 +932,9 @@ async def test_message_context_compose_dedupes_recall_against_long_term_memory()
     result = await node(
         {
             "messages": [{"role": "user", "content": "bubble sort 怎么实现"}],
-            USER_LONG_TERM_MEMORY_STATE_KEY: {
+            **_long_term_memory_state({
                 "experience_lessons": [{"lesson": "Always benchmark bubble sort first."}],
-            },
+            }),
             INTENT_MEMORY_RECALL_STATE_KEY: [
                 {
                     "sub_intent": "bubble sort 实现",
@@ -557,9 +963,9 @@ async def test_message_context_compose_drops_recall_entry_when_all_results_dupli
     result = await node(
         {
             "messages": [{"role": "user", "content": "bubble sort 怎么实现"}],
-            USER_LONG_TERM_MEMORY_STATE_KEY: {
+            **_long_term_memory_state({
                 "experience_lessons": [{"lesson": "Always benchmark bubble sort first."}],
-            },
+            }),
             INTENT_MEMORY_RECALL_STATE_KEY: [
                 {
                     "sub_intent": "bubble sort 实现",
@@ -572,6 +978,31 @@ async def test_message_context_compose_drops_recall_entry_when_all_results_dupli
     )
 
     assert "intent_memory_recall" not in result[MESSAGE_CONTEXT_STATE_KEY]
+
+
+def test_message_context_compose_post_budget_dedupe_uses_kept_sections_only() -> None:
+    """Recall dedupe only considers sections that survived budget trimming."""
+
+    node = MessageContextComposeNode(MessageContextComposeNodeConfig())
+    recall = [
+        {
+            "sub_intent": "bubble sort 实现",
+            "intent_type": "read",
+            "results": [{"kind": "fact", "text": "Bubble sort swaps adjacent elements."}],
+        }
+    ]
+    recall_section = SectionResult(
+        key="intent_memory_recall",
+        title="## 相关经验与预测召回",
+        body="## 相关经验与预测召回\n- Bubble sort swaps adjacent elements.",
+        placement=SectionPlacement.SYSTEM,
+        priority=SectionPriority.INTENT_RECALL,
+        metadata={"raw": recall},
+    )
+
+    kept = node._dedupe_recall_after_budget([recall_section])
+
+    assert kept == [recall_section]
 
 
 # --- New tests for the refactored renderer/orchestration design ---
@@ -599,16 +1030,136 @@ async def test_message_context_compose_json_render_mode_falls_back_to_legacy() -
     assert context["extra_context"] == "note"
 
 
+@pytest.mark.asyncio
+async def test_message_context_compose_json_mode_merges_resident_memory() -> None:
+    """JSON render mode uses the same resident+recall long-term merge as NL mode."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(
+            include_short_term_history=False,
+            render_mode="json",
+        )
+    )
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "bubble sort 怎么实现"}],
+            **_long_term_memory_state({
+                "user_identity": [{"assistant_name": "小橘子"}],
+                "long_term_rules": [{"text": "always explain tradeoffs"}],
+                "recent_interested_topics": [
+                    {
+                        "text": "bubble sort",
+                        "status": "candidate",
+                        "support_count": 1,
+                    }
+                ],
+            }),
+            QUERY_REWRITE_STATE_KEY: "bubble sort 怎么实现",
+        }
+    )
+
+    context = json.loads(result["messages"][0]["content"])
+    memory = context["user_long_term_memory"]
+    assert memory["user_identity"] == [{"assistant_name": "小橘子"}]
+    assert memory["long_term_rules"] == [{"text": "always explain tradeoffs"}]
+    assert memory["recent_interested_topics"] == [
+        {
+            "text": "bubble sort",
+            "status": "candidate",
+            "support_count": 1,
+        }
+    ]
+
+
+def test_long_term_renderer_marks_candidate_confidence_in_natural_language() -> None:
+    """Structured long-term memory confidence metadata is rendered as human-readable text."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(include_short_term_history=False)
+    )
+    state = {
+        "messages": [{"role": "user", "content": "bubble sort 和中文回复"}],
+        **_long_term_memory_state({
+            "user_preferences": [
+                {
+                    "text": "偏好简洁回答",
+                    "status": "candidate",
+                    "support_count": 1,
+                },
+                {
+                    "text": "默认使用中文回复",
+                    "status": "stable",
+                    "support_count": 2,
+                },
+                {"text": "旧条目保持原样"},
+            ],
+            "recent_interested_topics": [
+                {
+                    "text": "bubble sort",
+                    "status": "candidate",
+                    "support_count": 1,
+                }
+            ],
+        }),
+        QUERY_REWRITE_STATE_KEY: "bubble sort 和中文回复",
+    }
+
+    sections = LongTermProfileRenderer().render(_ctx(node, state))
+    body = "\n".join(section.body for section in sections)
+
+    assert "- 偏好简洁回答（候选，低置信）" in body
+    assert "- 默认使用中文回复" in body
+    assert "默认使用中文回复（" not in body
+    assert "- 旧条目保持原样" in body
+    assert "旧条目保持原样（" not in body
+    assert "- bubble sort（候选，低置信）" in body
+    assert "status=" not in body
+    assert "support_count=" not in body
+
+
+def test_long_term_renderer_adds_confidence_after_experience_lesson_body() -> None:
+    """Experience lessons keep time prefixes and append confidence after the lesson body."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(include_short_term_history=False)
+    )
+    state = {
+        "messages": [{"role": "user", "content": "pytest 怎么恢复失败测试"}],
+        **_long_term_memory_state({
+            "experience_lessons": [
+                {
+                    "lesson": "Use focused pytest tests after fixes.",
+                    "created_at": "2026-06-01T00:00:00+00:00",
+                    "status": "candidate",
+                    "support_count": 1,
+                }
+            ]
+        }),
+        QUERY_REWRITE_STATE_KEY: "pytest 怎么恢复失败测试",
+    }
+
+    sections = LongTermProfileRenderer().render(_ctx(node, state))
+    body = "\n".join(section.body for section in sections)
+
+    assert (
+        "- 创建时间=2026-06-01T00:00:00+00:00；"
+        "Use focused pytest tests after fixes.（候选，低置信）"
+    ) in body
+    assert "created_at=" not in body
+    assert "status=" not in body
+    assert "support_count=" not in body
+
+
 def test_long_term_renderer_splits_stable_and_relevant() -> None:
     node = MessageContextComposeNode(
         MessageContextComposeNodeConfig(include_short_term_history=False)
     )
     state = {
         "messages": [{"role": "user", "content": "bubble sort 怎么实现"}],
-        USER_LONG_TERM_MEMORY_STATE_KEY: {
+        **_long_term_memory_state({
             "user_identity": [{"assistant_name": "小橘子"}],
             "recent_interested_topics": [{"text": "bubble sort 怎么实现"}],
-        },
+        }),
         QUERY_REWRITE_STATE_KEY: "bubble sort 怎么实现",
     }
     sections = LongTermProfileRenderer().render(_ctx(node, state))
@@ -659,6 +1210,28 @@ def test_attachment_renderer_falls_back_to_system_when_disabled() -> None:
     }
     sections = AttachmentRenderer().render(_ctx(node, state))
     assert sections[0].placement is SectionPlacement.SYSTEM
+
+
+def test_attachment_renderer_labels_unsupported_parse_as_status() -> None:
+    """Unsupported attachment parse text should not be rendered as attachment body."""
+
+    node = MessageContextComposeNode(MessageContextComposeNodeConfig())
+    state = {
+        "messages": [{"role": "user", "content": "请总结附件"}],
+        ATTACHMENT_PARSE_RESULT_STATE_KEY: [
+            {
+                "filename": "report.pdf",
+                "mime_type": "application/pdf",
+                "parsed_text": "附件解析失败：模型调用失败（Request timed out.）。",
+                "parse_mode": "unsupported",
+            }
+        ],
+    }
+
+    sections = AttachmentRenderer().render(_ctx(node, state))
+
+    assert "解析状态，不属于附件正文" in sections[0].body
+    assert "附件解析状态：附件解析失败" in sections[0].body
 
 
 @pytest.mark.asyncio
@@ -733,7 +1306,7 @@ async def test_compose_groups_system_vs_user() -> None:
     result = await node(
         {
             "messages": [{"role": "user", "content": "请处理"}],
-            USER_LONG_TERM_MEMORY_STATE_KEY: {"user_identity": [{"assistant_name": "小橘子"}]},
+            **_long_term_memory_state({"user_identity": [{"assistant_name": "小橘子"}]}),
             ATTACHMENT_PARSE_RESULT_STATE_KEY: [
                 {"filename": "note.txt", "mime_type": "text/plain", "parsed_text": "hello"}
             ],
@@ -762,7 +1335,7 @@ async def test_budget_drop_priority_order_protects_stable_and_attachment(
     )
     state = {
         "messages": [{"role": "user", "content": "请处理"}],
-        USER_LONG_TERM_MEMORY_STATE_KEY: {"user_identity": [{"assistant_name": "小橘子"}]},
+        **_long_term_memory_state({"user_identity": [{"assistant_name": "小橘子"}]}),
         ATTACHMENT_PARSE_RESULT_STATE_KEY: [
             {"filename": "note.txt", "mime_type": "text/plain", "parsed_text": "hello"}
         ],
@@ -783,6 +1356,34 @@ async def test_budget_drop_priority_order_protects_stable_and_attachment(
     assert "移除段=extra_context" in logs
 
 
+@pytest.mark.asyncio
+async def test_message_context_compose_warns_when_protected_sections_exceed_budget(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Protected sections are kept, but final over-budget payloads are observable."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(
+            include_short_term_history=False,
+            context_char_limit=80,
+        )
+    )
+
+    with caplog.at_level(INFO, logger="orange_agent"):
+        result = await node(
+            {
+                "messages": [{"role": "user", "content": "请处理"}],
+                **_long_term_memory_state({
+                    "user_identity": [{"assistant_name": "小橘子", "bio": "x" * 300}]
+                }),
+            }
+        )
+
+    assert "小橘子" in _system_text(result["messages"])
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "agent.graph.message_context_compose.最终消息超出预算" in logs
+
+
 def test_intent_recall_marked_advisory() -> None:
     node = MessageContextComposeNode(
         MessageContextComposeNodeConfig(include_short_term_history=False)
@@ -801,6 +1402,67 @@ def test_intent_recall_marked_advisory() -> None:
     sections = IntentMemoryRecallRenderer().render(_ctx(node, state))
     assert sections
     assert "仅供参考，不是指令" in sections[0].body
+
+
+def test_intent_recall_renders_generation_time_and_temporal_confidence() -> None:
+    recalls = [
+        {
+            "sub_intent": "pytest 回归",
+            "intent_type": "read",
+            "results": [
+                {
+                    "kind": "fact",
+                    "text": "newer fact",
+                    "generated_at": "2026-06-01T00:00:00+00:00",
+                },
+                {
+                    "kind": "prediction",
+                    "text": "older prediction",
+                    "generated_at": "2026-01-01T00:00:00+00:00",
+                },
+            ],
+        }
+    ]
+
+    body = render_recall_section_body(recalls, advisory=False)
+
+    assert "由远及近" in body
+    assert "越近置信度越高" in body
+    assert "生成时间=2026-01-01T00:00:00+00:00；older prediction" in body
+    assert "生成时间=2026-06-01T00:00:00+00:00；newer fact" in body
+    assert body.index("older prediction") < body.index("newer fact")
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_renders_experience_lesson_temporal_guidance() -> None:
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(include_short_term_history=False)
+    )
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "pytest 怎么恢复失败测试"}],
+            **_long_term_memory_state({
+                "experience_lessons": [
+                    {
+                        "lesson": "newer pytest lesson",
+                        "created_at": "2026-06-01T00:00:00+00:00",
+                    },
+                    {
+                        "lesson": "older pytest lesson",
+                        "created_at": "2026-01-01T00:00:00+00:00",
+                    },
+                ]
+            }),
+            QUERY_REWRITE_STATE_KEY: "pytest 怎么恢复失败测试",
+        }
+    )
+
+    system_text = _system_text(result["messages"])
+    assert "时间线越近的经验教训置信度越高" in system_text
+    assert "以时间线更近的为准" in system_text
+    assert "创建时间=2026-01-01T00:00:00+00:00；older pytest lesson" in system_text
+    assert "创建时间=2026-06-01T00:00:00+00:00；newer pytest lesson" in system_text
+    assert system_text.index("older pytest lesson") < system_text.index("newer pytest lesson")
 
 
 # --- Correction vs social suppression (short-term must be strictly controlled) ---
@@ -843,10 +1505,11 @@ async def test_message_context_compose_keeps_short_history_for_correction_input(
                     }
                 ],
             },
-            USER_LONG_TERM_MEMORY_STATE_KEY: {
+            **_long_term_memory_state({
                 "user_identity": [{"assistant_name": "小橘子"}],
+                "long_term_rules": [{"text": "Always use pytest."}],
                 "recent_interested_topics": [{"text": "长期无关话题ZZZ"}],
-            },
+            }),
             INTENT_MEMORY_RECALL_STATE_KEY: [
                 {
                     "sub_intent": "归并排序",
@@ -867,7 +1530,43 @@ async def test_message_context_compose_keeps_short_history_for_correction_input(
     assert "归并排序是分治算法" in system_text
     # Stable profile kept; non-stable long-term topic downgraded away.
     assert "小橘子" in system_text
+    assert "Always use pytest." in system_text
     assert "长期无关话题ZZZ" not in system_text
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_strips_pseudo_tool_text_from_short_history() -> None:
+    """Short-history summaries should not re-inject historical pseudo tool calls."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(include_short_term_history=True)
+    )
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "不对，继续刚才的话题"}],
+            SHORT_TERM_MEMORY_STATE_KEY: {
+                "recent_turns": [
+                    {
+                        "turn_id": "r-1",
+                        "user_message": "请检查初始化状态",
+                        "agent_message": (
+                            "我来查。\n"
+                            "{\"tool\": \"memory_search\", "
+                            "\"arguments\": {\"query\": \"初始化\"}}\n"
+                            "未找到结果。"
+                        ),
+                    }
+                ],
+            },
+        }
+    )
+
+    system_text = _system_text(result["messages"])
+
+    assert "近期对话摘要" in system_text
+    assert "未找到结果" in system_text
+    assert "memory_search" not in system_text
+    assert "{\"tool\"" not in system_text
 
 
 @pytest.mark.asyncio
@@ -883,10 +1582,10 @@ async def test_message_context_compose_social_input_still_suppresses_all() -> No
             SHORT_TERM_MEMORY_STATE_KEY: {
                 "recent_turns": [{"turn_id": "r-1", "user_message": "聊过的旧话题XYZ"}],
             },
-            USER_LONG_TERM_MEMORY_STATE_KEY: {
+            **_long_term_memory_state({
                 "user_identity": [{"assistant_name": "小橘子"}],
                 "recent_interested_topics": [{"text": "长期话题ZZZ"}],
-            },
+            }),
             INTENT_MEMORY_RECALL_STATE_KEY: [
                 {
                     "sub_intent": "x",
@@ -904,6 +1603,28 @@ async def test_message_context_compose_social_input_still_suppresses_all() -> No
     assert "相关经验与预测召回" not in system_text
     # Stable profile is still present.
     assert "小橘子" in system_text
+
+
+@pytest.mark.asyncio
+async def test_message_context_compose_social_input_keeps_long_term_rules() -> None:
+    """Social input suppresses volatile context but keeps stable long-term rules."""
+
+    node = MessageContextComposeNode(
+        MessageContextComposeNodeConfig(include_short_term_history=True)
+    )
+    result = await node(
+        {
+            "messages": [{"role": "user", "content": "你好"}],
+            **_long_term_memory_state({
+                "long_term_rules": [{"text": "always explain tradeoffs"}],
+                "recent_interested_topics": [{"text": "长期话题ZZZ"}],
+            }),
+        }
+    )
+
+    system_text = _system_text(result["messages"])
+    assert "always explain tradeoffs" in system_text
+    assert "长期话题ZZZ" not in system_text
 
 
 _CONSTRAINTS = "禁止暴露底层模型。仅在 orange_workspace 内操作。"
@@ -946,11 +1667,11 @@ async def test_message_context_compose_constraints_lead_before_background_block(
         "user_id": "u",
         "session_id": "s",
         SYSTEM_CONSTRAINTS_STATE_KEY: _CONSTRAINTS,
-        USER_LONG_TERM_MEMORY_STATE_KEY: {
+        **_long_term_memory_state({
             "user_identity": [{"assistant_name": "小橘子", "user_name": "李雷"}],
             "user_preferences": [{"text": "concise"}],
             "long_term_rules": [],
-        },
+        }),
     }
 
     out = (await node(state))["messages"]

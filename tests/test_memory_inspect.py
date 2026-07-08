@@ -95,6 +95,14 @@ class FakeMemoryStore:
                     }
                 )
             },
+            "/memories/long_term_rules.json": {
+                "content": json.dumps(
+                    {
+                        "updated_at": "2026-01-02T00:00:00+00:00",
+                        "entries": [{"text": "Always use pytest."}],
+                    }
+                )
+            },
         }
         self._compressed_collection = FakeCollection(
             [
@@ -199,6 +207,16 @@ class FakeVectorStore:
         if self.fail:
             raise RuntimeError("milvus failed")
         return self.rows[: kwargs["top_k"]]
+
+
+class FakeMilvusClient:
+    def __init__(self, rows: list[dict[str, object]]) -> None:
+        self.rows = rows
+        self.query_calls = []
+
+    def query(self, **kwargs):  # noqa: ANN003, ANN201
+        self.query_calls.append(kwargs)
+        return self.rows
 
 
 def _config(**overrides) -> AgentConfig:  # noqa: ANN003
@@ -306,7 +324,7 @@ async def test_memory_inspect_lists_default_groups_and_hides_collection_names() 
         PREDICTIONS,
         EXPERIENCE_LESSONS,
     ]
-    assert result["total_items"] == 9
+    assert result["total_items"] == 10
     serialized = json.dumps(result, ensure_ascii=False)
     identity_items = result["groups"][0]["items"]
     assert identity_items[0]["fields"]["speaking_style"] == ""
@@ -314,6 +332,10 @@ async def test_memory_inspect_lists_default_groups_and_hides_collection_names() 
     assert "agent_compressed_memory" not in serialized
     assert STORED_IN_LABELS[LONG_TERM_PROFILE] in serialized
     assert STORED_IN_LABELS[FACT_VECTORS] in serialized
+    assert any(
+        item.get("text") == "Always use pytest."
+        for item in result["groups"][0]["items"]
+    )
 
 
 @pytest.mark.asyncio
@@ -342,6 +364,43 @@ async def test_memory_inspect_marks_fact_and_prediction_relationships() -> None:
     assert by_dimension[FACT_VECTORS][0]["document_id"] == "doc-1"
     assert by_dimension[PREDICTIONS][0]["source_fact_document_id"] == "doc-1"
     assert by_dimension[PREDICTIONS][0]["source_fact_vector_id"] == "vector-1"
+
+
+@pytest.mark.asyncio
+async def test_memory_inspect_skips_evicted_prediction_rows() -> None:
+    """Verify inspection filters out inactive prediction vector rows."""
+
+    store = FakeMemoryStore()
+    embeddings = FakeEmbeddings(3)
+    prediction_vector_store = FakeVectorStore(
+        [
+            {
+                "id": "prediction-1",
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "prediction": "User may ask for pytest tests.",
+                "rationale": "They chose pytest.",
+                "source_fact_document_id": "doc-1",
+                "source_fact_vector_id": "vector-1",
+                "source_fact_topic": "testing",
+                "source_fact_summary": "User chose pytest.",
+                "generated_at": "2026-01-08T00:00:00+00:00",
+                "status": "evicted",
+            }
+        ]
+    )
+
+    raw = await _tool(
+        store,
+        embeddings=embeddings,
+        prediction_vector_store=prediction_vector_store,
+    ).inspect(
+        dimensions=[PREDICTIONS],
+        runtime={"configurable": {"user_id": "user-1", "session_id": "session-1"}},
+    )
+    result = json.loads(raw)
+
+    assert result["groups"][0]["items"] == []
 
 
 @pytest.mark.asyncio
@@ -378,7 +437,7 @@ async def test_memory_inspect_storage_failure_keeps_other_groups() -> None:
 
     assert [group["dimension"] for group in result["groups"]] == [LONG_TERM_PROFILE]
     assert "recent_profile_failed" in result["warnings"]
-    assert result["total_items"] == 3
+    assert result["total_items"] == 4
 
 
 def test_memory_inspect_tool_exposes_expected_name_and_args() -> None:

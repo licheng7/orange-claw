@@ -1,0 +1,12 @@
+本次变更修复 Gateway 附件消息写入 Mongo 时重复持久化完整 base64 内容的问题。
+
+变更内容：
+- 新增附件持久化摘要逻辑，仅保留 filename、mime_type、size_bytes，不包含 content_base64。
+- CanonicalInboundMessage 转 ConversationMessage 时，metadata.attachments 改为轻量摘要。
+- metadata.agent_payload.attachments 继续保留完整附件内容，用于 Agent 当前执行和异常恢复。
+- MongoConversationStore 写入消息前增加防御性处理，避免 metadata.attachments 意外携带 content_base64 导致 Mongo 文档膨胀。
+- 补充 WebSocket、LangChain Web 和 Mongo conversation store 回归测试，验证附件能力不受影响且 Mongo 中不再重复保存完整附件。
+
+预期效果：
+- 保留附件执行能力。
+- 降低单条消息文档大小，避免同一附件被写入两份后触发 Mongo BSON 16MB 限制。

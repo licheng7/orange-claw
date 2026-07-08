@@ -14,6 +14,7 @@ from orange_agent.graph.clarification import (
     normalize_clarification_request,
 )
 from orange_agent.prompts.graph_nodes import render_memory_route_gate_system_prompt
+from orange_agent.workspace import is_explicit_workspace_write_request
 
 logger = logging.getLogger("orange_agent")
 
@@ -82,6 +83,29 @@ _SOCIAL_INPUTS = {
     "是的",
     "对",
 }
+_SOCIAL_MARKERS = (
+    "你好",
+    "您好",
+    "嗨",
+    "hello",
+    "hi",
+    "hey",
+    "谢谢",
+    "感谢",
+    "多谢",
+    "辛苦了",
+    "夸",
+    "厉害",
+    "棒",
+    "不错",
+    "太好了",
+    "好耶",
+    "哈哈",
+    "hhh",
+    "emmm",
+    "啊",
+    "吧",
+)
 _SELF_CONTAINED_MARKERS = (
     "翻译",
     "计算",
@@ -100,6 +124,42 @@ _SCHEDULER_MARKERS = (
     "明天",
     "今晚",
     "下周",
+)
+_IDENTITY_MARKERS = (
+    "你叫什么名字",
+    "你是谁",
+    "你以后就叫",
+    "你就叫",
+    "你不是叫",
+    "你的名字",
+)
+_USER_ADDRESS_MARKERS = (
+    "你该叫我什么",
+    "你应该叫我什么",
+    "你要叫我什么",
+    "怎么称呼我",
+    "该怎么称呼我",
+    "应该怎么称呼我",
+    "你叫我什么",
+    "我的称呼",
+    "我的名字",
+    "我的昵称",
+    "我叫什么",
+    "我是谁",
+)
+_TASK_MARKERS = (
+    "帮我",
+    "请帮",
+    "分析",
+    "处理",
+    "翻译",
+    "总结",
+    "写",
+    "生成",
+    "计算",
+    "解释",
+    "看看",
+    "帮忙",
 )
 
 
@@ -135,7 +195,11 @@ class MemoryRouteGateNode:
             )
             return self._fallback_route(user_input)
         try:
-            model_route = self._normalize_model_route(await self._classify_with_model(user_input))
+            model_route = self._normalize_model_route(
+                state,
+                await self._classify_with_model(user_input),
+                user_input,
+            )
         except Exception:  # noqa: BLE001
             logger.warning(
                 "agent.graph.memory_route_gate.failed address=%s model=%s",
@@ -164,7 +228,7 @@ class MemoryRouteGateNode:
         if deterministic is not None:
             mode, reason, confidence = deterministic
             return self._state_update(mode, f"fallback_{reason}", confidence)
-        return self._state_update("full_recall", "fallback_default_full_recall", 0.0)
+        return self._state_update("fast_path", "fallback_default_fast_path", 0.0)
 
     def _deterministic_route(
         self,
@@ -175,19 +239,43 @@ class MemoryRouteGateNode:
         compact = re.sub(r"\s+", "", user_input.strip().lower())
         if not compact:
             return ("fast_path", "empty_input", 1.0)
+        if is_explicit_workspace_write_request(user_input):
+            return ("fast_path", "orange_workspace_write_request", 0.95)
+        if self._is_identity_reference_input(compact):
+            return ("full_recall", "identity_reference", 0.95)
         if compact in _REWRITE_ONLY_INPUTS or (
             len(compact) <= 24 and any(marker in compact for marker in _REWRITE_ONLY_MARKERS)
         ):
             return ("rewrite_only", "reference_marker", 0.9)
         if any(marker in compact for marker in _FULL_RECALL_MARKERS):
             return ("full_recall", "history_marker", 0.95)
-        if compact in _SOCIAL_INPUTS:
+        if self._is_social_or_chitchat_input(compact):
             return ("fast_path", "social_short_input", 0.95)
         if self._is_self_contained_fast_path(compact):
             return ("fast_path", "self_contained_simple_request", 0.75)
         if self._is_scheduler_fast_path(compact):
             return ("fast_path", "scheduler_without_history", 0.75)
-        return None
+        return ("fast_path", "default_fast_path", 0.0)
+
+    def _is_identity_reference_input(self, compact_input: str) -> bool:
+        """Return whether the turn is about assistant identity or user address."""
+
+        return any(marker in compact_input for marker in _IDENTITY_MARKERS) or any(
+            marker in compact_input for marker in _USER_ADDRESS_MARKERS
+        )
+
+    def _is_social_or_chitchat_input(self, compact_input: str) -> bool:
+        """Return whether the turn is a greeting, praise, or lightweight chat."""
+
+        if compact_input in _SOCIAL_INPUTS:
+            return True
+        if len(compact_input) > 32:
+            return False
+        if any(marker in compact_input for marker in _TASK_MARKERS):
+            return False
+        if any(marker in compact_input for marker in _SOCIAL_MARKERS):
+            return True
+        return compact_input.endswith(("呢", "呀", "啊", "吧"))
 
     def _is_self_contained_fast_path(self, compact_input: str) -> bool:
         """Return whether a simple request can skip rewrite, split, and recall."""
@@ -226,7 +314,7 @@ class MemoryRouteGateNode:
             streaming=False,
             use_responses_api=False,
             timeout=self._config.model_timeout_seconds,
-            max_retries=0,
+            max_retries=self._config.model_max_retries,
         )
         return self._model
 
@@ -237,13 +325,19 @@ class MemoryRouteGateNode:
             return user_input
         return user_input[: self._config.context_window]
 
-    def _normalize_model_route(self, content: str) -> dict[str, dict[str, Any]] | None:
+    def _normalize_model_route(
+        self,
+        state: dict[str, Any],
+        content: str,
+        user_input: str,
+    ) -> dict[str, dict[str, Any]] | None:
         """Parse and validate model JSON, returning None when fallback should decide.
 
-        A valid non-clarify mode whose confidence is below ``min_route_confidence`` is
-        upgraded to ``clarify`` (when ``clarify_on_low_confidence`` is enabled) so an
-        uncertain route asks the user instead of silently committing to a guess.
-        """
+        A valid non-clarify mode whose confidence is below ``min_route_confidence`` can
+        be downgraded to ``fast_path`` when ``low_confidence_fast_path`` is enabled. Low
+        route confidence only means the classifier is unsure about memory flow, not that
+        the user's request is ambiguous enough to interrupt.
+    """
 
         try:
             parsed = json.loads(self._extract_json_payload(content))
@@ -256,7 +350,39 @@ class MemoryRouteGateNode:
             return None
         reason = str(parsed.get("reason", "model_classified")).strip() or "model_classified"
         confidence = self._normalized_confidence(parsed.get("confidence"))
+        guarded_route = self._route_guard_for_input(user_input)
+        if guarded_route is not None:
+            guarded_mode, guarded_reason = guarded_route
+            if guarded_mode == "full_recall" and mode in {"fast_path", "rewrite_only", "clarify"}:
+                return self._state_update(guarded_mode, guarded_reason, confidence)
+            if guarded_mode == "rewrite_only" and mode in {"fast_path", "clarify"}:
+                return self._state_update(guarded_mode, guarded_reason, confidence)
+            if guarded_mode == "fast_path" and mode == "clarify":
+                return self._state_update(guarded_mode, guarded_reason, confidence)
         if mode == "clarify":
+            if self._has_attachment_context(state):
+                logger.info(
+                    (
+                        "agent.graph.memory_route_gate.attachment_clarify_suppressed "
+                        "trace_id=%s session_id=%s user_id=%s reason=%s attachment_present=%s"
+                    ),
+                    state.get("trace_id", ""),
+                    state.get("session_id", ""),
+                    state.get("user_id", ""),
+                    reason,
+                    True,
+                )
+                return self._state_update(
+                    "fast_path",
+                    "attachment_present_clarify_guard",
+                    confidence,
+                )
+            if self._is_social_or_chitchat_input(user_input):
+                return self._state_update("fast_path", "social_short_input", confidence)
+            if self._is_self_contained_fast_path(re.sub(r"\s+", "", user_input.strip().lower())):
+                return self._state_update("fast_path", "self_contained_simple_request", confidence)
+            if self._is_scheduler_fast_path(re.sub(r"\s+", "", user_input.strip().lower())):
+                return self._state_update("fast_path", "scheduler_without_history", confidence)
             return self._state_update(
                 mode,
                 reason,
@@ -264,18 +390,24 @@ class MemoryRouteGateNode:
                 question=parsed.get("question"),
                 options=parsed.get("options"),
             )
-        if self._should_clarify_low_confidence(mode, confidence):
+        if self._should_use_low_confidence_fast_path(mode, confidence):
             return self._state_update(
-                "clarify",
-                f"low_confidence_{mode}",
+                "fast_path",
+                f"low_confidence_fast_path_from_{mode}",
                 confidence,
             )
         return self._state_update(mode, reason, confidence)
 
-    def _should_clarify_low_confidence(self, mode: str, confidence: float) -> bool:
-        """Return whether a confident-enough mode should be downgraded to clarify."""
+    def _has_attachment_context(self, state: dict[str, Any]) -> bool:
+        """Return whether the current turn carries non-empty attachment context."""
 
-        if not self._config.clarify_on_low_confidence:
+        attachment_context = state.get("attachment_context")
+        return isinstance(attachment_context, dict) and bool(attachment_context)
+
+    def _should_use_low_confidence_fast_path(self, mode: str, confidence: float) -> bool:
+        """Return whether low-confidence model routing should take the fast path."""
+
+        if not self._config.low_confidence_fast_path:
             return False
         return confidence < self._config.min_route_confidence
 
@@ -300,6 +432,30 @@ class MemoryRouteGateNode:
         except (TypeError, ValueError):
             return 0.0
         return min(1.0, max(0.0, confidence))
+
+    def _route_guard_for_input(self, user_input: str) -> tuple[MemoryRouteMode, str] | None:
+        """Return a deterministic guard route for the current user input, if any."""
+
+        compact = re.sub(r"\s+", "", user_input.strip().lower())
+        if not compact:
+            return None
+        if is_explicit_workspace_write_request(user_input):
+            return ("fast_path", "orange_workspace_write_request_guard")
+        if self._is_identity_reference_input(compact):
+            return ("full_recall", "identity_reference_guard")
+        if compact in _REWRITE_ONLY_INPUTS or (
+            len(compact) <= 24 and any(marker in compact for marker in _REWRITE_ONLY_MARKERS)
+        ):
+            return ("rewrite_only", "reference_marker_guard")
+        if any(marker in compact for marker in _FULL_RECALL_MARKERS):
+            return ("full_recall", "history_marker_guard")
+        if self._is_social_or_chitchat_input(compact):
+            return ("fast_path", "social_short_input")
+        if self._is_self_contained_fast_path(compact):
+            return ("fast_path", "self_contained_simple_request")
+        if self._is_scheduler_fast_path(compact):
+            return ("fast_path", "scheduler_without_history")
+        return None
 
     def _state_update(
         self,

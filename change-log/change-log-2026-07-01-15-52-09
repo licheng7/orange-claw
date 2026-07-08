@@ -1,0 +1,2 @@
+1. 补充长期记忆 source_turn_id 幂等校验确认，覆盖列表条目内 source_turn_ids 已存在时跳过重复 post-turn 写入。
+2. 清理 Kafka post-turn 测试中的未使用导入，保证本次相关文件通过 Ruff 检查。

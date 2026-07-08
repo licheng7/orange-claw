@@ -21,15 +21,39 @@ class WebUiChannelConfig(BaseModel):
         default=True,
         description="Whether the bundled Web UI startup command is enabled by default.",
     )
-    host: str = Field(default="127.0.0.1", min_length=1)
-    port: int = Field(default=3000, ge=1, le=65535)
+    host: str = Field(
+        default="127.0.0.1",
+        min_length=1,
+        description="Interface that the Python static-file server binds.",
+    )
+    port: int = Field(
+        default=3000,
+        ge=1,
+        le=65535,
+        description="Port that the Python static-file server binds.",
+    )
     gateway_url: AnyHttpUrl = Field(
         default="http://127.0.0.1:8080",
-        description="Base URL for the Orange Gateway channel endpoints.",
+        description="Base URL used by the browser to derive Gateway /v1/ws and HTTP routes.",
     )
-    default_tenant_id: str = Field(default="default", min_length=1)
-    default_user_id: str = Field(default="default", min_length=1)
-    default_session_id: str = Field(default="default", min_length=1)
+    default_tenant_id: str = Field(
+        default="default",
+        min_length=1,
+        description=(
+            "Legacy browser tenant fallback retained for config compatibility; the /v1/ws "
+            "flow keys conversations by source, user_id, and session_id."
+        ),
+    )
+    default_user_id: str = Field(
+        default="default",
+        min_length=1,
+        description="Fallback browser user ID when device ID generation is disabled.",
+    )
+    default_session_id: str = Field(
+        default="default",
+        min_length=1,
+        description="Initial browser session ID before Gateway session synchronization.",
+    )
     auto_generate_user_id: bool = Field(
         default=True,
         description=(
@@ -37,7 +61,11 @@ class WebUiChannelConfig(BaseModel):
             "localStorage instead of using default_user_id. When false, default_user_id is used."
         ),
     )
-    page_title: str = Field(default="Orange Claw Web UI", min_length=1)
+    page_title: str = Field(
+        default="Orange Claw Web UI",
+        min_length=1,
+        description="Browser page title for the bundled React Web UI.",
+    )
 
     @field_validator(
         "host",

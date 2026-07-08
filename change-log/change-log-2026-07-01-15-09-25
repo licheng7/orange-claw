@@ -1,0 +1,8 @@
+本次变更：
+
+1. 新增 memory-only 请求识别，覆盖“以后你叫...”“以后叫我...”“记住我喜欢...”等称呼和偏好类请求。
+2. 对 memory-only 请求在服务流中直接返回短确认，避免进入 DeepAgents 生成伪配置或伪记忆文件。
+3. 新增 DeepAgents 工具运行时守卫，memory-only 轮次中拦截 write_file、edit_file、write_document、edit_document 和 write_todos。
+4. 强化长期记忆写入：LLM 抽取失败时使用规则兜底写入交互偏好，并通过 source_turn_id 做幂等。
+5. 调整长期记忆提示词，明确助手昵称、用户称呼和交互风格不写入 user_identity。
+6. 补充单元测试，覆盖 memory routing、长期记忆规则兜底、工具守卫和 memory-only 短确认流程。

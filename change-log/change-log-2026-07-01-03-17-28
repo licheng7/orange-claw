@@ -1,0 +1,3 @@
+将 channel egress worker 的 Kafka metadata 失败继续下沉为降级告警，避免把节点 1001 的连接错误向上抛出。
+
+新增 metadata 失败只记录普通 warning 的回归测试，并继续统一 channel egress 测试中的默认 GatewayConfig 构造。

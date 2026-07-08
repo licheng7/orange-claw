@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,13 +32,26 @@ class ChatAttachment(BaseModel):
     filename: str = Field(min_length=1)
     mime_type: str = Field(min_length=1)
     size_bytes: int = Field(ge=0, le=MAX_ATTACHMENT_BYTES)
-    content_base64: str = Field(min_length=1)
+    content_base64: str | None = Field(default=None, min_length=1)
+    temporary_relative_path: str | None = Field(default=None, min_length=1)
 
-    @field_validator("filename", "mime_type", "content_base64")
+    @field_validator("filename", "mime_type")
     @classmethod
     def _validate_non_blank(cls, value: str) -> str:
         """Strip required text fields and reject blank attachment metadata."""
 
+        value = value.strip()
+        if not value:
+            raise ValueError("Value must not be empty.")
+        return value
+
+    @field_validator("content_base64", "temporary_relative_path")
+    @classmethod
+    def _validate_optional_non_blank(cls, value: str | None) -> str | None:
+        """Strip optional attachment transport fields and reject blank supplied values."""
+
+        if value is None:
+            return None
         value = value.strip()
         if not value:
             raise ValueError("Value must not be empty.")
@@ -54,7 +68,19 @@ class ChatAttachment(BaseModel):
 
     @model_validator(mode="after")
     def _validate_content(self) -> ChatAttachment:
-        """Ensure base64 content decodes and matches the declared byte size."""
+        """Require either raw upload content or an existing workspace path reference."""
+
+        extension = Path(self.filename).suffix.lower()
+        if extension not in SUPPORTED_EXTENSIONS:
+            raise ValueError("Attachment file extension is not supported.")
+        expected_mime = SUPPORTED_EXTENSIONS[extension]
+        if self.mime_type != expected_mime:
+            raise ValueError("Attachment MIME type does not match file extension.")
+        if self.temporary_relative_path is not None:
+            self._validate_relative_path(self.temporary_relative_path)
+            return self
+        if self.content_base64 is None:
+            raise ValueError("Attachment content or temporary path is required.")
 
         try:
             decoded = base64.b64decode(self.content_base64, validate=True)
@@ -62,18 +88,21 @@ class ChatAttachment(BaseModel):
             raise ValueError("Attachment content must be valid base64.") from exc
         if len(decoded) != self.size_bytes:
             raise ValueError("Attachment size does not match decoded content.")
-        extension = Path(self.filename).suffix.lower()
-        if extension not in SUPPORTED_EXTENSIONS:
-            raise ValueError("Attachment file extension is not supported.")
-        expected_mime = SUPPORTED_EXTENSIONS[extension]
-        if self.mime_type != expected_mime:
-            raise ValueError("Attachment MIME type does not match file extension.")
         return self
 
     def decoded_bytes(self) -> bytes:
         """Return decoded attachment bytes after model validation has succeeded."""
 
+        if self.content_base64 is None:
+            raise AttachmentProcessingError("附件缺少可解码内容。")
         return base64.b64decode(self.content_base64, validate=True)
+
+    def _validate_relative_path(self, value: str) -> None:
+        """Reject absolute or traversal paths before workspace resolution."""
+
+        path = Path(value)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("Attachment temporary path is invalid.")
 
 
 @dataclass(frozen=True)
@@ -97,11 +126,11 @@ class AttachmentProcessor:
         self._workspace_dir = workspace_dir
 
     def store(self, attachment: ChatAttachment, user_id: str) -> StoredAttachment:
-        """Decode and write an attachment into ``<workspace>/<user_id>/upload``."""
+        """Decode and write an attachment into a unique per-upload workspace path."""
 
         safe_user_id = self._safe_path_part(user_id, fallback="default")
         safe_filename = self._safe_filename(attachment.filename)
-        upload_dir = self._workspace_dir / safe_user_id / "upload"
+        upload_dir = self._workspace_dir / safe_user_id / "upload" / uuid.uuid4().hex
         upload_dir.mkdir(parents=True, exist_ok=True)
         destination = (upload_dir / safe_filename).resolve()
         root = upload_dir.resolve()
@@ -153,6 +182,18 @@ class AttachmentContextBuilder:
             "temporary_relative_path": stored.relative_path,
         }
 
+    def build_from_reference(self, attachment: ChatAttachment) -> dict[str, Any]:
+        """Return graph metadata for an attachment already stored in workspace upload."""
+
+        if attachment.temporary_relative_path is None:
+            raise AttachmentProcessingError("附件缺少临时路径。")
+        return {
+            "filename": attachment.filename,
+            "mime_type": attachment.mime_type,
+            "size_bytes": attachment.size_bytes,
+            "temporary_relative_path": attachment.temporary_relative_path,
+        }
+
 
 async def prepare_attachment_context(
     *,
@@ -166,6 +207,8 @@ async def prepare_attachment_context(
         return None
     if len(attachments) > 1:
         raise AttachmentProcessingError("一次只能处理 1 个附件。")
+    if attachments[0].temporary_relative_path is not None:
+        return AttachmentContextBuilder().build_from_reference(attachments[0])
     # OC_ATTACHMENT_UPLOAD: Keep attachment bytes in upload storage only; never log content.
     stored = AttachmentProcessor(config.sandbox.workspace_dir).store(attachments[0], user_id)
     return AttachmentContextBuilder().build(stored=stored)

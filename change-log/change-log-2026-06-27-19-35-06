@@ -1,0 +1,47 @@
+# 变更记录 2026-06-27-19-35-06
+
+## 背景
+
+门控节点 mode 策略 review 的剩余三项，一次性实现并相互打通：
+
+- **#3 确定性护栏泛化**：原先那套高精度标记规则（identity / history / reference）只在「模型未配置或异常」的兜底路径生效；模型正常工作时被全部丢弃，导致模型把明显依赖历史/指代/身份的回合误判为 fast_path/rewrite_only 时无人纠正（仅 identity 有单独补丁）。
+- **#4 分类器失败的兜底过重**：无规则命中时默认 `full_recall`（含 ~40s 的 intent_recall）。分类器 ReadTimeout 很常见，等于「省时间的分类器一失败反而最慢」。
+- **#5 identity 护栏不覆盖 rewrite_only**：身份问句被判 rewrite_only 时只加载短期、不加载长期，跨会话身份（user_identity）会丢。
+
+## 设计要点
+
+把零散的 identity 补丁升级为统一的 `_apply_deterministic_guards`，**复用 `_deterministic_route` 作为唯一的标记真值来源**，按强度只上调不下调：
+
+- 强度序 `_MODE_STRENGTH = {fast_path:0, rewrite_only:1, full_recall:2}`（clarify 不入序，护栏永不触碰）。
+- 护栏仅作用于模型给出的 `fast_path`/`rewrite_only`；`full_recall`/`clarify` 一律不动。
+- 取 `_deterministic_route(input)` 的建议 mode，仅当其强度 **严格大于** 模型 mode 时上调，reason 记为 `{det_reason}_guard`。
+- 由此 #3、#5 一并解决：identity/history → full_recall 可同时上调 fast_path **和** rewrite_only；reference → rewrite_only 上调 fast_path。
+
+为保证护栏与兜底完全一致、并修掉一个次序坑（"继续刚才那个" 同时含 reference 标记与 history 标记 "刚才"），把 `_deterministic_route` 的判定次序调整为 **identity → reference → history → social → self_contained → scheduler**（identity 提到最前，最具体最重要）。这样纯指代「继续刚才那个」稳定落 rewrite_only，而非被 "刚才" 误升 full_recall。
+
+## 改动明细
+
+### `orange-agent/src/orange_agent/graph/nodes/memory_route_gate/memory_route_gate_node.py`
+- 新增 `_MODE_STRENGTH` 常量。
+- `_apply_identity_guard` → `_apply_deterministic_guards`：改为复用 `_deterministic_route` + 强度比较，上调 fast_path/rewrite_only；`__call__` 调用点与 docstring 同步更新。
+- 新增 `_has_reference_marker`（抽出指代判定，护栏与 `_deterministic_route` 共用，DRY）。
+- `_deterministic_route`：identity 提前到最前；reference 判定改用 `_has_reference_marker`。
+- `_fallback_route`：无规则命中的默认从 `full_recall`（`fallback_default_full_recall`）改为 `fast_path`（`fallback_default_fast_path`），并加 docstring 说明理由（fast_path 仍加载短期记忆，护栏仍会上调有标记的回合，故只影响真正无信号的输入）。
+
+### 测试 `tests/test_memory_route_gate_node.py`
+- `..._defaults_to_full_recall` → `..._defaults_to_fast_path`：分类器失败且无关键词 → fast_path / `fallback_default_fast_path`。
+- 参数化 `..._model_route_overrides_keyword_fallback`：把会触发护栏的用例「总结之前的经验教训(fast_path)」换成无标记的「今天天气怎么样？(fast_path)」，并补 docstring 说明「无护栏命中时模型决定被采纳」。
+- 新增护栏回归：identity 上调 model rewrite_only → full_recall（`identity_reference_guard`）；history 上调 model fast_path → full_recall（`history_marker_guard`）；reference 上调 model fast_path → rewrite_only（`reference_marker_guard`）；以及「无标记的 fast_path 不被上调」。
+- 既有 identity 护栏断言的 reason 由 `identity_guard_full_recall` 更新为 `identity_reference_guard`。
+
+## 验证
+- `pytest tests/test_memory_route_gate_node.py tests/test_graph_config.py tests/test_route_execution_nodes.py tests/test_memory_routing.py tests/test_prompts.py`：101 项通过；streaming 的 fast_path/identity 子集通过。
+- `ruff check` 通过；全仓已无 `_apply_identity_guard` / `fallback_default_full_recall` / 旧护栏 reason 残留。
+
+## 行为变化小结
+- 模型把含历史/指代/身份标记的回合下调到 fast_path/rewrite_only 时，护栏据高精度标记上调（仅升不降）；无标记回合仍完全听模型。
+- 分类器失败 + 无标记 → fast_path（含短期记忆），不再每次吃 ~40s full_recall。
+- 身份问句无论被判 fast_path 还是 rewrite_only，都会上调到 full_recall（覆盖跨会话身份）。
+
+## 备注
+review 四项（含已先行实现的 fast_path 加载短期、低置信→fast_path）至此全部落地。

@@ -128,6 +128,29 @@ class ConversationOrchestrator:
             reason=f"unsupported_event:{event.event_type}",
         )
 
+    def reconcile_terminal_active(
+        self,
+        snapshot: ConversationSnapshot,
+        message_id: str,
+    ) -> OrchestrationResult:
+        """Clear a stale active slot whose message is already terminal.
+
+        Recovery uses this when persisted state still says ``running`` even though
+        the active message has already completed, failed, or been canceled. The
+        method does not change the terminal message state; it only releases the
+        active slot, removes stale pending copies, and dispatches the next queued
+        message so later user input is not stranded.
+        """
+
+        if snapshot.active_message_id != message_id:
+            return OrchestrationResult(
+                action=ACTION_REJECTED,
+                conversation_key=snapshot.conversation_key,
+                message_id=message_id,
+                reason="active_message_mismatch",
+            )
+        return self._complete_active_message(snapshot, message_id)
+
     def _event_matches_active_lease(
         self,
         snapshot: ConversationSnapshot,
@@ -222,11 +245,14 @@ class ConversationOrchestrator:
         snapshot: ConversationSnapshot,
         message: ConversationMessage,
     ) -> OrchestrationResult:
-        """Route one message while the conversation is paused on a user interrupt."""
+        """Route one message while the conversation is paused on a user interrupt.
+
+        Plain user messages are treated as implicit replies to the active interrupt so
+        browser refreshes, reconnects, or clients that lost ``reply_to_interrupt_id``
+        cannot strand the conversation in ``waiting_for_user`` forever.
+        """
 
         interrupt_id = snapshot.active_interrupt_id
-        if message.message_kind != MESSAGE_KIND_INTERRUPT_REPLY:
-            return self._queue_message(snapshot, message)
         if interrupt_id is None:
             self._store.update_message_state(
                 message.message_id,
@@ -239,7 +265,10 @@ class ConversationOrchestrator:
                 message_id=message.message_id,
                 reason="missing_active_interrupt",
             )
-        if message.reply_to_interrupt_id != interrupt_id:
+        reply_to_interrupt_id = message.reply_to_interrupt_id
+        if message.message_kind != MESSAGE_KIND_INTERRUPT_REPLY:
+            reply_to_interrupt_id = interrupt_id
+        elif reply_to_interrupt_id != interrupt_id:
             self._store.update_message_state(
                 message.message_id,
                 MESSAGE_STATE_REJECTED,
@@ -251,7 +280,7 @@ class ConversationOrchestrator:
                 message_id=message.message_id,
                 reason="interrupt_mismatch",
             )
-        interrupt = self._store.get_interrupt(message.conversation_key, interrupt_id)
+        interrupt = self._store.get_interrupt(message.conversation_key, reply_to_interrupt_id)
         if interrupt is None:
             self._store.update_message_state(
                 message.message_id,
@@ -276,19 +305,7 @@ class ConversationOrchestrator:
                 message_id=message.message_id,
                 reason="interrupt_expired",
             )
-        interrupt.status = INTERRUPT_STATUS_RESUMED
-        interrupt.reply_message_id = message.message_id
-        interrupt.updated_at = self._clock()
-        origin_message_id = interrupt.origin_message_id
-        self._store.save_interrupt(interrupt)
-        self._store.clear_interrupt(interrupt.interrupt_id)
-        return self._dispatch_message(
-            snapshot,
-            message,
-            resume_interrupt_id=interrupt.interrupt_id,
-            resume_token=interrupt.resume_token,
-            origin_message_id=origin_message_id,
-        )
+        return self._resume_interrupt(snapshot, message, interrupt)
 
     def _dispatch_message(
         self,
@@ -390,10 +407,72 @@ class ConversationOrchestrator:
             interrupt_kind=interrupt.interrupt_kind,
             waiting_until=event.interrupt_deadline_at,
         )
+        pending_reply = self._pop_pending_interrupt_reply(snapshot, interrupt)
+        if pending_reply is not None:
+            return self._resume_interrupt(
+                snapshot,
+                pending_reply,
+                interrupt,
+            )
         return OrchestrationResult(
             action=ACTION_NONE,
             conversation_key=event.conversation_key,
             message_id=event.message_id,
+        )
+
+    def _pop_pending_interrupt_reply(
+        self,
+        snapshot: ConversationSnapshot,
+        interrupt: InterruptSession,
+    ) -> ConversationMessage | None:
+        """Return the first pending user message that can resume a fresh interrupt.
+
+        Users can submit several messages before the UI receives ``chat.ask``. Treating
+        the oldest already-pending user message as the reply prevents the conversation
+        from waiting forever when no additional input arrives.
+        """
+
+        for pending_id in list(snapshot.pending_message_ids):
+            pending_message = self._store.get_message(pending_id)
+            if pending_message is None:
+                self._remove_pending_message(snapshot.conversation_key, pending_id)
+                continue
+            if (
+                pending_message.message_kind == MESSAGE_KIND_INTERRUPT_REPLY
+                and pending_message.reply_to_interrupt_id != interrupt.interrupt_id
+            ):
+                continue
+            if pending_message.message_kind == MESSAGE_KIND_CANCEL_REQUESTED:
+                continue
+            self._remove_pending_message(snapshot.conversation_key, pending_message.message_id)
+            snapshot.pending_message_ids = [
+                message_id
+                for message_id in snapshot.pending_message_ids
+                if message_id != pending_message.message_id
+            ]
+            return pending_message
+        return None
+
+    def _resume_interrupt(
+        self,
+        snapshot: ConversationSnapshot,
+        message: ConversationMessage,
+        interrupt: InterruptSession,
+    ) -> OrchestrationResult:
+        """Mark one interrupt answered and dispatch its reply message to Agent."""
+
+        interrupt.status = INTERRUPT_STATUS_RESUMED
+        interrupt.reply_message_id = message.message_id
+        interrupt.updated_at = self._clock()
+        origin_message_id = interrupt.origin_message_id
+        self._store.save_interrupt(interrupt)
+        self._store.clear_interrupt(interrupt.interrupt_id)
+        return self._dispatch_message(
+            snapshot,
+            message,
+            resume_interrupt_id=interrupt.interrupt_id,
+            resume_token=interrupt.resume_token,
+            origin_message_id=origin_message_id,
         )
 
     def _complete_active_message(
@@ -403,6 +482,10 @@ class ConversationOrchestrator:
     ) -> OrchestrationResult:
         """Release the active slot after a terminal executor event and dispatch the next message."""
 
+        self._remove_pending_message(snapshot.conversation_key, message_id)
+        snapshot.pending_message_ids = [
+            pending_id for pending_id in snapshot.pending_message_ids if pending_id != message_id
+        ]
         if snapshot.active_message_id == message_id:
             snapshot.active_message_id = None
         snapshot.status = CONVERSATION_STATUS_IDLE
@@ -419,6 +502,14 @@ class ConversationOrchestrator:
         snapshot.version += 1
         self._store.save_snapshot(snapshot)
         return self._dispatch_next(snapshot)
+
+    def _remove_pending_message(self, conversation_key, message_id: str) -> None:  # noqa: ANN001
+        """Remove stale copies of the terminal message from the pending FIFO when supported."""
+
+        remove_pending_message = getattr(self._store, "remove_pending_message", None)
+        if remove_pending_message is None:
+            return
+        remove_pending_message(conversation_key, message_id)
 
     def _complete_origin_if_reply(self, message_id: str, state: str) -> None:
         """Mirror a resumed interrupt reply terminal state onto the original message."""
@@ -441,4 +532,5 @@ class ConversationOrchestrator:
                 action=ACTION_NONE,
                 conversation_key=snapshot.conversation_key,
             )
-        return self._dispatch_message(snapshot, next_message)
+        refreshed_snapshot = self._store.get_snapshot(snapshot.conversation_key)
+        return self._dispatch_message(refreshed_snapshot, next_message)

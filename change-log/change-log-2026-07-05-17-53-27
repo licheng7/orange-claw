@@ -1,0 +1,28 @@
+本次变更更新 README 文档，基于当前最新架构重新组织说明：
+
+1. 重写架构概览：
+   - 明确 Agent、Gateway、Channel、Scheduler Worker、Conversation Worker/Actor、Post-turn Worker 的职责边界。
+   - 更新端到端请求流程，覆盖 Gateway 审计、conversation 编排、Agent SSE、LangGraph、DeepAgents、post-turn 记忆后处理和 session mailbox。
+   - 更新 LangGraph 主链路图，体现 compliance_review、user_resident_memory、memory_route_gate、fast_path/rewrite_only/full_recall、message_context_compose、deepagents 和可选 response_relevance_review。
+
+2. 强化分布式部署说明：
+   - 说明多 Agent、多 Gateway、多 Worker 横向部署方式。
+   - 补充 MongoDB、Redis、Milvus、ZooKeeper、Kafka、共享 workspace 的职责。
+   - 补充幂等与恢复能力，包括 conversation lease、terminal active 清理、active/pending 去重、附件解析缓存和 checkpoint 裁剪。
+
+3. 强化记忆系统说明：
+   - 分层描述系统约束、常驻长期文档、短期记忆、压缩记忆、长期记忆、经验教训、预测记忆和 post-turn jobs。
+   - 说明 memory_route_gate 与 message_context_compose 的路由化上下文注入策略。
+   - 说明 RouteToolPolicyMiddleware 如何减少简单轮次的无意义工具调用。
+
+4. 新增多 session 通信机制说明：
+   - 说明 Gateway session mailbox 的 send/receive/ack、owner TTL、跨 Gateway 投递和 Agent 工具投递能力。
+
+5. 强化 SubAgent 与沙箱说明：
+   - 说明同步 SubAgent、内置 general-purpose、自定义 SubAgent registry、远程 AsyncSubAgent 和 callback topic。
+   - 说明 workspace 隔离、workspace intent、工具可见性收敛、memory-only guard、shell allowlist、安全脚本快速通道、shell audit、runner 限制和生产外层隔离建议。
+
+验证：
+- python -m pytest tests/test_readme_docs.py -q
+
+本次仅更新文档，未修改 Python 代码。

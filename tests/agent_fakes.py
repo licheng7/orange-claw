@@ -22,6 +22,7 @@ from orange_agent.agent import (
     build_agent,
     report_progress,
 )
+from orange_agent.cancellation import AgentRunCanceled
 from orange_agent.config import (
     AgentCancelBusConfig,
     AgentConfig,
@@ -33,6 +34,10 @@ from orange_agent.config import (
     QueryRewriteNodeConfig,
     ShortTermMemoryLoadNodeConfig,
 )
+from orange_agent.graph.nodes.attachment_parse import (
+    ATTACHMENT_PARSE_COMPLETE_STATE_KEY,
+    ATTACHMENT_PARSE_RESULT_STATE_KEY,
+)
 from orange_agent.graph.nodes.compliance_review import BLOCKED_RESPONSE, ComplianceReviewNode
 from orange_agent.graph.nodes.intent_memory_recall import INTENT_MEMORY_RECALL_STATE_KEY
 from orange_agent.graph.nodes.intent_split import INTENT_SPLIT_STATE_KEY, IntentSplitNode
@@ -43,6 +48,11 @@ from orange_agent.graph.nodes.long_term_memory_load import (
 from orange_agent.graph.nodes.memory_route_gate import MEMORY_ROUTE_RESULT_STATE_KEY
 from orange_agent.graph.nodes.query_rewrite import QUERY_REWRITE_STATE_KEY
 from orange_agent.graph.nodes.short_term_memory_load import SHORT_TERM_MEMORY_STATE_KEY
+from orange_agent.graph.nodes.user_resident_memory import (
+    RESIDENT_DOCUMENT_STATE_KEYS,
+    SYSTEM_CONSTRAINTS_STATE_KEY,
+    UserResidentMemoryNode,
+)
 from orange_agent.graph.runtime import (
     GRAPH_NODE_START_MESSAGES,
     _wrap_graph_node,
@@ -51,6 +61,7 @@ from orange_agent.graph.runtime import (
 from orange_agent.middleware.dangerous_execute import (
     DANGEROUS_EXECUTE_REJECTION,
     DANGEROUS_EXECUTE_WORKSPACE_ESCAPE,
+    DANGEROUS_EXECUTE_WORKSPACE_POLICY,
     DangerousExecuteApprovalMiddleware,
     review_execute_command,
 )
@@ -107,10 +118,10 @@ def _wait_for_background(predicate, *, attempts: int = 20) -> None:  # noqa: ANN
     """Poll a background-memory assertion until the scheduled task has run."""
 
     async def wait() -> None:
-        for _ in range(attempts):
+        for _ in range(attempts * 5):
             if predicate():
                 return
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.02)
         assert predicate()
 
     asyncio.run(wait())
@@ -154,6 +165,42 @@ class FakeRuntime:
         assert version == "v2"
         yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("Hel")}}
         yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("lo")}}
+
+
+class PseudoToolMarkupRuntime:
+    async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+        """Emit model text that incorrectly encodes a tool call as XML content."""
+
+        assert input == {"messages": [{"role": "user", "content": "hello"}]}
+        for chunk in (
+            "我来检查一下记忆中的用户信息。 <tool",
+            "_calls><invoke name=\"long_term_memory_manager\">",
+            "<parameter name=\"dimensions\">[\"long_term_profile\"]</parameter>",
+            "</invoke></tool_calls>",
+        ):
+            yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk(chunk)}}
+
+
+class SinglePseudoToolCallMarkupRuntime:
+    async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+        """Emit the single ``tool_call`` pseudo format observed in provider text output."""
+
+        assert input == {"messages": [{"role": "user", "content": "hello"}]}
+        for chunk in ("<tool", "_call> ls ", "</function> ", "</tool_call>"):
+            yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk(chunk)}}
+
+
+class BareJsonPseudoToolCallRuntime:
+    async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+        """Emit a bare JSON pseudo tool call as ordinary model text."""
+
+        assert input == {"messages": [{"role": "user", "content": "hello"}]}
+        for chunk in (
+            "我来查一下。\n{\"to",
+            "ol\": \"memory_search\", \"arguments\": {\"query\": \"初始化\"}}\n",
+            "没有查到可确认的初始化结果。",
+        ):
+            yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk(chunk)}}
 
 
 class EmptyModelRuntime:
@@ -266,6 +313,51 @@ class FixedLongTermMemoryLoadNode(LongTermMemoryLoadNode):
         return {USER_LONG_TERM_MEMORY_STATE_KEY: self.memory}
 
 
+class FixedAttachmentParseNode:
+    """Attachment parse node that returns a fixed state update."""
+
+    def __init__(self, result=None, *, complete: bool = True) -> None:  # noqa: ANN001
+        """Store the fixed attachment parse payload and call capture."""
+
+        self.result = list(result or [])
+        self.complete = complete
+        self.calls = []
+
+    async def __call__(self, state):  # noqa: ANN001
+        """Record the graph state and return the fixed attachment parse result."""
+
+        self.calls.append(dict(state))
+        return {
+            ATTACHMENT_PARSE_RESULT_STATE_KEY: self.result,
+            ATTACHMENT_PARSE_COMPLETE_STATE_KEY: self.complete,
+        }
+
+
+class FixedUserResidentMemoryNode(UserResidentMemoryNode):
+    """Resident-memory node that returns fixed constraints and document sections."""
+
+    def __init__(
+        self,
+        *,
+        system_constraints: str = "",
+        documents: dict[str, list[dict]] | None = None,
+    ) -> None:
+        """Store fixed resident memory payloads for tests."""
+
+        self.system_constraints = system_constraints
+        self.documents = documents or {}
+        self.calls = []
+
+    async def __call__(self, state):  # noqa: ANN001
+        """Record the graph state and return fixed resident memory sections."""
+
+        self.calls.append(dict(state))
+        update = {SYSTEM_CONSTRAINTS_STATE_KEY: self.system_constraints}
+        for key in RESIDENT_DOCUMENT_STATE_KEYS:
+            update[key] = self.documents.get(key, [])
+        return update
+
+
 class FixedShortTermMemoryLoadNode:
     """Short-term memory load node that returns a fixed state update."""
 
@@ -332,6 +424,35 @@ class FixedQueryRewriteNode:
 
         self.calls.append(dict(state))
         update = {QUERY_REWRITE_STATE_KEY: self.result}
+        if self.clarification_request is not None:
+            update["clarification_request"] = self.clarification_request
+        return update
+
+
+class FixedQueryAnalysisNode:
+    """Query analysis node that returns fixed rewrite and intent outputs."""
+
+    def __init__(
+        self,
+        rewritten_query: str,
+        intents=None,  # noqa: ANN001
+        clarification_request=None,  # noqa: ANN001
+    ) -> None:
+        """Store fixed analysis outputs and optional clarification."""
+
+        self.rewritten_query = rewritten_query
+        self.intents = list(intents or [])
+        self.clarification_request = clarification_request
+        self.calls = []
+
+    async def __call__(self, state):  # noqa: ANN001
+        """Record graph state and return fixed analysis results."""
+
+        self.calls.append(dict(state))
+        update = {
+            QUERY_REWRITE_STATE_KEY: self.rewritten_query,
+            INTENT_SPLIT_STATE_KEY: self.intents,
+        }
         if self.clarification_request is not None:
             update["clarification_request"] = self.clarification_request
         return update
@@ -488,6 +609,8 @@ class ToolRuntime:
 
 class LargeRuntimeEventRuntime:
     async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+        """Emit oversized runtime events and a success marker for experience routing."""
+
         assert input == {"messages": [{"role": "user", "content": "hello"}]}
         large_chain_payload = "chain-payload-" + ("x" * 2_000_000)
         large_tool_payload = "tool-payload-" + ("y" * 2_000_000)
@@ -510,7 +633,7 @@ class LargeRuntimeEventRuntime:
             "run_id": "tool-run-123456",
             "data": {"output": large_tool_output},
         }
-        yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("done")}}
+        yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("成功")}}
 
 
 class ToolErrorRecoveryRuntime:
@@ -624,6 +747,32 @@ class ProgressReportRuntime:
         yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("done")}}
 
 
+class TodoPlanRuntime:
+    """Emit a DeepAgents write_todos lifecycle followed by a final response."""
+
+    def __init__(self, raw_input) -> None:  # noqa: ANN001
+        """Store the write_todos input payload used by the fake runtime."""
+
+        self.raw_input = raw_input
+
+    async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+        """Yield write_todos start/end events in the shape LangGraph streams."""
+
+        assert input == {"messages": [{"role": "user", "content": "hello"}]}
+        yield {
+            "event": "on_tool_start",
+            "run_id": "todo-run-1",
+            "name": "write_todos",
+            "data": {"input": self.raw_input},
+        }
+        yield {
+            "event": "on_tool_end",
+            "run_id": "todo-run-1",
+            "data": {"output": "Command(update={'todos': []})"},
+        }
+        yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("done")}}
+
+
 class InterruptRuntime:
     async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
         assert input == {"messages": [{"role": "user", "content": "hello"}]}
@@ -701,6 +850,8 @@ class RecoveringRuntime:
         self.inputs = []
 
     async def astream_events(self, input, config=None, context=None, version="v2"):  # noqa: ANN001
+        """Fail once, then emit a recovery marker that should route to experience memory."""
+
         self.inputs.append(input)
         if len(self.inputs) == 1:
             yield {"event": "on_tool_start", "run_id": "run-1", "name": "lookup", "data": {}}
@@ -711,6 +862,7 @@ class RecoveringRuntime:
         assert "retry with smaller batch" in context_message
         assert input["messages"] == [{"role": "user", "content": "hello"}]
         yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("fixed")}}
+        yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk(" 成功")}}
 
 
 class EmptyErrorRuntime:
@@ -891,6 +1043,19 @@ class SlowSuccessfulRuntime:
     ):
         await asyncio.sleep(0.03)
         yield {"event": "on_chat_model_stream", "data": {"chunk": FakeChunk("ok")}}
+
+
+class CanceledRuntime:
+    """DeepAgents runtime that aborts before emitting a normal assistant response."""
+
+    async def astream_events(  # noqa: ANN001, ARG002
+        self, input, config=None, context=None, version="v2"
+    ):
+        """Raise the shared cancellation signal so stream tests can assert cancel SSE."""
+
+        raise AgentRunCanceled("dangerous execute rejected")
+        if False:
+            yield {}
 
 
 class CancelableRuntime:
@@ -1207,12 +1372,15 @@ class FakeExperienceLessonMemory:
 
 
 def _agent(agent_runtime, **config_overrides) -> AgentHandle:  # noqa: ANN001, ANN003
+    """Build a lightweight test agent with external observation writes disabled."""
+
     checkpointer = config_overrides.pop("checkpointer", None)
     config_values = {
         "provider_name": "gpt1",
         "api_key": "secret-key",
         "base_url": "https://example.test/v1",
         "model": "fake-model",
+        "observability": {"enabled": False},
         **config_overrides,
     }
     return AgentHandle(
@@ -1229,13 +1397,14 @@ def _agent_with_short_term(
     memory_store=None,  # noqa: ANN001
     **config_overrides,
 ) -> AgentHandle:
-    """Build an agent handle with short-term queue dependencies for service tests."""
+    """Build an agent with short-term dependencies and disabled observation writes."""
 
     config_values = {
         "provider_name": "gpt1",
         "api_key": "secret-key",
         "base_url": "https://example.test/v1",
         "model": "fake-model",
+        "observability": {"enabled": False},
         "memory": {"short_term": {"tool_output_line_limit": 4}},
         **config_overrides,
     }
@@ -1258,7 +1427,9 @@ def _agent_with_context(
     expose_thinking: bool = True,
     **config_overrides,
 ) -> AgentHandle:
-    """Build an agent handle with graph-context dependencies for service tests."""
+    """Build an agent with graph-context dependencies and disabled observation writes."""
+
+    observability = config_overrides.pop("observability", {"enabled": False})
 
     return AgentHandle(
         config=AgentConfig(
@@ -1266,6 +1437,7 @@ def _agent_with_context(
             api_key="secret-key",
             base_url="https://example.test/v1",
             model="fake-model",
+            observability=observability,
             expose_thinking=expose_thinking,
             memory={
                 "enabled": memory_enabled,

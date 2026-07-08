@@ -1,0 +1,16 @@
+本次变更继续调查 2026-07-02 附件消息回放问题，并修复 Mongo conversation 状态污染导致的重复恢复执行。
+
+调查结论：
+1. Agent 日志显示 trace_id=oc-e2d3e81b-2fb6-4a99-ab5d-6469d3b5ff05 在 2026-07-02 和 2026-07-03 多次进入 Agent，确认为重复执行入口。
+2. Mongo 中只有一条 channel_messages 记录，但该消息状态停留在 dispatched。
+3. conversation_state 同时把 message_id=668020fc-388c-48a2-ac3c-99ef8fdc98ac 作为 active_message_id，并且 pending_message_ids 中也包含同一 message_id，恢复扫描因此反复重新执行同一附件消息。
+
+变更内容：
+1. Orchestrator 在 active message 收到 terminal event 后，会先清理 pending 队列里同一 message_id 的陈旧副本，再 dispatch 后续消息。
+2. MongoConversationStore 和 InMemoryConversationStore 的 enqueue_message 防止 active 或已 pending 的 message_id 重复入队。
+3. MongoConversationStore 和 InMemoryConversationStore 的 pop_next_message 跳过缺失或已 terminal 的陈旧 pending 项，避免污染队列再次触发执行。
+4. 增加回归测试覆盖 active message 被污染进 pending 后不会再次回放的场景。
+
+验证结果：
+1. python -m pytest tests/test_conversation_orchestrator.py tests/test_conversation_store.py tests/test_conversation_worker.py tests/test_conversation_redis_queue.py -q 通过，48 passed。
+2. python -m ruff check orange-gateway/src/orange_gateway/conversation/orchestrator.py orange-gateway/src/orange_gateway/conversation/memory_store.py orange-gateway/src/orange_gateway/conversation/store.py orange-gateway/src/orange_gateway/conversation/redis_queue.py orange-gateway/src/orange_gateway/conversation/worker.py tests/test_conversation_orchestrator.py tests/test_conversation_store.py tests/test_conversation_worker.py tests/test_conversation_redis_queue.py 通过。

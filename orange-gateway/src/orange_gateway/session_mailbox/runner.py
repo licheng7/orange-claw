@@ -16,7 +16,7 @@ logger = logging.getLogger("orange_gateway.session_mailbox")
 
 
 class SessionMailboxLifecycleRunner:
-    """Refresh online mailbox owners and release sessions that are no longer active."""
+    """Refresh online mailbox owner leases and forget inactive sessions."""
 
     def __init__(
         self,
@@ -119,17 +119,8 @@ class SessionMailboxLifecycleRunner:
                 )
                 if refreshed:
                     return "refreshed"
-                if not refreshed and not await self._mailbox_store.has_owner(
-                    user_id=user_id,
-                    session_id=session_id,
-                ):
-                    await self._mailbox_store.cleanup_expired_owner(
-                        user_id=user_id,
-                        session_id=session_id,
-                    )
-                    await self._mailbox_store.activate(user_id=user_id, session_id=session_id)
-                    return "activated"
-                return "refreshed"
+                await self._mailbox_store.activate(user_id=user_id, session_id=session_id)
+                return "activated"
             except Exception:
                 logger.exception(
                     "gateway.session_mailbox.refresh_failed user_id=%s session_id=%s",

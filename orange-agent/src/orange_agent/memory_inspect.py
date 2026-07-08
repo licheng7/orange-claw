@@ -13,11 +13,18 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from orange_agent.config import AgentConfig
-from orange_agent.experience.normalization import (
+from orange_agent.milvus_normalization import (
     _escape_filter_value,
     _normalize_search_results,
 )
-from orange_agent.long_term_memory import LONG_TERM_MEMORY_KEYS
+from orange_agent.long_term_memory import (
+    EXPLICIT_MEMORIES_KEY,
+    LONG_TERM_DOCUMENT_KEYS,
+    LONG_TERM_RULES_KEY,
+    RECENT_INTERESTS_KEY,
+    USER_IDENTITY_KEY,
+    USER_PREFERENCES_KEY,
+)
 from orange_agent.memory_compression import _build_embeddings
 from orange_agent.memory_search import _search_context
 from orange_agent.memory_store import user_memory_namespace
@@ -53,10 +60,11 @@ STORED_IN_LABELS = {
 }
 
 _PROFILE_CATEGORY_BY_KEY = {
-    LONG_TERM_MEMORY_KEYS[0]: "user_identity",
-    LONG_TERM_MEMORY_KEYS[1]: "user_preferences",
-    LONG_TERM_MEMORY_KEYS[2]: "recent_interests",
-    LONG_TERM_MEMORY_KEYS[3]: "explicit_memories",
+    USER_IDENTITY_KEY: "user_identity",
+    USER_PREFERENCES_KEY: "user_preferences",
+    RECENT_INTERESTS_KEY: "recent_interests",
+    EXPLICIT_MEMORIES_KEY: "explicit_memories",
+    LONG_TERM_RULES_KEY: "long_term_rules",
 }
 USER_IDENTITY_MEMORY_KEY = "/memories/user_identity.json"
 
@@ -227,7 +235,7 @@ class LongTermMemoryManagerTool:
 
         namespace = user_memory_namespace(self._config.memory.namespace_prefix, user_id)
         items: list[dict[str, Any]] = []
-        for key in LONG_TERM_MEMORY_KEYS:
+        for key in LONG_TERM_DOCUMENT_KEYS:
             store_item = self._memory_store.get(namespace, key)
             document = _profile_document(store_item)
             category = _PROFILE_CATEGORY_BY_KEY.get(key, "profile")
@@ -299,7 +307,11 @@ class LongTermMemoryManagerTool:
         if scope == "current_session":
             query["session_id"] = session_id
         cursor = collection.find(query).sort([("compressed_at", -1)]).limit(limit)
-        return [_compressed_fact_item(document) for document in cursor]
+        return [
+            _compressed_fact_item(document)
+            for document in cursor
+            if _compressed_fact_is_active(document)
+        ]
 
     def _recent_profile_items(
         self,
@@ -348,7 +360,11 @@ class LongTermMemoryManagerTool:
                 limit=request.limit,
                 scope=request.scope,
             )
-        return [_fact_vector_item(hit) for hit in hits][: request.limit]
+        return [
+            _fact_vector_item(hit)
+            for hit in hits
+            if isinstance(hit, dict) and _milvus_row_is_active(hit)
+        ][: request.limit]
 
     async def _prediction_items(
         self,
@@ -377,7 +393,11 @@ class LongTermMemoryManagerTool:
                 limit=request.limit,
                 scope=request.scope,
             )
-        return [_prediction_item(hit) for hit in hits][: request.limit]
+        return [
+            _prediction_item(hit)
+            for hit in hits
+            if isinstance(hit, dict) and _milvus_row_is_active(hit)
+        ][: request.limit]
 
     async def _experience_lesson_items(
         self,
@@ -489,7 +509,11 @@ class _MilvusInspectStore:
         if not isinstance(rows, list):
             return []
         return _sort_items(
-            [_without_vector(row) for row in rows if isinstance(row, dict)],
+            [
+                _without_vector(row)
+                for row in rows
+                if isinstance(row, dict) and _milvus_row_is_active(row)
+            ],
             *self.timestamp_fields,
         )[:limit]
 
@@ -511,7 +535,11 @@ class _MilvusInspectStore:
             filter=filter_expr,
             output_fields=self.output_fields,
         )
-        return [_without_vector(row) for row in _normalize_search_results(results)]
+        return [
+            _without_vector(row)
+            for row in _normalize_search_results(results)
+            if _milvus_row_is_active(row)
+        ]
 
     def _search_filter(self, *, user_id: str, **kwargs: Any) -> str:
         """Return the Milvus filter expression used by semantic search."""
@@ -554,6 +582,7 @@ class MilvusFactInspectStore(_MilvusInspectStore):
             "keywords",
             "summary",
             "compressed_at",
+            "status",
         ]
 
     @property
@@ -596,6 +625,7 @@ class MilvusPredictionInspectStore(_MilvusInspectStore):
             "source_fact_summary",
             "source_fact_topic",
             "generated_at",
+            "status",
         ]
 
     @property
@@ -913,6 +943,20 @@ def _without_vector(row: dict[str, Any]) -> dict[str, Any]:
     """Remove vector payloads from Milvus rows defensively."""
 
     return {key: value for key, value in row.items() if key != "vector"}
+
+
+def _milvus_row_is_active(row: dict[str, Any]) -> bool:
+    """Return whether a Milvus metadata row should remain visible."""
+
+    status = str(row.get("status", "")).strip().lower()
+    return status in {"", "active", "stored", "pending", "failed"}
+
+
+def _compressed_fact_is_active(document: dict[str, Any]) -> bool:
+    """Return whether a compressed Mongo fact should remain visible."""
+
+    status = str(document.get("status", "")).strip().lower()
+    return status in {"", "active", "stored", "pending", "failed"}
 
 
 def _string_list(value: Any) -> list[str]:

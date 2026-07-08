@@ -1,0 +1,6 @@
+本次变更计划：
+1. 将 session mailbox 从“在线 Redis 队列”改成“Mongo 持久化消息表 + claim/ack 领取模型”。
+2. 让 send 只负责持久化，不再依赖收件人在线状态。
+3. 增加 receive ack 流程和可回收的 visibility timeout，降低断线丢消息风险。
+4. 停止把周期性全量扫描当成 mailbox 正确性前提，保留在线 owner 仅作为兼容优化。
+5. 补充配置、路由和回归测试，覆盖高并发领取与重复 ack 的行为。

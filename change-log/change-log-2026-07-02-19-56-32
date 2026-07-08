@@ -1,0 +1,8 @@
+本次变更聚焦 Gateway Redis 会话队列消费卡住的稳定性隐患。
+
+1. 为 conversation.redis_queue 新增 command_timeout_seconds 配置，默认 10 秒，限制 Redis 队列命令、Lua 脚本、恢复扫描和阻塞读的最长等待时间。
+2. RedisConversationQueueStore 统一为队列相关 Redis await 增加硬超时；ready session claim 超时时返回空轮询结果，避免 worker 永久挂住。
+3. RedisConversationQueueConsumer 增加 poll 状态、最近错误、最近消息 key、poll 次数等健康快照；单次 Redis poll 报错后记录 warning 并继续重试。
+4. GatewayConversationWorker 的 ingress loop 隔离单条消息处理异常，避免一次 Redis/消息处理异常杀死整个入口循环；worker 健康快照会带出 Redis consumer 实时状态。
+5. /ready 改为合并 live conversation worker 状态；worker task 退出、ingress loop 失败、Redis poll 超时都会覆盖启动时的 ok 标记，避免健康检查误报。
+6. 更新 config/orange-gateway.yaml 与 config/templates/orange-gateway.yaml 的中文注释，并补充 Redis queue 超时、consumer 自恢复和 readiness 回归测试。

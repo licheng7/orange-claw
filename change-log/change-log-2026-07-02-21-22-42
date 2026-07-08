@@ -1,0 +1,5 @@
+1. 修复 scheduler 定时任务完成后 TUI 重复显示提醒内容的问题。
+2. Gateway conversation worker 对 scheduler 来源消息不再外发 Agent 流式 chat.delta/chat.done，只在完成时发送一次 scheduled_task.completed。
+3. TUI 忽略空的 scheduled_task.completed，并将非空 scheduled_task.completed 作为终态事件清理当前聊天状态。
+4. 补充 scheduler turn 只发布一次完成事件、空完成通知不渲染的回归测试。
+5. 同步 TUI 附件大小测试断言，使其跟随共享 MAX_ATTACHMENT_BYTES 常量。

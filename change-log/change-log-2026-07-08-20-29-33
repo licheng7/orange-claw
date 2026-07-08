@@ -1,0 +1,7 @@
+本次变更：
+
+1. 修复 Gateway chat.trace 白名单只保留 kind/message/group 的问题，允许 plan_update 的 todos 和 total 字段透传。
+2. 同步修复 Gateway 直连 WebSocket 输出路径和 Redis 队列 worker 输出路径，保证两种部署模式都能展示 DeepAgents write_todos 计划。
+3. TUI 增加 plan_update 识别，将 todos 渲染为 plan> 多行计划项，同时状态栏只展示首行进度。
+4. Web UI reducer 保存 plan_update 的结构化 plan 数据，并在 thinking 消息中渲染计划 checklist。
+5. 补充 Gateway、TUI、Web UI 的回归测试，覆盖计划字段透传和前端可见展示。

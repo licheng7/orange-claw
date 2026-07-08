@@ -1,0 +1,7 @@
+本次变更：
+
+1. 修复 Web UI 在最终回复已经开始输出后，仍然保留 `progress> 正在核对当前任务契约` thinking 消息的问题。
+2. 在 `chat.delta` 到达时立即清理同一 trace 的临时 thinking/progress 消息，让最终回复出现时进度提示同步消失。
+3. 在 `chat.done`、错误、取消、通知和 ask 等终止流程中增加兜底清理，避免进度提示残留。
+4. 忽略已终止 trace 后续乱序到达的 trace/reasoning 进度事件，防止最终回复后重新插入 progress。
+5. 更新 Web UI reducer 测试，覆盖最终输出开始清理 progress 以及终止后乱序进度事件不会恢复的问题。

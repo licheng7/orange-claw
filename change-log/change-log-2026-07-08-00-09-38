@@ -1,0 +1,7 @@
+本次变更修复 Agent 日志中前台请求被后台短期记忆压缩拖慢的问题。
+
+变更内容：
+1. 为短期记忆压缩新增 `memory.short_term.llm_timeout_seconds` 配置，默认 8 秒，用于约束主题提取、主题摘要和摘要修复的单次 LLM 调用。
+2. 将短期记忆压缩中的同步 summary 与 repair 模型调用放入 worker thread，并使用 `asyncio.wait_for` 做协程级超时，避免后台压缩阻塞 Agent 主事件循环。
+3. 更新 `config/orange-agent.yaml` 与模板配置的中文注释，说明新增配置的用途、取值限制和超时 fallback 行为。
+4. 增加回归测试，覆盖慢 summary 调用超时后使用确定性摘要 fallback，以及 OpenAI 兼容客户端继承短期记忆压缩超时。

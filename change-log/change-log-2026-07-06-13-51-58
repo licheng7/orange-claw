@@ -1,0 +1,10 @@
+本次变更：
+
+1. 修复 Gateway readiness 语义：当必需组件进入 unready 状态时，/ready 返回 HTTP 503，便于负载均衡和编排系统摘除实例。
+2. 为 Gateway 关键后台 daemon 增加进程内 supervisor：conversation worker、channel egress、heartbeat、session mailbox、scheduler notification 异常退出后会按有界退避自动重启，并把重启状态写入 readiness。
+3. 修复 Gateway shutdown 顺序：停止后台 daemon 时先 cancel 并等待任务结束，再关闭对应资源，避免后台循环继续使用已关闭连接。
+4. 强化 WebSocket 入站稳定性：附件落盘移入线程池；附件持久化失败、队列满、Redis/队列入站异常都会落失败审计并返回 chat.error，不再让 queued 审计悬挂。
+5. 强化 WebSocket mailbox 清理：mailbox activate/release 改为 best-effort，避免可选 mailbox 异常打断聊天主链路。
+6. 增加客户端幂等键支持：WebSocket chat.message 支持 idempotency_key/client_message_id，Gateway 入站去重使用该键，且不会透传给 Agent 请求体。
+7. 统一 HTTP channel 入站错误：LangChain Web 与 internal channel 的队列满返回 429，入站暂不可用返回 503。
+8. 增加 readiness、daemon supervisor、WebSocket 幂等、入队失败审计、internal channel 队列满的回归测试。

@@ -1,0 +1,4 @@
+本次变更计划：
+1. 继续收敛 long_term_rules 的契约，让测试侧不再把稳定规则放进 long_term_memory_load 的回灌结果。
+2. 为服务级用例补一个 resident 假节点，把 user_preferences 和 long_term_rules 明确放到常驻记忆路径。
+3. 同步检查 message_context_compose 与 query_rewrite 的上下文输入，避免旧假数据影响新边界验证。

@@ -1,0 +1,7 @@
+本次变更检查并修正 long_term_memory_load 节点的几个合理性问题：
+
+1. long_term_memory_load 现在显式尊重 agent.memory.enabled 总开关；当总开关关闭时，即使手动传入 memory_store，也不会读取 MongoDB 近期 profile、压缩记忆或 Milvus 经验教训。
+2. 修正 partial graph config 的默认合并逻辑，避免未显式配置 long_term_memory_load 时把该节点默认置为 disabled，与 GraphConfig 和 YAML 模板默认值保持一致。
+3. 更新长期召回节点的旧 LLM 配置注释和 PromptSpec，明确当前节点不调用 LLM，model/url/api_key/context_window 仅为兼容旧配置保留。
+4. 将长期记忆上下文前缀从 MongoDB-backed 调整为 MongoDB/Milvus-backed，更准确反映压缩记忆与经验教训的来源。
+5. 增加回归测试覆盖 agent.memory.enabled=false 的长期召回关闭行为，以及 partial graph config 的长期召回默认启用行为。

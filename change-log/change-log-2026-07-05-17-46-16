@@ -1,0 +1,7 @@
+本次变更：
+
+1. 调整 intent_memory_recall 的召回目标生成逻辑：当 query_analysis 拆出多个子意图时，会把 query_rewrite_result 作为整体转写问题追加到召回目标中。
+2. 整体转写问题仅在多个子意图场景追加，单意图场景保持原有召回行为。
+3. 追加整体转写问题时会按 sub_intent 去重，避免和已有子意图重复召回。
+4. 修复 intent_memory_recall 对未知 memory route mode 的兜底逻辑，和运行时路由保持一致，统一回落到 full_recall。
+5. 补充回归测试，覆盖多意图追加整体转写问题、单意图不追加、max_intents 不挤掉已有子意图，以及未知 route mode 仍执行召回的行为。

@@ -1,0 +1,9 @@
+本次变更新增 DeepAgents 回复相关度评估能力：
+
+1. 新增 response_relevance_review 图节点配置，默认关闭；启用后使用独立 OpenAI 兼容模型评估“当前用户问题 + DeepAgents 候选回复”的相关度。
+2. 新增回复相关度评估节点实现，支持严格 JSON 解析、Markdown fenced JSON 容错、阈值判定和失败 fail-open，避免评估模型异常时卡住用户请求。
+3. 外层 Orange LangGraph 在 DeepAgents 后接入相关度评估；低分时最多按配置重跑 DeepAgents，达到上限后直接输出最后一轮。
+4. 流式路径在启用且配置完整时会先缓冲 DeepAgents 每轮输出，只向用户回放最终通过或达到上限的那一轮，避免泄露低分候选回复。
+5. 低分重跑只注入内部 system 指导消息，最终回复、SSE delta 和清理后的非流式结果不输出评分 JSON、建议或内部指导内容。
+6. 更新 graph-config.yaml、orange-agent.yaml 模板和本地配置注释，补充新节点字段用途、取值限制和空值含义。
+7. 新增节点、配置、prompt 与 runtime 回归测试，覆盖高分通过、低分重跑、连续低分达到上限和 fail-open 行为。

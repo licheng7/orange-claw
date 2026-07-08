@@ -1,0 +1,12 @@
+本次变更：
+
+1. 解除 fast_path 的工具禁用逻辑：
+   - RouteToolPolicyMiddleware 不再把 fast_path 作为 no-tool 路由。
+   - fast_path 请求会保留模型工具，允许工作空间查询、文件读取等工具型请求正常执行。
+
+2. 保留 rewrite_only 和 clarify 的工具禁用：
+   - 这两类路由仍按无动作路径处理，继续清空工具并追加直接回答指令。
+
+3. 更新测试：
+   - fast_path 单测改为验证工具保持不变。
+   - 新增 rewrite_only 禁用工具的回归覆盖。

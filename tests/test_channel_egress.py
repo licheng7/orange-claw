@@ -136,7 +136,7 @@ def test_channel_egress_commits_kafka_json_message_after_push() -> None:
         recorder = CommitRecorder()
         manager = RecordingConnectionManager()
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=manager,
             consumer=ListConsumer([_egress_value("delivery-1")], recorder),
         )
@@ -160,7 +160,7 @@ def test_channel_egress_commits_kafka_json_message_after_push() -> None:
 def test_channel_egress_group_id_is_scoped_to_gateway_instance() -> None:
     """Verify egress consumers use per-instance groups so Kafka broadcasts events."""
 
-    config = GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka
+    config = GatewayConfig().conversation.kafka
 
     first_group = egress_consumer_group_id(config, "host-a:instance-1")
     second_group = egress_consumer_group_id(config, "host-b:instance-2")
@@ -177,7 +177,7 @@ def test_channel_egress_commits_when_no_local_websocket_owner() -> None:
         recorder = CommitRecorder()
         manager = RecordingConnectionManager(sent_count=0)
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=manager,
             consumer=ListConsumer([_egress_value("delivery-1")], recorder),
         )
@@ -204,7 +204,7 @@ def test_channel_egress_does_not_commit_when_push_fails() -> None:
     async def scenario() -> int:
         recorder = CommitRecorder()
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=RecordingConnectionManager(fail=True),
             consumer=ListConsumer([_egress_value("delivery-1")], recorder),
         )
@@ -224,7 +224,7 @@ def test_channel_egress_deduplicates_delivery_id_but_commits_offsets() -> None:
         recorder = CommitRecorder()
         manager = RecordingConnectionManager()
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=manager,
             consumer=ListConsumer(
                 [_egress_value("delivery-1"), _egress_value("delivery-1")],
@@ -240,6 +240,37 @@ def test_channel_egress_deduplicates_delivery_id_but_commits_offsets() -> None:
 
     assert commits == 2
     assert len(calls) == 1
+
+
+def test_channel_egress_blocks_pseudo_tool_text_before_websocket_push() -> None:
+    """Verify stale dirty egress payloads are blocked before WebSocket delivery."""
+
+    async def scenario() -> list[dict[str, Any]]:
+        recorder = CommitRecorder()
+        manager = RecordingConnectionManager()
+        value = _egress_value("delivery-guard")
+        value["event_type"] = "chat.delta"
+        value["payload"] = {
+            "type": "chat.delta",
+            "session_id": "session-1",
+            "trace_id": "trace-1",
+            "content": '{"tool_calls": [{"function": {"name": "lookup", "arguments": "{}"}}]}',
+        }
+        worker = ChannelEgressPushWorker(
+            config=GatewayConfig().conversation.kafka,
+            connection_manager=manager,
+            consumer=ListConsumer([value], recorder),
+        )
+
+        await worker.run_forever()
+        return manager.calls
+
+    calls = asyncio.run(scenario())
+
+    assert len(calls) == 1
+    assert calls[0]["payload"]["type"] == "chat.error"
+    assert calls[0]["payload"]["trace_id"] == "trace-1"
+    assert "tool_calls" not in str(calls[0]["payload"])
 
 
 def test_channel_egress_publishes_langchain_web_events_to_broker() -> None:
@@ -260,7 +291,7 @@ def test_channel_egress_publishes_langchain_web_events_to_broker() -> None:
         pending = asyncio.create_task(stream.__anext__())
         await asyncio.sleep(0)
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=manager,
             channel_event_broker=broker,
             consumer=ListConsumer([_langchain_egress_value("delivery-1")], recorder),
@@ -303,7 +334,7 @@ def test_channel_egress_publishes_langchain_web_queue_events_to_broker() -> None
         pending_event = asyncio.create_task(stream.__anext__())
         await asyncio.sleep(0)
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=manager,
             channel_event_broker=broker,
             consumer=ListConsumer(
@@ -342,7 +373,7 @@ def test_channel_egress_commits_when_langchain_web_broker_mapping_fails() -> Non
         recorder = CommitRecorder()
         manager = RecordingConnectionManager()
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=manager,
             channel_event_broker=ChannelEventBroker(),
             consumer=ListConsumer(
@@ -378,7 +409,7 @@ def test_channel_egress_dedupe_eviction_allows_old_delivery_id_again() -> None:
         recorder = CommitRecorder()
         manager = RecordingConnectionManager()
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=manager,
             consumer=ListConsumer([], recorder),
             max_seen_delivery_ids=1,
@@ -402,7 +433,7 @@ def test_channel_egress_dedupe_ttl_allows_expired_delivery_id_again() -> None:
         recorder = CommitRecorder()
         manager = RecordingConnectionManager()
         worker = ChannelEgressPushWorker(
-            config=GatewayConfig(conversation={"kafka": {"enabled": True}}).conversation.kafka,
+            config=GatewayConfig().conversation.kafka,
             connection_manager=manager,
             consumer=ListConsumer([], recorder),
             seen_delivery_ttl_seconds=0.001,

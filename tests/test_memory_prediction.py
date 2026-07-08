@@ -67,11 +67,23 @@ class FakePredictionVectorStore:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.records: list[dict[str, Any]] = []
+        self.deleted_ids: list[list[str]] = []
+        self.deleted_source_fact: list[tuple[list[str], list[str]]] = []
 
     def insert_many(self, records: list[dict[str, Any]]) -> None:
         if self.fail:
             raise RuntimeError("milvus down")
         self.records.extend(records)
+
+    def delete_by_ids(self, ids: list[str]) -> None:
+        """Record direct deletion requests for regression coverage."""
+
+        self.deleted_ids.append(list(ids))
+
+    def delete_by_source_fact(self, document_ids: list[str], vector_ids: list[str]) -> None:
+        """Record source-fact cascade deletion requests for regression coverage."""
+
+        self.deleted_source_fact.append((list(document_ids), list(vector_ids)))
 
 
 def _item(section: str, entries: list[dict[str, Any]]) -> FakeStoreItem:
@@ -152,7 +164,7 @@ def test_generate_predictions_limits_items_and_prompt_is_cautious() -> None:
     ]
     prompt = chat.prompts[0]
     assert "宁缺毋滥" in prompt
-    assert "Predictions are not facts" in prompt
+    assert "Predictions are not facts" not in prompt
     assert "user_preferences" in prompt
     assert "recent_interests" in prompt
     assert "fact-derived prediction memory" in prompt
@@ -285,12 +297,90 @@ def test_milvus_prediction_store_uses_collection_and_session_filter(monkeypatch)
         top_k=5,
     )
 
-    assert created_clients == [{"uri": "http://10.88.7.104:19530", "db_name": "orange_claw"}]
+    assert created_clients == [
+        {
+            "uri": "http://10.88.7.104:19530",
+            "db_name": "orange_claw",
+            "timeout": 5.0,
+        }
+    ]
     assert store._client.insert_kwargs["collection_name"] == "agent_memory_predictions_test"
+    assert store._client.insert_kwargs["timeout"] == 5.0
     assert store._client.search_kwargs["filter"] == (
         'user_id == "user-\\"1" && session_id == "session-\\"1"'
     )
+    assert store._client.search_kwargs["timeout"] == 5.0
     assert store._client.search_kwargs["limit"] == 5
     assert "source_fact_summary" in store._client.search_kwargs["output_fields"]
     assert results[0]["prediction"] == "Prediction"
     assert results[0]["generated_at"] == "2026-01-01T00:00:00+00:00"
+
+
+def test_milvus_prediction_store_delete_preserves_integer_ids() -> None:
+    """Verify deletion keeps Milvus int64 primary keys as integers."""
+
+    class FakeMilvusClient:
+        def __init__(self) -> None:
+            self.delete_kwargs: dict[str, Any] = {}
+            self.created: dict[str, Any] = {}
+
+        def has_collection(self, collection_name: str) -> bool:
+            """Pretend the prediction collection already exists."""
+
+            _ = collection_name
+            return True
+
+        def create_collection(self, **kwargs):  # noqa: ANN003, ANN201
+            """Record collection creation kwargs when the store builds."""
+
+            self.created = kwargs
+
+        def delete(self, **kwargs):  # noqa: ANN003, ANN201
+            self.delete_kwargs = kwargs
+
+    client = FakeMilvusClient()
+    store = MilvusMemoryPredictionStore(
+        client,
+        collection_name="agent_memory_predictions_test",
+        dimension=3,
+        metric_type="COSINE",
+        timeout_seconds=5.0,
+    )
+
+    store.delete_by_ids([123, "456", "", None, 123])
+
+    assert client.delete_kwargs["collection_name"] == "agent_memory_predictions_test"
+    assert client.delete_kwargs["ids"] == [123, "456"]
+    assert client.delete_kwargs["timeout"] == 5.0
+
+
+def test_milvus_prediction_store_delete_by_source_fact_preserves_identifier_types() -> None:
+    """Verify source-fact deletion accepts mixed identifier types."""
+
+    class FakeMilvusClient:
+        def __init__(self) -> None:
+            self.delete_kwargs: dict[str, Any] = {}
+
+        def has_collection(self, collection_name: str) -> bool:
+            _ = collection_name
+            return True
+
+        def create_collection(self, **kwargs):  # noqa: ANN003, ANN201
+            _ = kwargs
+
+        def delete(self, **kwargs):  # noqa: ANN003, ANN201
+            self.delete_kwargs = kwargs
+
+    client = FakeMilvusClient()
+    store = MilvusMemoryPredictionStore(
+        client,
+        collection_name="agent_memory_predictions_test",
+        dimension=3,
+        metric_type="COSINE",
+        timeout_seconds=5.0,
+    )
+
+    store.delete_by_source_fact([101, "202"], [303, "404"])
+
+    assert "source_fact_document_id in [101, \"202\"]" in client.delete_kwargs["filter"]
+    assert "source_fact_vector_id in [303, \"404\"]" in client.delete_kwargs["filter"]

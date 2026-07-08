@@ -1,0 +1,8 @@
+本次变更：
+- 修复 durable post-turn Kafka publisher 的关闭路径，改为异步关闭，避免 lifespan 退出时同步调用 async stop 导致事件循环冲突。
+- 清理 post_turn_kafka.py 中未使用的导入，降低 lint 风险。
+- 增加发布器关闭的回归测试，验证 lifespan shutdown 会正确关闭缓存的 Kafka publisher。
+本次补充修正：
+- 修复 create_app() 缺失 post_turn_job_store_lock 的初始化，保证旧兼容路径在读取 readiness 或并发访问时不会因为缺少锁而报错。
+- 将测试断言更新为当前 Kafka readiness 组件名 post_turn_kafka，并让与 Mongo backlog 相关的测试改为验证 legacy store 保持 lazy。
+- 修正 Kafka worker 测试中的 fake executor 构造参数，使其匹配当前 PostTurnJobExecutor 接口。

@@ -1,0 +1,8 @@
+本次变更：
+
+1. 新增 orange_agent.hooks 内部 Hook 生命周期框架，包含 HookContext、HookResult、HookRunner 和默认内置 Hook 注册。
+2. 新增 UserPromptSubmitHook、PreToolUseHook、PostToolUseHook、BeforeFinalAnswerHook、PostTurnHook，覆盖用户输入、工具前后、最终回复前和回合结束后阶段。
+3. 新增 HookLifecycleMiddleware，将 PreToolUse/PostToolUse 接入 DeepAgents 工具调用链，支持禁用工具、危险 URL/path 参数阻断和工具输出裁剪。
+4. 在 Agent service 流式链路接入 UserPromptSubmit、BeforeFinalAnswer、PostTurn 生命周期点，保持默认低侵入和 fail-open 策略。
+5. 新增 agent.hooks 配置项及模板/实际配置中文注释，默认启用内置 Python Hook，不允许执行外部脚本。
+6. 更新 Agent 构建、配置解析和 middleware 测试，覆盖 Hook middleware 顺序、PreToolUse 阻断和 PostToolUse 裁剪。

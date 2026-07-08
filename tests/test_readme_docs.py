@@ -14,7 +14,6 @@ def test_readme_documents_deployment_config_architecture_and_evals() -> None:
     assert text.count("config/orange-channel-tui.yaml") >= 2
     assert "config/orange-channel-web.yaml" in text
     assert "orange-gateway-sw --worker-id worker-1" in text
-    assert "orange-agent-post-turn-worker" in text
     assert "## 配置文件使用指南" in text
     assert "agent.subagents" in text
     assert "gateway.evals" in text

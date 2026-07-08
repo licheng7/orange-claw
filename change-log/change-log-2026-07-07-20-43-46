@@ -1,0 +1,9 @@
+本次变更：
+
+1. 新增 SubAgent task 调用保护中间件，在 current task contract 或路由禁止工具时，从模型可见工具中移除 DeepAgents task 工具。
+2. 对已经进入执行阶段的 task/SubAgent 调用增加二次硬拦截，避免模型或框架残留工具调用绕过模型侧隐藏。
+3. 为 DeepAgents task/SubAgent 调用增加独立超时与重试配置：agent.subagents.task_timeout_seconds、agent.subagents.task_retry_attempts。
+4. 为 Orange 内置 branch_task 增加单次运行模型调用次数上限：agent.subagents.branch_task_max_model_calls，避免分支任务无限循环。
+5. 扩展 RouteToolPolicyMiddleware，使 current_task_tool_policy_mode=forbidden 时直接移除全部工具，降低简单闲聊触发无意义工具调用的概率。
+6. 更新实际配置与模板配置，补充 SubAgent task 超时/重试/模型调用上限参数及中文说明。
+7. 更新 Agent 构建、配置解析和 middleware 测试，覆盖 task 隐藏、禁止调用、超时重试和 no-tools 策略。

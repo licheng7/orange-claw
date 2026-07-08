@@ -1,0 +1,14 @@
+本次变更：
+
+1. 调整 current_task_contract_gate 默认策略：
+   - 将 fail_closed 默认值从 true 改为 false。
+   - 保留低覆盖时的重试能力，但达到重试上限后默认放行最后一轮候选回复，避免关键词覆盖误判频繁输出“不能给出稳定答复”。
+
+2. 优化 fail-closed 用户文案：
+   - 移除“上一版回复没有可靠覆盖当前任务要求”这类偏内部实现的表达。
+   - 改为更自然的缺口说明：“我没能完整确认这项请求的结果”。
+
+3. 更新配置模板与测试：
+   - 同步更新 orange-agent.yaml 与 graph-config.yaml 中 current_task_contract_gate.fail_closed 的默认值和注释。
+   - 增加默认 fail-open 行为测试。
+   - 保留显式 fail_closed=true 时输出安全缺口回复的测试覆盖。

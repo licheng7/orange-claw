@@ -1,0 +1,11 @@
+本次变更：
+
+1. 优化 query_understanding 节点直调行为：当 memory route 为 fast_path 或 clarify 时显式返回空更新，不再隐式落到 query_analysis。
+2. 补充 runtime 中 query_understanding guard 配置说明：该节点是分发器，执行保护配置来自实际选中的 query_rewrite 或 query_analysis 子策略。
+3. 更新 query_understanding 单测，覆盖 fast_path 和 clarify 直调不调用任何模型策略的场景。
+
+验证：
+
+1. python -m pytest tests/test_query_understanding_node.py tests/test_route_execution_nodes.py -q
+2. python -m pytest tests/test_agent_service_streaming.py -q -k "query_understanding or full_recall_uses_query_analysis or logs_graph_node_lifecycle"
+3. python -m ruff check orange-agent/src/orange_agent/graph/nodes/query_understanding/query_understanding_node.py orange-agent/src/orange_agent/graph/runtime.py tests/test_query_understanding_node.py tests/test_route_execution_nodes.py

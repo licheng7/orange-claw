@@ -1,0 +1,12 @@
+本次变更：
+
+1. 确认当前 Textual 8.2.7 没有原生 Drop/FileDrop 事件，TUI 无法直接接收文件拖拽对象。
+2. TUI 启动时默认关闭 Textual 终端鼠标报告，降低终端把文件拖入动作拦截成鼠标事件的概率，让支持该能力的终端更可能插入本地路径文本。
+3. 新增 Textual 本地命令 /attach <本地文件路径或 file:// URI>，作为不依赖终端拖拽能力的稳定附件入口。
+4. 更新输入提示，改为提示“粘贴路径发送或 /attach <path>”，避免误导为已经支持原生拖放。
+5. 补充测试覆盖 /attach 挂载附件、下一条消息携带附件发送、缺少路径时报错，以及 CLI 启动时传入 mouse=False。
+
+验证：
+
+1. python -m pytest tests/test_tui_app.py tests/test_cli.py -q
+2. python -m ruff check orange-channel/src/orange_channel/tui/app.py orange-channel/src/orange_channel/tui/cli.py tests/test_tui_app.py tests/test_cli.py

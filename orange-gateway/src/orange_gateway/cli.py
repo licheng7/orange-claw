@@ -11,7 +11,6 @@ import uuid
 from orange_common import setup_logging
 
 from orange_gateway.config import load_gateway_config
-from orange_gateway.conversation.worker import run_conversation_worker
 from orange_gateway.scheduler import (
     AgentTaskExecutor,
     GatewaySchedulerWorker,
@@ -201,40 +200,6 @@ async def _run_scheduler_worker_with_signals(
                     pass
 
 
-def run_conversation_worker_cli(worker_id: str | None = None) -> None:
-    """Run the Kafka conversation worker and bind runtime logs to its worker file."""
-
-    logger = setup_logging("orange-gateway", log_name="gateway-conversation-worker")
-    _attach_conversation_worker_loggers(logger)
-    try:
-        config = load_gateway_config()
-        if not config.conversation.kafka.enabled:
-            logger.warning("Gateway conversation Kafka is disabled; worker will still start.")
-        asyncio.run(run_conversation_worker(config, worker_id=worker_id))
-    except KeyboardInterrupt:
-        logger.info("Gateway conversation worker interrupted.")
-        raise
-    except Exception:
-        logger.exception("Gateway conversation worker exited with an unhandled error.")
-        raise
-
-
-def _attach_conversation_worker_loggers(worker_logger: logging.Logger) -> None:
-    """Attach conversation runtime logs to the worker's managed handlers."""
-
-    conversation_logger = logging.getLogger("orange_gateway")
-    conversation_logger.setLevel(logging.INFO)
-    conversation_logger.propagate = False
-
-    for handler in list(conversation_logger.handlers):
-        if getattr(handler, "_orange_common_managed", False):
-            conversation_logger.removeHandler(handler)
-
-    for handler in worker_logger.handlers:
-        if getattr(handler, "_orange_common_managed", False):
-            conversation_logger.addHandler(handler)
-
-
 def _attach_scheduler_worker_loggers(worker_logger: logging.Logger) -> None:
     """Attach scheduler runtime logs to the worker's managed handlers."""
 
@@ -261,6 +226,8 @@ def _generate_scheduler_worker_id() -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Parse gateway CLI arguments and dispatch the selected runtime command."""
+
     parser = argparse.ArgumentParser(description="Orange Gateway skeleton CLI.")
     subparsers = parser.add_subparsers(dest="command")
 
@@ -294,16 +261,6 @@ def main(argv: list[str] | None = None) -> None:
         help="Base URL for the Orange Gateway message ingress API.",
     )
 
-    conversation_worker_parser = subparsers.add_parser(
-        "conversation-worker",
-        help="Run the Kafka conversation orchestration worker.",
-    )
-    conversation_worker_parser.add_argument(
-        "--worker-id",
-        default=None,
-        help="Optional stable worker ID; defaults to a generated ID.",
-    )
-
     parser.add_argument("--host", default=None, help="Host interface to bind.")
     parser.add_argument("--port", default=None, type=int, help="Port to bind.")
     parser.add_argument("--reload", action="store_true", help="Enable Uvicorn reload mode.")
@@ -321,12 +278,13 @@ def main(argv: list[str] | None = None) -> None:
             gateway_url=args.gateway_url,
         )
         return
-    if args.command == "conversation-worker":
-        run_conversation_worker_cli(worker_id=args.worker_id)
-        return
     run(
         host=args.host or "127.0.0.1",
         port=args.port or 8080,
         reload=args.reload,
         agent_url=args.agent_url,
     )
+
+
+if __name__ == "__main__":
+    main()

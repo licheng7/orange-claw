@@ -8,6 +8,7 @@ import logging
 import re
 import shlex
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from langchain.agents.middleware.types import ModelRequest, ModelResponse, ToolC
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import Command, interrupt
 
+from orange_agent.cancellation import AgentRunCanceled
 from orange_agent.config import (
     DEFAULT_SAFE_SHELL_COMMAND_ALLOWLIST,
     AgentSandboxConfig,
@@ -28,7 +30,13 @@ from orange_agent.prompts.audit import (
     render_shell_audit_system_prompt,
     render_shell_audit_user_prompt,
 )
-from orange_agent.workspace import UserWorkspaceError, UserWorkspaceManager
+from orange_agent.workspace import (
+    WORKSPACE_MODE_NONE,
+    UserWorkspaceError,
+    UserWorkspaceManager,
+    normalize_workspace_mode,
+    workspace_mode_allows_writes,
+)
 
 WEB_RESEARCH_TOOL_NAMES = frozenset(
     {
@@ -48,6 +56,16 @@ WEB_TOOL_FINAL_ANSWER_INSTRUCTION = (
     "in the conversation. If the available evidence is insufficient, say exactly "
     "what is missing instead of searching or extracting again."
 )
+TOOL_VALIDATION_FINAL_ANSWER_INSTRUCTION = (
+    "A tool has repeatedly rejected the same arguments for this user turn. "
+    "Do not call that tool again. Answer directly with the information already "
+    "available, or ask the user for the missing required detail if the task cannot "
+    "be completed without it."
+)
+TOOL_VALIDATION_FAILURE_PATTERN = re.compile(
+    r"\b(?P<tool>[A-Za-z_][A-Za-z0-9_.-]*) args validation failed:\s*(?P<detail>.+)",
+    re.IGNORECASE,
+)
 
 EXECUTE_TOOL_NAME = "execute"
 DANGEROUS_EXECUTE_REJECTION = (
@@ -55,6 +73,16 @@ DANGEROUS_EXECUTE_REJECTION = (
 )
 DANGEROUS_EXECUTE_WORKSPACE_ESCAPE = (
     "命令目标超出 orange_workspace，已拒绝执行。"
+)
+DANGEROUS_EXECUTE_WORKSPACE_POLICY = (
+    "当前轮未授权写入 orange_workspace，已拒绝执行。"
+)
+
+WORKSPACE_WRITE_APPROVAL_STATE_KEY = "orange_workspace_write_approval"
+WORKSPACE_WRITE_APPROVED = "approved"
+WORKSPACE_WRITE_REJECTED = "rejected"
+WORKSPACE_WRITE_APPROVAL_VALUES = frozenset(
+    {WORKSPACE_WRITE_APPROVED, WORKSPACE_WRITE_REJECTED}
 )
 
 DangerousCommandAction = Literal["approval_required", "blocked"]
@@ -65,6 +93,7 @@ ExecuteReviewCategory = Literal[
     "allow_safe_shell",
     "approval_required",
     "blocked",
+    "blocked_workspace_mode",
 ]
 
 
@@ -91,6 +120,15 @@ class ShellAuditResult:
 
     allowed: bool
     reason: str
+
+
+@dataclass(frozen=True)
+class ToolValidationFailureActivity:
+    """Most frequent repeated tool-argument validation failure in one user turn."""
+
+    tool_name: str
+    signature: str
+    count: int = 0
 
 
 def _runtime_context_value(runtime: Any, key: str) -> str:
@@ -123,7 +161,7 @@ def _request_context_value(request: Any, key: str) -> str:
 
 
 def _mapping_lookup(value: Any, key: str) -> str:
-    """Read a nested context value from mapping-like metadata."""
+    """Read a context value from mapping-like configurable, metadata, or context scopes."""
 
     if not isinstance(value, dict):
         return ""
@@ -133,6 +171,12 @@ def _mapping_lookup(value: Any, key: str) -> str:
     configurable = value.get("configurable")
     if isinstance(configurable, dict) and configurable.get(key):
         return str(configurable[key])
+    metadata = value.get("metadata")
+    if isinstance(metadata, dict) and metadata.get(key):
+        return str(metadata[key])
+    context = value.get("context")
+    if isinstance(context, dict) and context.get(key):
+        return str(context[key])
     return ""
 
 
@@ -140,6 +184,55 @@ def _elapsed_ms(started_at: float) -> int:
     """Return elapsed whole milliseconds since a monotonic start."""
 
     return max(0, int((time.perf_counter() - started_at) * 1000))
+
+
+_SUBAGENT_TOOL_NAMES = frozenset(
+    {
+        "task",
+        "start_async_task",
+        "check_async_task",
+        "update_async_task",
+        "cancel_async_task",
+        "list_async_tasks",
+    }
+)
+
+
+def _tracked_async_task(task_id: str, state: Any) -> str | None:
+    """Return the async subagent name tracked for one task id, if available."""
+
+    if not isinstance(state, dict):
+        return None
+    tasks = state.get("async_tasks")
+    if not isinstance(tasks, dict):
+        return None
+    task = tasks.get(task_id)
+    if not isinstance(task, dict):
+        return None
+    agent_name = task.get("agent_name")
+    if not isinstance(agent_name, str):
+        return None
+    name = agent_name.strip()
+    return name or None
+
+
+def _tool_call_subagent_name(tool_name: str, tool_call: Any, state: Any) -> str | None:
+    """Resolve the subagent name for logging from tool args or tracked async state."""
+
+    if tool_name not in _SUBAGENT_TOOL_NAMES:
+        return None
+    args = _tool_call_args(tool_call)
+    if isinstance(args, dict):
+        subagent_type = args.get("subagent_type")
+        if isinstance(subagent_type, str) and subagent_type.strip():
+            return subagent_type.strip()
+        if tool_name != "start_async_task":
+            task_id = args.get("task_id")
+            if isinstance(task_id, str):
+                tracked = _tracked_async_task(task_id, state)
+                if tracked is not None:
+                    return tracked
+    return None
 
 
 class ExecutionLoggingMiddleware(AgentMiddleware):
@@ -158,6 +251,15 @@ class ExecutionLoggingMiddleware(AgentMiddleware):
         self._logger = logger or logging.getLogger("orange_agent")
         self._secret_values = [value for value in secret_values or [] if value]
         self._deepagents_event_debug = deepagents_event_debug
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        """Log synchronous tool calls and preserve the original handler behavior."""
+
+        return self._wrap_tool_call(request, handler)
 
     async def awrap_model_call(
         self,
@@ -230,24 +332,148 @@ class ExecutionLoggingMiddleware(AgentMiddleware):
     ) -> ToolMessage | Command[Any]:
         """Log one wrapped tool call without modifying the request or response."""
 
+        return await self._awrap_tool_call(request, handler)
+
+    def _tool_execution_metadata(self, request: ToolCallRequest) -> dict[str, str]:
+        """Build stable logging metadata for a single tool call."""
+
         tool_call = getattr(request, "tool_call", {}) or {}
-        tool_name = tool_call.get("name", "unknown") if isinstance(tool_call, dict) else "unknown"
-        trace_id = _request_context_value(request, "trace_id")
-        session_id = _request_context_value(request, "session_id")
-        user_id = _request_context_value(request, "user_id")
-        started_at = time.perf_counter()
-        args_preview = _preview_value(_tool_call_args(tool_call), self._secret_values)
+        tool_name = _tool_call_name(tool_call) or "unknown"
+        tool_call_id = _tool_call_id(tool_call)
+        runtime_state = getattr(request, "state", None)
+        metadata = {
+            "tool_name": tool_name,
+            "request_id": tool_call_id or _request_context_value(request, "trace_id"),
+            "tool_call_id": tool_call_id,
+            "trace_id": _request_context_value(request, "trace_id"),
+            "session_id": _request_context_value(request, "session_id"),
+            "thread_id": _request_context_value(request, "thread_id"),
+            "user_id": _request_context_value(request, "user_id"),
+        }
+        subagent_name = _tool_call_subagent_name(tool_name, tool_call, runtime_state)
+        if subagent_name is not None:
+            metadata["subagent_name"] = subagent_name
+        return {key: value for key, value in metadata.items() if value}
+
+    def _is_subagent_call(self, metadata: dict[str, str]) -> bool:
+        """Return whether one tool call should be logged as a subagent invocation."""
+
+        return metadata.get("tool_name") in _SUBAGENT_TOOL_NAMES
+
+    def _log_tool_start(self, metadata: dict[str, str], args_preview: str) -> None:
+        """Emit the start log for one tool call."""
+
+        if self._is_subagent_call(metadata):
+            self._logger.info(
+                (
+                    "DeepAgents 子代理调用：方向=start 方式=%s 工具=%s 子代理=%s "
+                    "request_id=%s trace=%s session=%s thread=%s user=%s 参数预览=\"%s\""
+                ),
+                "sync" if metadata["tool_name"] == "task" else "async",
+                metadata["tool_name"],
+                metadata.get("subagent_name", metadata["tool_name"]),
+                metadata.get("request_id", ""),
+                metadata.get("trace_id", ""),
+                metadata.get("session_id", ""),
+                metadata.get("thread_id", ""),
+                metadata.get("user_id", ""),
+                args_preview,
+            )
+            return
         if self._deepagents_event_debug:
             self._logger.info(
                 "DeepAgents 执行诊断：阶段=tool 方向=start 节点=%s run=%s "
                 "trace=%s session=%s user=%s 工具数=1 参数预览=\"%s\"",
-                tool_name,
-                _short_id(_tool_call_id(tool_call) or trace_id),
-                trace_id,
-                session_id,
-                user_id,
+                metadata["tool_name"],
+                _short_id(metadata.get("request_id", "")),
+                metadata.get("trace_id", ""),
+                metadata.get("session_id", ""),
+                metadata.get("user_id", ""),
                 args_preview,
             )
+
+    def _log_tool_end(self, metadata: dict[str, str], result: Any, elapsed_ms: int) -> None:
+        """Emit the end log for one tool call."""
+
+        if self._is_subagent_call(metadata):
+            self._logger.info(
+                (
+                    "DeepAgents 子代理调用：方向=end 方式=%s 工具=%s 子代理=%s "
+                    "request_id=%s trace=%s session=%s thread=%s user=%s 耗时=%sms 结果预览=\"%s\""
+                ),
+                "sync" if metadata["tool_name"] == "task" else "async",
+                metadata["tool_name"],
+                metadata.get("subagent_name", metadata["tool_name"]),
+                metadata.get("request_id", ""),
+                metadata.get("trace_id", ""),
+                metadata.get("session_id", ""),
+                metadata.get("thread_id", ""),
+                metadata.get("user_id", ""),
+                elapsed_ms,
+                _preview_value(_tool_result_payload(result), self._secret_values),
+            )
+            return
+        if self._deepagents_event_debug:
+            self._logger.info(
+                "DeepAgents 执行诊断：阶段=tool 方向=end 节点=%s run=%s "
+                "trace=%s session=%s user=%s 耗时=%sms 工具数=1 结果类型=%s 结果预览=\"%s\"",
+                metadata["tool_name"],
+                _short_id(metadata.get("request_id", "")),
+                metadata.get("trace_id", ""),
+                metadata.get("session_id", ""),
+                metadata.get("user_id", ""),
+                elapsed_ms,
+                type(result).__name__,
+                _preview_value(_tool_result_payload(result), self._secret_values),
+            )
+
+    def _wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        """Log synchronous tool calls and preserve the original handler behavior."""
+
+        metadata = self._tool_execution_metadata(request)
+        args_preview = _preview_value(
+            _tool_call_args(getattr(request, "tool_call", {}) or {}),
+            self._secret_values,
+        )
+        started_at = time.perf_counter()
+        self._log_tool_start(metadata, args_preview)
+        try:
+            result = handler(request)
+        except Exception as exc:
+            self._logger.error(
+                (
+                    "DeepAgents 执行诊断：阶段=tool 方向=fail 节点=%s run=%s "
+                    "trace=%s session=%s user=%s 耗时=%sms 错误类型=%s 可读错误=%s"
+                ),
+                metadata["tool_name"],
+                _short_id(metadata.get("request_id", "")),
+                metadata.get("trace_id", ""),
+                metadata.get("session_id", ""),
+                metadata.get("user_id", ""),
+                _elapsed_ms(started_at),
+                type(exc).__name__,
+                _compact_error_message(exc, self._secret_values),
+            )
+            raise
+        self._log_tool_end(metadata, result, _elapsed_ms(started_at))
+        return result
+
+    async def _awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        """Log asynchronous tool calls and preserve the original handler behavior."""
+
+        tool_call = getattr(request, "tool_call", {}) or {}
+        metadata = self._tool_execution_metadata(request)
+        started_at = time.perf_counter()
+        args_preview = _preview_value(_tool_call_args(tool_call), self._secret_values)
+        self._log_tool_start(metadata, args_preview)
         try:
             result = await handler(request)
         except Exception as exc:
@@ -256,34 +482,22 @@ class ExecutionLoggingMiddleware(AgentMiddleware):
                     "DeepAgents 执行诊断：阶段=tool 方向=fail 节点=%s run=%s "
                     "trace=%s session=%s user=%s 耗时=%sms 工具数=1 错误类型=%s 可读错误=%s"
                 ),
-                tool_name,
-                _short_id(_tool_call_id(tool_call) or trace_id),
-                trace_id,
-                session_id,
-                user_id,
+                metadata["tool_name"],
+                _short_id(metadata.get("request_id", "")),
+                metadata.get("trace_id", ""),
+                metadata.get("session_id", ""),
+                metadata.get("user_id", ""),
                 _elapsed_ms(started_at),
                 type(exc).__name__,
                 _compact_error_message(exc, self._secret_values),
             )
             raise
-        if self._deepagents_event_debug:
-            self._logger.info(
-                "DeepAgents 执行诊断：阶段=tool 方向=end 节点=%s run=%s "
-                "trace=%s session=%s user=%s 耗时=%sms 工具数=1 结果类型=%s 结果预览=\"%s\"",
-                tool_name,
-                _short_id(_tool_call_id(tool_call) or trace_id),
-                trace_id,
-                session_id,
-                user_id,
-                _elapsed_ms(started_at),
-                type(result).__name__,
-                _preview_value(_tool_result_payload(result), self._secret_values),
-            )
+        self._log_tool_end(metadata, result, _elapsed_ms(started_at))
         return result
 
 
 class ToolLoopGuardMiddleware(AgentMiddleware):
-    """Force a final model answer after repeated web research tool rounds."""
+    """Force a final model answer after repeated web or validation-failed tool loops."""
 
     tools: list[Any] = []
 
@@ -292,14 +506,18 @@ class ToolLoopGuardMiddleware(AgentMiddleware):
         *,
         enabled: bool = True,
         final_answer_after_rounds: int = 2,
+        validation_failure_limit: int = 2,
         logger: logging.Logger | None = None,
     ) -> None:
-        """Create a guard that removes tools after too many web rounds in one turn."""
+        """Create a guard that removes tools after repeated loop-like tool failures."""
 
         if final_answer_after_rounds < 1:
             raise ValueError("final_answer_after_rounds must be >= 1.")
+        if validation_failure_limit < 1:
+            raise ValueError("validation_failure_limit must be >= 1.")
         self._enabled = enabled
         self._final_answer_after_rounds = final_answer_after_rounds
+        self._validation_failure_limit = validation_failure_limit
         self._logger = logger or logging.getLogger("orange_agent")
 
     def wrap_model_call(
@@ -321,10 +539,13 @@ class ToolLoopGuardMiddleware(AgentMiddleware):
         return await handler(self._guarded_request(request))
 
     def _guarded_request(self, request: ModelRequest) -> ModelRequest:
-        """Return an overridden final-answer request once the web round cap is reached."""
+        """Return an overridden final-answer request once a loop guard trips."""
 
         if not self._enabled:
             return request
+        validation_failures = _current_user_validation_failure_activity(request.messages)
+        if validation_failures.count >= self._validation_failure_limit:
+            return self._validation_failure_final_request(request, validation_failures)
         web_rounds, web_tool_calls = _current_user_web_tool_activity(request.messages)
         if web_rounds < self._final_answer_after_rounds:
             return request
@@ -348,6 +569,37 @@ class ToolLoopGuardMiddleware(AgentMiddleware):
             system_message=_append_system_instruction(
                 getattr(request, "system_message", None),
                 WEB_TOOL_FINAL_ANSWER_INSTRUCTION,
+            ),
+        )
+
+    def _validation_failure_final_request(
+        self,
+        request: ModelRequest,
+        failure: ToolValidationFailureActivity,
+    ) -> ModelRequest:
+        """Return a no-tool request after repeated validation failures."""
+
+        removed_tools_count = _request_tool_count(request)
+        metadata = _outer_request_metadata(request)
+        self._logger.info(
+            (
+                "agent.middleware.tool_loop_guard.validation_force_final "
+                "trace_id=%s session_id=%s thread_id=%s tool=%s "
+                "validation_failures=%s removed_tools_count=%s"
+            ),
+            metadata["trace_id"],
+            metadata["session_id"],
+            metadata["thread_id"],
+            failure.tool_name,
+            failure.count,
+            removed_tools_count,
+        )
+        return request.override(
+            tools=[],
+            tool_choice=None,
+            system_message=_append_system_instruction(
+                getattr(request, "system_message", None),
+                TOOL_VALIDATION_FINAL_ANSWER_INSTRUCTION,
             ),
         )
 
@@ -403,7 +655,7 @@ class ShellAuditClient:
 
 
 class DangerousExecuteApprovalMiddleware(AgentMiddleware):
-    """Enforce per-user workspace boundaries and ask before destructive execute calls."""
+    """Enforce workspace boundaries and ask before unsafe execute-side effects."""
 
     tools: list[Any] = []
 
@@ -454,19 +706,22 @@ class DangerousExecuteApprovalMiddleware(AgentMiddleware):
         response: ModelResponse | AIMessage,
         request: ModelRequest,
     ) -> ModelResponse | AIMessage:
-        """Return a response with rejected dangerous execute calls marked as errors."""
+        """Return a response or cancel the run when execute policy or approval fails."""
 
         workspace_result = _resolve_execute_workspace(
             request,
             self.workspace_dir,
             self.workspace_manager,
         )
+        workspace_mode = _request_context_value(request, "workspace_mode") or None
         if isinstance(response, AIMessage):
             reviewed = _review_execute_messages(
                 [response],
                 workspace_result,
                 self.shell_audit,
                 self.sandbox_config,
+                request,
+                workspace_mode=workspace_mode,
             )
             _log_execute_reviews(
                 [response],
@@ -474,6 +729,7 @@ class DangerousExecuteApprovalMiddleware(AgentMiddleware):
                 self.shell_audit,
                 self.sandbox_config,
                 self._logger,
+                workspace_mode=workspace_mode,
             )
             return response if reviewed == [response] else ModelResponse(result=reviewed)
         if isinstance(response, ModelResponse):
@@ -482,6 +738,8 @@ class DangerousExecuteApprovalMiddleware(AgentMiddleware):
                 workspace_result,
                 self.shell_audit,
                 self.sandbox_config,
+                request,
+                workspace_mode=workspace_mode,
             )
             _log_execute_reviews(
                 response.result,
@@ -489,6 +747,7 @@ class DangerousExecuteApprovalMiddleware(AgentMiddleware):
                 self.shell_audit,
                 self.sandbox_config,
                 self._logger,
+                workspace_mode=workspace_mode,
             )
             if reviewed == response.result:
                 return response
@@ -528,8 +787,19 @@ def review_execute_command(
     workspace_dir: Path | DangerousCommandMatch,
     shell_audit: ShellAuditClient | None = None,
     sandbox_config: AgentSandboxConfig | None = None,
+    *,
+    workspace_mode: str | None = None,
+    workspace_write_approved: bool = False,
 ) -> ExecuteReviewResult:
-    """Return the final middleware decision for one execute command."""
+    """Return the final middleware decision for one execute command.
+
+    ``workspace_mode`` is optional for direct unit callers. When the service
+    supplies it, only attachment, deliverable, and coding modes can persist
+    workspace changes; read-only shell commands continue through the normal
+    review path. ``workspace_write_approved`` records the one-turn human
+    authorization that lets ``workspace_mode=none`` continue with workspace
+    mutations without re-asking for the same workspace permission.
+    """
 
     normalized = command.strip()
     if not normalized:
@@ -544,6 +814,20 @@ def review_execute_command(
             "approval_required",
         )
     sandbox_config = sandbox_config or AgentSandboxConfig()
+    boundary_match = _workspace_boundary_match(tokens, workspace_dir)
+    if boundary_match is not None:
+        return ExecuteReviewResult(
+            boundary_match.action,
+            boundary_match.reason,
+            boundary_match.action,
+        )
+    workspace_mode_policy = _workspace_mode_execute_policy(
+        tokens,
+        workspace_mode,
+        workspace_write_approved=workspace_write_approved,
+    )
+    if workspace_mode_policy is not None:
+        return workspace_mode_policy
     if sandbox_config.safe_script_fast_lane_enabled and _safe_script_fast_lane_match(
         tokens,
         workspace_dir,
@@ -557,15 +841,13 @@ def review_execute_command(
         )
         if safe_shell_reason is not None:
             return ExecuteReviewResult("allow", safe_shell_reason, "allow_safe_shell")
-    boundary_match = _workspace_boundary_match(tokens, workspace_dir)
-    if boundary_match is not None:
-        return ExecuteReviewResult(
-            boundary_match.action,
-            boundary_match.reason,
-            boundary_match.action,
-        )
     local_match = _workspace_local_risk_match(tokens)
     if local_match is not None:
+        if workspace_write_approved and _workspace_approval_covers_local_risk(tokens):
+            return ExecuteReviewResult(
+                "allow",
+                "orange_workspace write approved for this turn",
+            )
         return ExecuteReviewResult(local_match.action, local_match.reason, local_match.action)
     inline_match = _inline_interpreter_risk_match(tokens)
     if inline_match is not None:
@@ -590,12 +872,158 @@ def review_execute_command(
     return ExecuteReviewResult("allow", "no risky pattern matched")
 
 
+def _workspace_mode_execute_policy(
+    tokens: list[str],
+    workspace_mode: str | None,
+    *,
+    workspace_write_approved: bool = False,
+) -> ExecuteReviewResult | None:
+    """Return a workspace-mode decision for persistent workspace work.
+
+    ``workspace_mode=none`` asks for a one-turn orange_workspace write
+    authorization instead of rejecting immediately. Unknown legacy values are
+    normalized to ``none`` so removed modes cannot reintroduce special behavior.
+    """
+
+    if workspace_mode is None:
+        return None
+    normalized_mode = normalize_workspace_mode(workspace_mode)
+    if workspace_mode_allows_writes(normalized_mode):
+        return None
+    if workspace_write_approved and normalized_mode == WORKSPACE_MODE_NONE:
+        return None
+    reason = _workspace_persistent_work_reason(tokens)
+    if reason is None:
+        return None
+    if normalized_mode == WORKSPACE_MODE_NONE:
+        return ExecuteReviewResult(
+            "approval_required",
+            (
+                f"workspace_mode={normalized_mode} 需要用户授权本轮 "
+                f"orange_workspace 增删改；{reason}"
+            ),
+            "blocked_workspace_mode",
+        )
+    return ExecuteReviewResult(
+        "blocked",
+        (
+            f"workspace_mode={normalized_mode} 不允许写入或执行 workspace 任务；"
+            f"{reason}"
+        ),
+        "blocked_workspace_mode",
+    )
+
+
+def _workspace_persistent_work_reason(tokens: list[str]) -> str | None:
+    """Return why tokens would persist or execute workspace work, if detected."""
+
+    for segment in _command_segments(tokens):
+        command = _segment_command_name(segment)
+        if not command:
+            continue
+        nested_reason = _nested_workspace_persistent_work_reason(command, segment)
+        if nested_reason is not None:
+            return nested_reason
+        if _redirection_targets(segment):
+            return "包含 shell 输出重定向"
+        if command in {
+            "rm",
+            "rmdir",
+            "unlink",
+            "shred",
+            "touch",
+            "mkdir",
+            "mv",
+            "cp",
+            "rsync",
+            "install",
+            "chmod",
+            "chown",
+            "chgrp",
+            "ln",
+            "tee",
+            "truncate",
+            "dd",
+            "tar",
+            "zip",
+            "unzip",
+        }:
+            return f"包含 workspace 文件写入或修改命令 {command}"
+        if command == "find" and ("-delete" in segment or _find_exec_delete_command(segment)):
+            return "包含 find 删除操作"
+        if command == "git":
+            match = _detect_dangerous_git(segment)
+            if match is not None:
+                return match.reason
+        if command in {"sed", "perl"} and any(_is_in_place_option(token) for token in segment[1:]):
+            return f"包含 {command} 原地修改选项"
+        if command in {"curl", "wget"} and _download_writes_workspace(command, segment[1:]):
+            return f"包含 {command} 下载写入"
+        if command in {"python", "python3", "node", "deno"} and _script_or_test_execution(
+            command, segment[1:]
+        ):
+            return f"包含可能修改 workspace 的 {command} 执行"
+        if command == "pytest":
+            return "包含 pytest workspace 测试执行"
+        if command == "npm" and _npm_workspace_command(segment[1:]):
+            return "包含 npm workspace 命令"
+    return None
+
+
+def _nested_workspace_persistent_work_reason(command: str, segment: list[str]) -> str | None:
+    """Return a nested shell write reason for shell interpreter segments."""
+
+    if command not in {"bash", "sh", "zsh"}:
+        return None
+    nested = _shell_c_argument(segment)
+    if not nested:
+        return None
+    nested_tokens = _shell_tokens(nested)
+    if not nested_tokens:
+        return None
+    nested_reason = _workspace_persistent_work_reason(nested_tokens)
+    if nested_reason is None:
+        return None
+    return f"通过 {command} -c 执行 workspace 写入任务: {nested_reason}"
+
+
+def _download_writes_workspace(command: str, args: list[str]) -> bool:
+    """Return whether curl/wget command forms persist downloaded output locally."""
+
+    if _download_output_targets(command, args):
+        return True
+    return command == "wget"
+
+
+def _script_or_test_execution(command: str, args: list[str]) -> bool:
+    """Return whether an interpreter command runs workspace code or tests."""
+
+    return bool(
+        _script_command_targets(command, args)
+        or _python_pytest_targets(command, args)
+        or (command in {"python", "python3"} and "-c" in args)
+        or (command in {"node"} and "-e" in args)
+        or (command == "deno" and args[:1] == ["run"])
+    )
+
+
+def _npm_workspace_command(args: list[str]) -> bool:
+    """Return whether npm arguments run commands that normally touch workspace state."""
+
+    return bool(
+        args[:1] == ["test"]
+        or args[:2] in (["run", "test"], ["run", "build"], ["run", "lint"])
+    )
+
+
 def _log_execute_reviews(
     messages: list[Any],
     workspace_dir: Path | DangerousCommandMatch,
     shell_audit: ShellAuditClient | None,
     sandbox_config: AgentSandboxConfig,
     logger: logging.Logger,
+    *,
+    workspace_mode: str | None = None,
 ) -> None:
     """Log execute review classifications without mutating the response."""
 
@@ -606,12 +1034,22 @@ def _log_execute_reviews(
             if _tool_call_name(tool_call) != EXECUTE_TOOL_NAME:
                 continue
             command = _execute_tool_command(tool_call)
-            review = review_execute_command(command, workspace_dir, None, sandbox_config)
+            review = review_execute_command(
+                command,
+                workspace_dir,
+                None,
+                sandbox_config,
+                workspace_mode=workspace_mode,
+            )
             logger.info(
-                "agent.execute.review category=%s action=%s reason=%s command=%s",
+                (
+                    "agent.execute.review category=%s action=%s reason=%s "
+                    "workspace_mode=%s command=%s"
+                ),
                 review.category,
                 review.action,
                 review.reason,
+                workspace_mode or "",
                 _preview_command_for_log(command),
             )
 
@@ -656,8 +1094,11 @@ def _review_execute_messages(
     workspace_dir: Path | DangerousCommandMatch,
     shell_audit: ShellAuditClient | None,
     sandbox_config: AgentSandboxConfig | None = None,
+    request: Any | None = None,
+    *,
+    workspace_mode: str | None = None,
 ) -> list[Any]:
-    """Ask for approval on dangerous execute calls and add error tool messages on reject."""
+    """Ask for execute approvals while caching one-turn workspace authorization."""
 
     reviewed: list[Any] = []
     changed = False
@@ -670,6 +1111,8 @@ def _review_execute_messages(
             workspace_dir,
             shell_audit,
             sandbox_config,
+            request=request,
+            workspace_mode=workspace_mode,
         )
         if rejection_messages:
             changed = True
@@ -682,23 +1125,65 @@ def _dangerous_execute_rejection_messages(
     workspace_dir: Path | DangerousCommandMatch,
     shell_audit: ShellAuditClient | None,
     sandbox_config: AgentSandboxConfig | None = None,
+    *,
+    request: Any | None = None,
+    workspace_mode: str | None = None,
 ) -> list[ToolMessage]:
-    """Return error tool messages for dangerous execute calls that the user rejects."""
+    """Return blocked execute messages or cancel rejected dangerous-command approvals."""
 
     rejection_messages: list[ToolMessage] = []
+    workspace_write_approval = _workspace_write_approval_state(request)
     for tool_call in message.tool_calls:
         if _tool_call_name(tool_call) != EXECUTE_TOOL_NAME:
             continue
         command = _execute_tool_command(tool_call)
-        match = review_execute_command(command, workspace_dir, shell_audit, sandbox_config)
+        match = review_execute_command(
+            command,
+            workspace_dir,
+            shell_audit,
+            sandbox_config,
+            workspace_mode=workspace_mode,
+            workspace_write_approved=workspace_write_approval == WORKSPACE_WRITE_APPROVED,
+        )
+        tool_call_id = _tool_call_id(tool_call) or "execute-rejected"
+        if match.category == "blocked_workspace_mode" and match.action == "approval_required":
+            if workspace_write_approval == WORKSPACE_WRITE_REJECTED:
+                rejection_messages.append(
+                    _workspace_policy_rejection_message(command, match.reason, tool_call_id)
+                )
+                continue
+            answer = interrupt(_workspace_write_interrupt_payload(command, match.reason))
+            workspace_write_approval = (
+                WORKSPACE_WRITE_APPROVED
+                if _is_execute_approval(answer)
+                else WORKSPACE_WRITE_REJECTED
+            )
+            _set_workspace_write_approval_state(request, workspace_write_approval)
+            if workspace_write_approval == WORKSPACE_WRITE_REJECTED:
+                rejection_messages.append(
+                    _workspace_policy_rejection_message(command, match.reason, tool_call_id)
+                )
+                continue
+            match = review_execute_command(
+                command,
+                workspace_dir,
+                shell_audit,
+                sandbox_config,
+                workspace_mode=workspace_mode,
+                workspace_write_approved=True,
+            )
         if match.action == "allow":
             continue
-        tool_call_id = _tool_call_id(tool_call) or "execute-rejected"
         if match.action == "blocked":
+            headline = (
+                DANGEROUS_EXECUTE_WORKSPACE_POLICY
+                if match.category == "blocked_workspace_mode"
+                else DANGEROUS_EXECUTE_WORKSPACE_ESCAPE
+            )
             rejection_messages.append(
                 ToolMessage(
                     content=(
-                        f"{DANGEROUS_EXECUTE_WORKSPACE_ESCAPE}\n"
+                        f"{headline}\n"
                         f"命令: {command}\n"
                         f"原因: {match.reason}"
                     ),
@@ -711,17 +1196,10 @@ def _dangerous_execute_rejection_messages(
         answer = interrupt(_dangerous_execute_interrupt_payload(command, match.reason))
         if _is_execute_approval(answer):
             continue
-        rejection_messages.append(
-            ToolMessage(
-                content=(
-                    f"{DANGEROUS_EXECUTE_REJECTION}\n"
-                    f"命令: {command}\n"
-                    f"原因: {match.reason}"
-                ),
-                tool_call_id=tool_call_id,
-                name=EXECUTE_TOOL_NAME,
-                status="error",
-            )
+        raise AgentRunCanceled(
+            f"{DANGEROUS_EXECUTE_REJECTION}\n"
+            f"命令: {command}\n"
+            f"原因: {match.reason}"
         )
     return rejection_messages
 
@@ -736,12 +1214,121 @@ def _dangerous_execute_interrupt_payload(command: str, reason: str) -> dict[str,
             "危险 shell 命令需要确认。\n"
             f"命令: {command}\n"
             f"原因: {reason}\n"
-            "选择 approve 继续执行，选择 reject 阻止执行。"
+            "选择 approve 继续执行，选择 reject 取消当前运行。"
         ),
         "options": ["approve", "reject"],
         "command": command,
         "reason": reason,
     }
+
+
+def _workspace_write_interrupt_payload(command: str, reason: str) -> dict[str, Any]:
+    """Build the one-turn orange_workspace write authorization interrupt payload."""
+
+    return {
+        "kind": "choice",
+        "tool": EXECUTE_TOOL_NAME,
+        "message": (
+            "本轮对 orange_workspace 执行增删改需要确认。\n"
+            f"命令: {command}\n"
+            f"原因: {reason}\n"
+            "选择 approve 授权本轮 workspace 增删改，选择 reject 拒绝本轮 workspace 增删改。"
+        ),
+        "options": ["approve", "reject"],
+        "command": command,
+        "reason": reason,
+        "scope": WORKSPACE_WRITE_APPROVAL_STATE_KEY,
+    }
+
+
+def _workspace_policy_rejection_message(
+    command: str,
+    reason: str,
+    tool_call_id: str,
+) -> ToolMessage:
+    """Build a ToolMessage when one-turn workspace write authorization is rejected."""
+
+    return ToolMessage(
+        content=(
+            f"{DANGEROUS_EXECUTE_WORKSPACE_POLICY}\n"
+            f"命令: {command}\n"
+            f"原因: {reason}"
+        ),
+        tool_call_id=tool_call_id,
+        name=EXECUTE_TOOL_NAME,
+        status="error",
+    )
+
+
+def _workspace_write_approval_state(request: Any | None) -> str:
+    """Return the cached one-turn orange_workspace write decision from request state."""
+
+    value = _request_context_value(request, WORKSPACE_WRITE_APPROVAL_STATE_KEY)
+    return value if value in WORKSPACE_WRITE_APPROVAL_VALUES else ""
+
+
+def _set_workspace_write_approval_state(request: Any | None, approval: str) -> None:
+    """Store the one-turn orange_workspace write decision on mutable request scopes."""
+
+    if approval not in WORKSPACE_WRITE_APPROVAL_VALUES:
+        return
+    for mapping in _request_mutable_context_mappings(request):
+        mapping[WORKSPACE_WRITE_APPROVAL_STATE_KEY] = approval
+
+
+def _request_mutable_context_mappings(request: Any | None) -> list[dict[str, Any]]:
+    """Return mutable request mappings that can carry one-turn middleware state."""
+
+    mappings: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for holder in _request_state_holders(request):
+        for candidate in _mutable_context_candidates(holder):
+            marker = id(candidate)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            mappings.append(candidate)
+    return mappings
+
+
+def _request_state_holders(request: Any | None) -> list[Any]:
+    """Return request-level holders that may expose runtime context dictionaries."""
+
+    if request is None:
+        return []
+    holders: list[Any] = [request]
+    for attr_name in ("runtime", "config", "metadata"):
+        holder = getattr(request, attr_name, None)
+        if holder is not None:
+            holders.append(holder)
+    return holders
+
+
+def _mutable_context_candidates(holder: Any) -> list[dict[str, Any]]:
+    """Return mutable dictionaries nested under one request state holder."""
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(holder, dict):
+        candidates.append(holder)
+        for key in ("context", "configurable", "metadata"):
+            value = holder.get(key)
+            if isinstance(value, dict):
+                candidates.append(value)
+        return candidates
+    context = getattr(holder, "context", None)
+    if isinstance(context, dict):
+        candidates.append(context)
+    config = getattr(holder, "config", None)
+    if isinstance(config, dict):
+        candidates.append(config)
+        for key in ("context", "configurable", "metadata"):
+            value = config.get(key)
+            if isinstance(value, dict):
+                candidates.append(value)
+    metadata = getattr(holder, "metadata", None)
+    if isinstance(metadata, dict):
+        candidates.append(metadata)
+    return candidates
 
 
 def _is_execute_approval(answer: Any) -> bool:
@@ -1132,6 +1719,47 @@ def _workspace_local_risk_match(tokens: list[str]) -> DangerousCommandMatch | No
         if command == "eval":
             return DangerousCommandMatch("包含 eval 动态执行命令")
     return None
+
+
+def _workspace_approval_covers_local_risk(tokens: list[str]) -> bool:
+    """Return whether cached workspace authorization covers all local risks."""
+
+    if _workspace_persistent_work_reason(tokens) is None:
+        return False
+    return all(
+        _segment_risk_is_workspace_mutation(segment)
+        for segment in _command_segments(tokens)
+    )
+
+
+def _segment_risk_is_workspace_mutation(segment: list[str]) -> bool:
+    """Return whether one shell segment's risk is only a workspace mutation."""
+
+    command = _segment_command_name(segment)
+    if not command:
+        return True
+    if command in {"bash", "sh", "zsh"}:
+        nested = _shell_c_argument(segment)
+        if not nested:
+            return True
+        nested_tokens = _shell_tokens(nested)
+        if not nested_tokens:
+            return True
+        return _workspace_approval_covers_local_risk(nested_tokens)
+    if command in {"rm", "rmdir", "unlink", "shred"}:
+        return True
+    if command == "find":
+        return "-delete" in segment or _find_exec_delete_command(segment)
+    if command == "xargs":
+        return any(
+            _command_basename(token) in {"rm", "rmdir", "unlink", "shred"}
+            for token in segment[1:]
+        )
+    if command == "git":
+        return _detect_dangerous_git(segment) is not None
+    if command in {"kill", "pkill", "killall", "sudo", "su", "eval"}:
+        return False
+    return True
 
 
 def _inline_interpreter_risk_match(tokens: list[str]) -> DangerousCommandMatch | None:
@@ -2001,6 +2629,67 @@ def _current_user_web_tool_activity(messages: list[Any]) -> tuple[int, int]:
             web_rounds += 1
             web_tool_calls += len(names)
     return web_rounds, web_tool_calls
+
+
+def _current_user_validation_failure_activity(
+    messages: list[Any],
+) -> ToolValidationFailureActivity:
+    """Return the most repeated tool validation failure after the latest user input."""
+
+    current_turn_messages = messages[_last_user_message_index(messages) + 1 :]
+    counts: Counter[tuple[str, str]] = Counter()
+    for message in current_turn_messages:
+        failure = _tool_validation_failure_from_message(message)
+        if failure is None:
+            continue
+        counts[(failure.tool_name, failure.signature)] += 1
+    if not counts:
+        return ToolValidationFailureActivity(tool_name="", signature="", count=0)
+    (tool_name, signature), count = counts.most_common(1)[0]
+    return ToolValidationFailureActivity(
+        tool_name=tool_name,
+        signature=signature,
+        count=count,
+    )
+
+
+def _tool_validation_failure_from_message(
+    message: Any,
+) -> ToolValidationFailureActivity | None:
+    """Parse one tool result message for the standard args-validation failure text."""
+
+    content = _tool_result_message_text(message)
+    if not content:
+        return None
+    match = TOOL_VALIDATION_FAILURE_PATTERN.search(content)
+    if match is None:
+        return None
+    tool_name = match.group("tool").strip()
+    detail = _compact_validation_failure_detail(match.group("detail"))
+    if not tool_name or not detail:
+        return None
+    return ToolValidationFailureActivity(
+        tool_name=tool_name,
+        signature=detail,
+        count=1,
+    )
+
+
+def _tool_result_message_text(message: Any) -> str:
+    """Return textual content for tool result messages and mapping-shaped equivalents."""
+
+    if isinstance(message, ToolMessage):
+        return _stringify_content(message.content)
+    if isinstance(message, Mapping) and message.get("role") == "tool":
+        return _stringify_content(message.get("content"))
+    return ""
+
+
+def _compact_validation_failure_detail(detail: str) -> str:
+    """Normalize one validation error detail so repeated failures share a signature."""
+
+    compact = re.sub(r"\s+", " ", detail).strip().lower()
+    return compact[:240]
 
 
 def _last_user_message_index(messages: list[Any]) -> int:

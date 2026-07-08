@@ -1,0 +1,7 @@
+本次变更：
+
+1. 关闭 agent.subagents.enabled，停止注册同步自定义 SubAgent。
+2. 关闭 agent.subagents.general_purpose_enabled，停止启用 DeepAgents 默认 general-purpose SubAgent。
+3. 清空 agent.subagents.definitions，移除 document-reviewer 示例配置。
+4. 保持 agent.async_subagents.enabled 为 false，并清空 agent.async_subagents.definitions，移除远程 AsyncSubAgent 示例配置。
+5. 同步更新 config/templates/orange-agent.yaml，保证新配置模板默认不配置同步或异步 SubAgent。

@@ -113,6 +113,23 @@ class FakeWebSocket:
         self.sent.append(payload)
 
 
+class RecordingIngressProducer:
+    """Redis ingress producer fake that records queued heartbeat payloads."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        """Initialize recorded queue sends and optional failure mode."""
+
+        self.fail = fail
+        self.messages: list[dict[str, Any]] = []
+
+    async def send(self, topic: str | None = None, *, key: str, value: dict[str, Any]) -> None:
+        """Record one canonical inbound send or raise a deterministic failure."""
+
+        if self.fail:
+            raise RuntimeError("queue unavailable")
+        self.messages.append({"topic": topic, "key": key, "value": deepcopy(value)})
+
+
 def _matches(document: dict[str, Any], filter_query: dict[str, Any]) -> bool:
     """Return whether a fake Mongo document matches exact equality predicates."""
 
@@ -152,17 +169,6 @@ def _create_run(
     )
 
 
-async def _stream_agent_events(agent_url: str, payload: dict[str, Any]):  # noqa: ANN201
-    """Yield a deterministic Agent delta stream for heartbeat tests."""
-
-    assert agent_url == "http://agent.test"
-    assert payload["source"] == "heartbeat"
-    yield "trace", {"message": "ignored"}
-    yield "delta", {"content": "hello "}
-    yield "delta", {"content": "heartbeat"}
-    yield "done", {}
-
-
 def test_gateway_heartbeat_scans_online_websocket_sessions_only() -> None:
     """Verify runner uses ConnectionManager online sessions and never a session store."""
 
@@ -170,6 +176,7 @@ def test_gateway_heartbeat_scans_online_websocket_sessions_only() -> None:
         connection_manager = ConnectionManager()
         websocket = FakeWebSocket()
         await connection_manager.register("user-1", "session-1", websocket)
+        producer = RecordingIngressProducer()
         prepare_calls: list[dict[str, Any]] = []
 
         async def prepare(agent_url: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -183,7 +190,7 @@ def test_gateway_heartbeat_scans_online_websocket_sessions_only() -> None:
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=_stream_agent_events,
+            channel_ingress_producer=producer,
             interval_seconds=1800,
         )
 
@@ -192,9 +199,13 @@ def test_gateway_heartbeat_scans_online_websocket_sessions_only() -> None:
         assert [(call["user_id"], call["session_id"]) for call in prepare_calls] == [
             ("user-1", "session-1")
         ]
-        assert websocket.sent[0]["type"] == "scheduled_task.completed"
-        assert websocket.sent[0]["task_type"] == "HEARTBEAT"
-        assert websocket.sent[0]["content"] == "hello heartbeat"
+        assert websocket.sent == []
+        assert len(producer.messages) == 1
+        queued = producer.messages[0]["value"]
+        assert producer.messages[0]["key"] == "tui:user-1:session-1"
+        assert queued["body"] == "run heartbeat"
+        assert queued["metadata"]["execution_source"] == "heartbeat"
+        assert queued["metadata"]["agent_payload"]["source"] == "heartbeat"
 
     asyncio.run(run())
 
@@ -212,7 +223,7 @@ def test_gateway_heartbeat_uses_recorded_session_timezone() -> None:
             timezone="Asia/Shanghai",
         )
         prepare_calls: list[dict[str, Any]] = []
-        stream_calls: list[dict[str, Any]] = []
+        producer = RecordingIngressProducer()
 
         async def prepare(agent_url: str, payload: dict[str, Any]) -> dict[str, Any]:
             """Record the prepare payload and request one heartbeat turn."""
@@ -220,26 +231,20 @@ def test_gateway_heartbeat_uses_recorded_session_timezone() -> None:
             prepare_calls.append(payload)
             return {"should_run": True, "agent_input": "run heartbeat"}
 
-        async def stream(agent_url: str, payload: dict[str, Any]):  # noqa: ANN201
-            """Record the Agent stream payload and return one response delta."""
-
-            assert agent_url == "http://agent.test"
-            stream_calls.append(payload)
-            yield "delta", {"content": "heartbeat"}
-
         runner = GatewayHeartbeatRunner(
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=stream,
+            channel_ingress_producer=producer,
             interval_seconds=1800,
         )
 
         await runner.run_once()
 
         assert prepare_calls[0]["timezone"] == "Asia/Shanghai"
-        assert stream_calls[0]["timezone"] == "Asia/Shanghai"
-        assert websocket.sent[0]["content"] == "heartbeat"
+        queued = producer.messages[0]["value"]
+        assert queued["metadata"]["agent_payload"]["timezone"] == "Asia/Shanghai"
+        assert websocket.sent == []
 
     asyncio.run(run())
 
@@ -252,7 +257,7 @@ def test_gateway_heartbeat_falls_back_to_runner_default_timezone() -> None:
         websocket = FakeWebSocket()
         await connection_manager.register("user-1", "session-1", websocket)
         prepare_calls: list[dict[str, Any]] = []
-        stream_calls: list[dict[str, Any]] = []
+        producer = RecordingIngressProducer()
 
         async def prepare(agent_url: str, payload: dict[str, Any]) -> dict[str, Any]:
             """Record the fallback timezone used for heartbeat prepare."""
@@ -260,17 +265,11 @@ def test_gateway_heartbeat_falls_back_to_runner_default_timezone() -> None:
             prepare_calls.append(payload)
             return {"should_run": True, "agent_input": "run heartbeat"}
 
-        async def stream(agent_url: str, payload: dict[str, Any]):  # noqa: ANN201
-            """Record the fallback timezone used for the Agent stream."""
-
-            stream_calls.append(payload)
-            yield "delta", {"content": "heartbeat"}
-
         runner = GatewayHeartbeatRunner(
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=stream,
+            channel_ingress_producer=producer,
             interval_seconds=1800,
             default_timezone="America/New_York",
         )
@@ -278,7 +277,8 @@ def test_gateway_heartbeat_falls_back_to_runner_default_timezone() -> None:
         await runner.run_once()
 
         assert prepare_calls[0]["timezone"] == "America/New_York"
-        assert stream_calls[0]["timezone"] == "America/New_York"
+        queued = producer.messages[0]["value"]
+        assert queued["metadata"]["agent_payload"]["timezone"] == "America/New_York"
 
     asyncio.run(run())
 
@@ -308,7 +308,7 @@ def test_gateway_heartbeat_unregister_clears_session_timezone() -> None:
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=_stream_agent_events,
+            channel_ingress_producer=RecordingIngressProducer(),
             interval_seconds=1800,
         )
 
@@ -352,7 +352,7 @@ def test_gateway_heartbeat_skips_session_already_running() -> None:
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=_stream_agent_events,
+            channel_ingress_producer=RecordingIngressProducer(),
             interval_seconds=1800,
         )
 
@@ -391,7 +391,7 @@ def test_gateway_heartbeat_loop_skips_next_tick_when_session_still_running() -> 
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=_stream_agent_events,
+            channel_ingress_producer=RecordingIngressProducer(),
             interval_seconds=0.005,
         )
 
@@ -410,41 +410,38 @@ def test_gateway_heartbeat_loop_skips_next_tick_when_session_still_running() -> 
     asyncio.run(run())
 
 
-def test_gateway_heartbeat_does_not_push_when_prepare_false_or_empty_stream() -> None:
-    """Verify false prepare and empty Agent output both skip WebSocket pushes."""
+def test_gateway_heartbeat_does_not_enqueue_when_prepare_false_or_empty_input() -> None:
+    """Verify false prepare and empty Agent input both skip Redis queue writes."""
 
     async def run() -> None:
         connection_manager = ConnectionManager()
         websocket = FakeWebSocket()
         await connection_manager.register("user-1", "session-1", websocket)
+        producer_false = RecordingIngressProducer()
+        producer_empty = RecordingIngressProducer()
 
         async def prepare_false(agent_url: str, payload: dict[str, Any]) -> dict[str, Any]:
             """Return should_run false for the first runner."""
 
             return {"should_run": False, "skipped_reason": "no_entries"}
 
-        async def prepare_true(agent_url: str, payload: dict[str, Any]) -> dict[str, Any]:
-            """Return should_run true with a non-empty agent input."""
+        async def prepare_empty(agent_url: str, payload: dict[str, Any]) -> dict[str, Any]:
+            """Return should_run true without usable Agent input."""
 
-            return {"should_run": True, "agent_input": "run"}
-
-        async def empty_stream(agent_url: str, payload: dict[str, Any]):  # noqa: ANN201
-            """Yield no delta content for empty-output behavior."""
-
-            yield "done", {}
+            return {"should_run": True, "agent_input": "   "}
 
         runner_false = GatewayHeartbeatRunner(
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare_false,
-            agent_streamer=_stream_agent_events,
+            channel_ingress_producer=producer_false,
             interval_seconds=1800,
         )
         runner_empty = GatewayHeartbeatRunner(
             agent_url="http://agent.test",
             connection_manager=connection_manager,
-            heartbeat_preparer=prepare_true,
-            agent_streamer=empty_stream,
+            heartbeat_preparer=prepare_empty,
+            channel_ingress_producer=producer_empty,
             interval_seconds=1800,
         )
 
@@ -452,6 +449,8 @@ def test_gateway_heartbeat_does_not_push_when_prepare_false_or_empty_stream() ->
         await runner_empty.run_once()
 
         assert websocket.sent == []
+        assert producer_false.messages == []
+        assert producer_empty.messages == []
 
     asyncio.run(run())
 
@@ -479,7 +478,7 @@ def test_gateway_heartbeat_close_cancels_shared_background_tasks() -> None:
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=_stream_agent_events,
+            channel_ingress_producer=RecordingIngressProducer(),
             interval_seconds=1800,
             background_task_manager=manager,
         )
@@ -523,6 +522,8 @@ def test_heartbeat_run_store_creates_running_record_before_completion() -> None:
     assert run["prepare_request"]["user_id"] == "user-1"
     assert run["prepare_response"] is None
     assert run["finished_at"] is None
+    assert store.has_running_session(user_id="user-1", session_id="session-1") is True
+    assert store.has_running_session(user_id="user-1", session_id="missing") is False
 
 
 def test_heartbeat_run_store_updates_terminal_statuses() -> None:
@@ -647,7 +648,7 @@ def test_gateway_heartbeat_prepare_skip_writes_skipped_run() -> None:
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=_stream_agent_events,
+            channel_ingress_producer=RecordingIngressProducer(),
             interval_seconds=1800,
             heartbeat_run_store=store,
         )
@@ -664,18 +665,22 @@ def test_gateway_heartbeat_prepare_skip_writes_skipped_run() -> None:
     asyncio.run(run())
 
 
-def test_gateway_heartbeat_success_writes_agent_details() -> None:
-    """Verify successful heartbeat runs persist input, output, timing, and entries."""
+def test_gateway_heartbeat_success_queues_running_record() -> None:
+    """Verify runnable heartbeat rounds are queued and left running for the worker."""
 
     async def run() -> None:
         connection_manager = ConnectionManager()
         websocket = FakeWebSocket()
         await connection_manager.register("user-1", "session-1", websocket)
         store = _store()
+        producer = RecordingIngressProducer()
+        prepare_calls = 0
 
         async def prepare(agent_url: str, payload: dict[str, Any]) -> dict[str, Any]:
             """Return a runnable heartbeat prepare response."""
 
+            nonlocal prepare_calls
+            prepare_calls += 1
             return {
                 "should_run": True,
                 "agent_input": "run heartbeat",
@@ -686,51 +691,50 @@ def test_gateway_heartbeat_success_writes_agent_details() -> None:
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=_stream_agent_events,
+            channel_ingress_producer=producer,
             interval_seconds=1800,
             heartbeat_run_store=store,
         )
 
         await runner.run_once()
+        await runner.run_once()
 
         record = store.list_runs(user_id="user-1", session_id="session-1")[0]
-        assert websocket.sent[0]["content"] == "hello heartbeat"
-        assert record["status"] == "succeeded"
-        assert record["agent_input"] == "run heartbeat"
-        assert record["agent_output"] == "hello heartbeat"
-        assert record["agent_output_preview"] == "hello heartbeat"
-        assert record["selected_entries"] == [{"id": "entry-1"}]
-        assert record["duration_ms"] >= 0
+        assert websocket.sent == []
+        assert len(producer.messages) == 1
+        assert prepare_calls == 1
+        assert record["status"] == "running"
+        assert record["agent_input"] == ""
+        assert record["agent_output"] == ""
         assert record["timezone"] == "UTC"
+        queued = producer.messages[0]["value"]
+        assert queued["metadata"]["heartbeat_run_id"] == record["run_id"]
+        assert queued["metadata"]["heartbeat_agent_input"] == "run heartbeat"
+        assert queued["metadata"]["heartbeat_selected_entries"] == [{"id": "entry-1"}]
 
     asyncio.run(run())
 
 
-def test_gateway_heartbeat_failure_writes_failed_run() -> None:
-    """Verify Agent or push failures persist concise failed heartbeat records."""
+def test_gateway_heartbeat_queue_failure_writes_failed_run() -> None:
+    """Verify Redis queue failures persist concise failed heartbeat records."""
 
     async def run() -> None:
         connection_manager = ConnectionManager()
         websocket = FakeWebSocket()
         await connection_manager.register("user-1", "session-1", websocket)
         store = _store()
+        producer = RecordingIngressProducer(fail=True)
 
         async def prepare(agent_url: str, payload: dict[str, Any]) -> dict[str, Any]:
             """Return a runnable heartbeat prepare response."""
 
             return {"should_run": True, "agent_input": "run heartbeat"}
 
-        async def failing_stream(agent_url: str, payload: dict[str, Any]):  # noqa: ANN201
-            """Raise after one delta to verify failed run persistence."""
-
-            yield "delta", {"content": "partial"}
-            raise RuntimeError("agent failed hard")
-
         runner = GatewayHeartbeatRunner(
             agent_url="http://agent.test",
             connection_manager=connection_manager,
             heartbeat_preparer=prepare,
-            agent_streamer=failing_stream,
+            channel_ingress_producer=producer,
             interval_seconds=1800,
             heartbeat_run_store=store,
         )
@@ -742,7 +746,7 @@ def test_gateway_heartbeat_failure_writes_failed_run() -> None:
         assert record["status"] == "failed"
         assert record["agent_input"] == "run heartbeat"
         assert record["agent_output"] == ""
-        assert record["error_message"] == "agent failed hard"
+        assert record["error_message"] == "queue unavailable"
 
     asyncio.run(run())
 

@@ -1,0 +1,8 @@
+本次变更：
+
+1. 新增 Orange 内置 DeepAgents SubAgent：branch_task，用于隔离上下文执行代码、日志、文档、网页、记忆等有界分支调查。
+2. branch_task 通过现有 create_deep_agent(subagents=...) 注册，不引入 Orange 自定义调度器；SubAgent 本身仍由 DeepAgents 原生机制执行。
+3. branch_task 默认只获得只读/研究类工具和 code_interpreter，不默认获得跨 session 消息、文档写入、定时任务等副作用工具。
+4. agent.subagents 新增 branch_task_enabled 配置开关，并增加 branch_task 同名冲突校验；如需自定义同名 SubAgent，必须先关闭内置开关。
+5. 更新 config/orange-agent.yaml 与模板配置，默认启用同步 SubAgent 注册和 branch_task，同时保持 DeepAgents 默认 general-purpose SubAgent 关闭。
+6. 更新 Agent 构建与配置解析测试，覆盖默认注册、显式关闭、自定义 SubAgent 共存、配置文档和同名冲突场景。

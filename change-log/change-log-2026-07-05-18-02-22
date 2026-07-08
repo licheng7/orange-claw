@@ -1,0 +1,9 @@
+本次变更：
+
+1. 改造 intent_memory_recall 的 LLM rerank 输入，新增 query_context，包含用户原始输入 current_user_input 和转写后的 rewritten_query。
+2. 调整单条和批量 rerank 提示词，要求模型结合用户原始输入、转写后输入和当前 sub_intent 做相关性过滤、排序和压缩。
+3. 明确要求相关度差、只共享宽泛词汇、只和历史话题相关但不能帮助当前请求的候选必须省略。
+4. 调整 rerank 触发条件，相关性过滤优先，只要 rerank 启用且模型配置完整，即使只有 1 条候选也会调用 LLM 过滤，避免单条低相关召回进入上下文。
+5. 保留空 results 作为有效过滤结果，避免 LLM 判断不相关后又回填候选。
+6. 更新配置模板中 rerank_min_candidates 的说明，该字段兼容保留，不再阻止低候选数场景的相关性过滤。
+7. 补充测试覆盖 query_context 进入 rerank payload、空 results 过滤候选、单候选也走 LLM 过滤，以及 prompt 对低相关候选过滤的约束。

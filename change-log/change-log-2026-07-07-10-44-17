@@ -1,0 +1,6 @@
+本次变更：
+
+1. 将 Web UI 标签页图标替换为更清晰的橙子 SVG 图标。
+2. 在 Web UI HTML 中同时声明 `/favicon.svg` 和 `/favicon.ico`，增强浏览器兼容性。
+3. 后端静态服务新增 `/favicon.ico` 路由，避免浏览器默认探测图标时显示地球占位。
+4. 增加 favicon.ico 路由测试，确认返回橙子 SVG 图标。

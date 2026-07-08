@@ -1,0 +1,6 @@
+本次变更：
+1. 恢复了 `orange_agent.post_turn_jobs` 的 Mongo 兼容实现，补回了 `MongoPostTurnJobStore`、`PostTurnJobWorker`、`TURN_STATUS_READY`、`TURN_STATUS_CREATING_FAILED`、`is_job_succeeded`、`create_jobs_for_turn` 等旧测试依赖的方法。
+2. 新增了 `orange_agent.post_turn_job_producer` 的同步兼容包装，保留旧调用方式，同时内部继续复用 Kafka 生产逻辑。
+3. 调整 `service/app.py` 的 post-turn 入口，确保显式注入 store 的测试路径走旧兼容逻辑，默认路径保持 Kafka-first。
+4. 修正了 post-turn worker 的压缩依赖判断，使其在短期记忆未成功前返回 pending，并在短期记忆成功后继续执行。
+5. 更新了相关测试预期，适配当前默认 job 顺序与 Kafka-first 语义。

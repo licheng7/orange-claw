@@ -1,0 +1,4 @@
+本次变更：
+- 调整 SubAgent 配置语义，支持 tools 和 skills 显式配置，同时允许空配置时默认继承主 DeepAgents 的工具和技能源。
+- 在主 Agent 构建流程中补上 skills backend 组装，把配置中的 skill paths 通过 CompositeBackend 暴露给 DeepAgents，避免 SubAgent 继承时出现空技能源。
+- 补充配置、构建和 DeepAgents 原生语义相关的回归测试，覆盖显式配置、默认继承和主 agent skills 透传。

@@ -5,20 +5,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 from orange_common import BackgroundTaskManager, get_background_task_manager
 
+from orange_gateway.channel.adapters import WebSocketChannelAdapter
 from orange_gateway.heartbeat.store import compact_error_message
-from orange_gateway.scheduler_notifications import SCHEDULER_EVENT_COMPLETED
 from orange_gateway.websocket_manager import ConnectionManager
 
 logger = logging.getLogger("orange_gateway")
 
 HeartbeatPreparer = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
-AgentStreamer = Callable[[str, dict[str, Any]], AsyncIterator[tuple[str, dict[str, Any]]]]
 
 
 class GatewayHeartbeatRunner:
@@ -30,20 +30,22 @@ class GatewayHeartbeatRunner:
         agent_url: str,
         connection_manager: ConnectionManager,
         heartbeat_preparer: HeartbeatPreparer,
-        agent_streamer: AgentStreamer,
+        channel_ingress_producer: Any,
         interval_seconds: float,
         heartbeat_run_store: Any | None = None,
+        default_channel: str = "tui",
         default_timezone: str = "UTC",
         background_task_manager: BackgroundTaskManager | None = None,
     ) -> None:
-        """Store Gateway dependencies and initialize per-session run tracking."""
+        """Store Gateway dependencies and initialize per-session queue tracking."""
 
         self._agent_url = agent_url
         self._connection_manager = connection_manager
         self._heartbeat_preparer = heartbeat_preparer
-        self._agent_streamer = agent_streamer
+        self._channel_ingress_producer = channel_ingress_producer
         self._interval_seconds = interval_seconds
         self._heartbeat_run_store = heartbeat_run_store
+        self._default_channel = default_channel.strip() or "tui"
         self._default_timezone = default_timezone
         self._running_sessions: set[tuple[str, str]] = set()
         self._running_lock = asyncio.Lock()
@@ -107,6 +109,14 @@ class GatewayHeartbeatRunner:
                 session_id,
             )
             return
+        if await self._has_running_persistent_run(user_id=user_id, session_id=session_id):
+            logger.info(
+                "gateway.heartbeat.skip_persistent_running user_id=%s session_id=%s",
+                user_id,
+                session_id,
+            )
+            await self._clear_running(key)
+            return
         trace_id = f"heartbeat-{uuid.uuid4()}"
         triggered_at = datetime.now(UTC).isoformat()
         timezone = await self._connection_manager.get_session_timezone(
@@ -164,42 +174,14 @@ class GatewayHeartbeatRunner:
                     selected_entries=self._selected_entries(prepare),
                 )
                 return
-            content = await self._run_agent(
+            await self._enqueue_heartbeat(
                 user_id=user_id,
                 session_id=session_id,
                 trace_id=trace_id,
                 agent_input=agent_input,
-                timezone=timezone,
-            )
-            if not content.strip():
-                logger.info(
-                    "gateway.heartbeat.skip_empty_output user_id=%s session_id=%s trace_id=%s",
-                    user_id,
-                    session_id,
-                    trace_id,
-                )
-                await self._complete_skipped(
-                    run_id=trace_id,
-                    skipped_reason="empty_agent_output",
-                    prepare_response=prepare,
-                    agent_input=agent_input,
-                    agent_output=content,
-                    selected_entries=self._selected_entries(prepare),
-                )
-                return
-            await self._push_completed(
-                user_id=user_id,
-                session_id=session_id,
-                trace_id=trace_id,
-                content=content,
-                triggered_at=triggered_at,
-            )
-            await self._complete_success(
-                run_id=trace_id,
                 prepare_response=prepare,
-                agent_input=agent_input,
-                agent_output=content,
-                selected_entries=self._selected_entries(prepare),
+                timezone=timezone,
+                triggered_at=triggered_at,
             )
         except asyncio.CancelledError:
             raise
@@ -221,69 +203,61 @@ class GatewayHeartbeatRunner:
         finally:
             await self._clear_running(key)
 
-    async def _run_agent(
+    async def _enqueue_heartbeat(
         self,
         *,
         user_id: str,
         session_id: str,
         trace_id: str,
         agent_input: str,
+        prepare_response: dict[str, Any],
         timezone: str,
-    ) -> str:
-        """Call the Agent stream with the session timezone and aggregate deltas."""
-
-        output: list[str] = []
-        payload = {
-            "user_id": user_id,
-            "session_id": session_id,
-            "trace_id": trace_id,
-            "message": agent_input,
-            "source": "heartbeat",
-            "timezone": timezone,
-        }
-        async for event_name, data in self._agent_streamer(self._agent_url, payload):
-            if event_name != "delta":
-                continue
-            content = data.get("content")
-            if isinstance(content, str):
-                output.append(content)
-        return "".join(output)
-
-    async def _push_completed(
-        self,
-        *,
-        user_id: str,
-        session_id: str,
-        trace_id: str,
-        content: str,
         triggered_at: str,
     ) -> None:
-        """Push a heartbeat result using the scheduled_task.completed event shape."""
+        """Queue one heartbeat turn through Gateway's Redis conversation ingress."""
 
-        payload = {
-            "type": SCHEDULER_EVENT_COMPLETED,
-            "task_type": "HEARTBEAT",
-            "task_id": f"heartbeat:{user_id}:{session_id}",
-            "run_id": trace_id,
-            "trace_id": trace_id,
-            "session_id": session_id,
-            "user_id": user_id,
-            "content": content,
-            "scheduled_fire_at": triggered_at,
-            "actual_fire_at": datetime.now(UTC).isoformat(),
-            "status": "succeeded",
-        }
-        sent = await self._connection_manager.send_to_session(
-            user_id=user_id,
+        adapter = WebSocketChannelAdapter()
+        inbound = adapter.from_agent_payload(
+            {
+                "user_id": user_id,
+                "session_id": session_id,
+                "trace_id": trace_id,
+                "message": agent_input,
+                "source": self._default_channel,
+                "timezone": timezone,
+                "metadata": {
+                    "execution_source": "heartbeat",
+                    "heartbeat_run_id": trace_id,
+                    "heartbeat_triggered_at": triggered_at,
+                    "heartbeat_prepare_response": dict(prepare_response),
+                    "heartbeat_agent_input": agent_input,
+                    "heartbeat_selected_entries": self._selected_entries(prepare_response),
+                    "heartbeat_task_id": f"heartbeat:{user_id}:{session_id}",
+                },
+            },
             session_id=session_id,
-            payload=payload,
+            input_id=trace_id,
+        )
+        metadata = dict(inbound.metadata)
+        agent_payload = dict(metadata.get("agent_payload") or {})
+        agent_payload.update(
+            {
+                "source": "heartbeat",
+                "timezone": timezone,
+            }
+        )
+        metadata["agent_payload"] = agent_payload
+        queued = replace(inbound, metadata=metadata)
+        await self._channel_ingress_producer.send(
+            key=queued.conversation_key,
+            value=queued.to_dict(),
         )
         logger.info(
-            "gateway.heartbeat.completed user_id=%s session_id=%s trace_id=%s sent=%s",
+            "gateway.heartbeat.queued user_id=%s session_id=%s trace_id=%s key=%s",
             user_id,
             session_id,
             trace_id,
-            sent,
+            queued.conversation_key,
         )
 
     def _selected_entries(self, prepare: dict[str, Any] | None) -> list[Any]:
@@ -310,6 +284,29 @@ class GatewayHeartbeatRunner:
                 "gateway.heartbeat.persistence.create_failed run_id=%s",
                 kwargs.get("run_id", ""),
             )
+
+    async def _has_running_persistent_run(self, *, user_id: str, session_id: str) -> bool:
+        """Return whether durable heartbeat state already has an active run."""
+
+        store = self._heartbeat_run_store
+        has_running = getattr(store, "has_running_session", None)
+        if has_running is None:
+            return False
+        try:
+            return bool(
+                await asyncio.to_thread(
+                    has_running,
+                    user_id=user_id,
+                    session_id=session_id,
+                )
+            )
+        except Exception:
+            logger.exception(
+                "gateway.heartbeat.persistence.running_check_failed user_id=%s session_id=%s",
+                user_id,
+                session_id,
+            )
+            return False
 
     async def _complete_skipped(self, **kwargs: Any) -> None:
         """Best-effort mark a heartbeat record skipped."""

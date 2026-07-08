@@ -9,6 +9,8 @@ gateway:
   agent_url: "http://127.0.0.1:8081"
   # 等待 Agent SSE 没有新事件时发送 chat.trace 心跳的间隔，单位秒；必须大于 0，不能为 null。
   agent_wait_heartbeat_seconds: 15
+  # Gateway 接收附件后写入的共享 workspace 根目录；相对路径按项目根目录解析，必须与 Agent 的 agent.sandbox.workspace_dir 指向同一目录；不能为空或 null。
+  attachment_workspace_dir: "orange_workspace"
   # Gateway 用户与会话 MongoDB 持久化配置。
   mongodb:
     # MongoDB 主机地址；不能为空。
@@ -33,6 +35,52 @@ gateway:
     scheduled_tasks_collection: "scheduled_tasks"
     # Gateway 用户定时任务执行流水集合名；保存每次触发的运行状态、尝试次数、worker 与错误信息，不能为空。
     scheduled_task_runs_collection: "scheduled_task_runs"
+    # Gateway Session mailbox 持久化配置；默认使用 Mongo 持久化消息，Redis 仅兼容旧实现和注入测试。
+    session_mailbox:
+      # 是否启用 session mailbox HTTP API；false 表示 /v1/session-mailbox/* 返回 404 且不连接 mailbox 存储，不能为空或 null。
+      enabled: false
+      # 兼容旧 Redis mailbox store 的连接配置；当前默认实现使用 Mongo，只有显式注入旧 store 时才会用到。
+      redis:
+        # Redis 主机地址；只有旧 Redis mailbox store 使用时不能为空。
+        host: "127.0.0.1"
+        # Redis 端口，范围 1 到 65535。
+        port: 6379
+        # Redis 用户名；为空字符串或 null 时表示不使用用户名。
+        username: null
+        # Redis 密码；为空字符串或 null 时表示不使用密码。
+        password: null
+        # Redis 数据库编号；必须大于等于 0。
+        db: 0
+        # 普通 Redis 命令连接池上限；必须大于 0，不能为 null，用于旧 Redis mailbox store 的非阻塞命令。
+        max_connections: 50
+        # BLPOP 长轮询专用 Redis 连接池上限；必须大于 0，不能为 null，避免旧 Redis receive 占满普通命令连接。
+        blocking_max_connections: 100
+      # mailbox key 前缀；不能为空，用于隔离不同环境的 mailbox 文档与 owner lease key。
+      key_prefix: "orange-claw:gateway:session-mailbox"
+      # 单个 session mailbox 最大排队邮件数；必须大于 0，超过后返回 recipient_queue_full。
+      queue_max_messages: 100
+      # 单次 receive 最多返回邮件数；必须大于 0，API 请求超过该值时会按该上限截断。
+      receive_max_count: 20
+      # 单次 receive 最大阻塞等待秒数；必须大于等于 0，0 表示不阻塞，API 请求超过该值时会按该上限截断。
+      receive_max_timeout_seconds: 30
+      # session owner 标记 TTL，单位秒；必须大于 0，用于在线 owner lease 过期回收。
+      owner_ttl_seconds: 60
+      # Gateway 刷新在线 session owner TTL 的周期，单位秒；必须大于 0，建议小于 owner_ttl_seconds。
+      refresh_interval_seconds: 15
+      # lifecycle 每轮并发刷新在线 session 的上限；必须大于 0，用于限制 Mongo 突发压力。
+      refresh_concurrency: 16
+      # HTTP receive 长轮询并发上限；必须大于 0，超过后返回 429，避免阻塞请求无限堆积。
+      receive_max_concurrency: 100
+      # 单封 mailbox 消息序列化后的最大字节数；必须大于 0，超过后返回 413 且不会投递或通知。
+      message_max_bytes: 262144
+      # claim 视图超时时间，单位秒；必须大于 0，超过后未 ack 的消息会重新可见。
+      claim_visibility_timeout_seconds: 300
+      # 已 ack 消息保留时间，单位秒；必须大于 0，用于审计和幂等重放后清理。
+      acked_message_retention_seconds: 604800
+    # Session mailbox 状态集合名；保存 mailbox 队列计数、owner lease 与过期时间，不能为空。
+    session_mailbox_state_collection: "session_mailbox_state"
+    # Session mailbox 消息集合名；保存 pending/claimed/acked mailbox 消息，不能为空。
+    session_mailbox_messages_collection: "session_mailbox_messages"
   # Gateway 用户定时任务 worker 配置；API 进程只注册/查询/取消任务，worker 进程负责触发执行。
   scheduler:
     # 固定逻辑分片数量；必须大于 0，默认 1024，任务按 hash(task_id) % shard_count 分配，不应频繁修改。
@@ -179,13 +227,13 @@ agent:
   memory:
     # 是否启用长期记忆与相关记忆持久化能力。
     enabled: true
-    # 记忆源文件路径，用于加载长期记忆上下文。
+    # 系统级强制约束文件路径，由固定执行的 user_resident_memory 节点每轮读取并写入图状态；同一节点还会从 Mongo 读取 user_identity、user_preferences、recent_interests、explicit_memories、long_term_rules 五份常驻长期文档。该路径只控制系统约束文件位置，不控制 Mongo 常驻文档 key；文件缺失或为空时只记 WARNING 不阻断。
     source_path: "/memories/AGENTS.md"
     # 记忆命名空间前缀，用于隔离不同 agent 的记忆数据。
     namespace_prefix: "orange-agent"
     # 短期对话记忆队列与压缩配置。
     short_term:
-      # 是否启用短期记忆队列。 
+      # 是否启用短期记忆读写能力；false 表示不创建 Redis 短期队列、不写入 Mongo 短期 turn、不在图节点读取 Redis/Mongo 短期上下文，也不注册短期记忆读取工具。
       enabled: true
       # 最近对话轮次保留数量，超过后进入待压缩队列；最小值为 1。
       recent_turn_limit: 10
@@ -245,6 +293,18 @@ agent:
       collection: "agent_memory_predictions"
       # 每条压缩事实最多写入的预测数量，必须大于 0；LLM 可以返回 0 条，超过该值时只保留前 N 条。
       max_predictions_per_fact: 3
+    # 事实与预测的写入侧冲突解析配置；只做历史记录淘汰，不删除当前新写入内容。
+    conflict_resolution:
+      # 是否启用写入侧冲突判定；false 时只写新事实和新预测，不做历史淘汰。
+      enabled: true
+      # 新事实判定时检索的历史事实候选数量；必须大于 0。
+      fact_top_k: 5
+      # 新预测判定时检索的历史预测候选数量；必须大于 0。
+      prediction_top_k: 5
+      # 冲突判定 LLM 超时时间，单位秒；必须大于 0，失败时保留历史记录并继续写入。
+      llm_timeout_seconds: 8
+      # 历史记录删除模式；当前仅支持 soft_then_physical，表示先在 Mongo 标记淘汰，再尽力删除 Milvus 向量。
+      delete_mode: "soft_then_physical"
     # 历史会话搜索工具配置，用于向 DeepAgents 注册只读 memory_search 工具，从压缩记忆中按关键词和向量召回同用户跨会话上下文。
     search:
       # 是否启用 memory_search 工具；false 表示不注册该工具，也不会触发内部 query rewrite、Mongo 关键词召回或 Milvus 向量召回。
@@ -332,7 +392,7 @@ agent:
     # LangGraph 单次运行递归步数上限，整数且必须 >= 1；默认 100，用于避免回落到框架默认 25 导致复杂任务过早中断，不能为空或 null。
     recursion_limit: 100
     # 是否打印 DeepAgents astream_events 的分类增强事件摘要；false 只打印关键链路节点，true 额外打印每个事件的分类、节点/工具、run_id/parent 短标识和脱敏输入/输出预览；不能为空或 null。
-    deepagents_event_debug: false
+    deepagents_event_debug: true
     # DeepAgents 等待下一事件时 DEBUG 心跳日志的间隔，单位秒；必须大于 0，只影响“仍在等待事件”诊断频率，不改变 first_token 或 response 超时时间。
     deepagents_wait_debug_interval_seconds: 10.0
     # 是否启用 Web 工具循环保护；true 时同一用户回合内连续达到 web_tool_final_answer_after_rounds 个 Web 工具轮次后，下一次模型调用会移除工具并要求直接总结；false 表示不干预工具循环。

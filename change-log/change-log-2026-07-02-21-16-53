@@ -1,0 +1,5 @@
+本次变更：
+
+1. 修正外层图澄清事件在生成对外 interrupt payload 时重新截断选项的问题，确保 query_analysis、query_rewrite、memory_route_gate 的澄清交互最终仍带有“其他，我自己输入”。
+2. 收窄澄清选项过滤词，避免误删“按当前输入做一般回应”等无需用户补充即可执行的预测选项。
+3. 增加 clarification payload 回归测试，覆盖预测型澄清保留自由输入入口，以及附件审批类澄清不追加自由输入选项。

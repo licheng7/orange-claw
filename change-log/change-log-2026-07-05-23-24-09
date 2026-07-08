@@ -1,0 +1,10 @@
+本次变更：
+
+1. 将浏览器 Web UI 改为 React + Vite 前端工程，源码位于 orange-channel/web-ui。
+2. Web UI 前端通信改为 Gateway /v1/ws，发送 client.hello、chat.message、onboarding.reply，并固定 source 为 web-ui。
+3. 增加附件校验、ask interrupt、onboarding、slash command、取消请求和 session.created 同步等前端状态机能力。
+4. Python Web UI 服务改为托管 Vite 构建产物；缺少构建产物时返回明确错误页，并通过 config.js 导出运行时配置和共享附件白名单。
+5. 删除旧的单文件静态 Web UI 产物，新增 .gitignore 规则避免提交 Vite build 输出。
+6. 更新 Web UI Dockerfile，在镜像构建阶段执行 npm install 和 npm run build。
+7. 更新 README 和 Web UI 配置模板，说明 /v1/ws 通信、npm build 前置步骤和 default_tenant_id 兼容语义。
+8. 补充 Python 与前端测试，覆盖 Web UI 静态托管、runtime config、web-ui source 队列 key、前端协议构造、状态机和附件白名单。

@@ -1,0 +1,7 @@
+本次变更：
+
+1. 为 message_context_compose 节点新增 output_state_log_enabled 配置项，用于控制上下文组装后、进入 DeepAgents 前的完整 State 日志。
+2. 在手动 streaming 路径中，于节点10完成组装并清理已消费上下文字段后打印“agent.graph.message_context_compose.出口完整State”日志，包含 trace_id、user_id、session_id、message_count、state_chars 和完整 state_json。
+3. 在 compiled graph 的 DeepAgents 节点入口也复用同一配置打印最终 State，便于不同执行路径排查。
+4. 已在 config/orange-agent.yaml、config/templates/orange-agent.yaml 和 config/templates/graph-config.yaml 中打开 output_state_log_enabled，并补充中文配置注释。
+5. 增加配置解析断言和 runtime 日志行为测试，覆盖新配置项和出口 State 日志。

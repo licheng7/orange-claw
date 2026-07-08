@@ -1,0 +1,7 @@
+本次变更：
+
+1. 在 Agent 流式事件处理中识别 DeepAgents 内置的 write_todos 工具调用。
+2. 将 write_todos 的 todos 快照转换为公开的 plan_update trace，附带结构化 todos 和 total 字段，便于后续 UI 展示执行计划。
+3. 对计划项内容进行敏感信息脱敏、空白压缩和长度截断，只暴露 content/status 两个公开字段。
+4. 屏蔽 write_todos 的普通工具开始/完成 trace，避免用户界面展示内部工具实现细节。
+5. 补充 write_todos 计划事件、JSON 输入解析、敏感信息脱敏、expose_thinking 关闭路径的回归测试。
