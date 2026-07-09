@@ -1569,6 +1569,49 @@ def test_experience_memory_store_logs_truncated_prompt_diagnostics(caplog) -> No
     assert "x" * 1000 not in log
 
 
+def test_experience_memory_builds_chat_model_with_experience_timeout(monkeypatch) -> None:  # noqa: ANN001
+    """Verify lazy experience extraction uses its own timeout budget."""
+
+    observed_timeouts: list[float | None] = []
+
+    def fake_build_chat_model(
+        config: AgentConfig,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> FakeChatModel:
+        """Capture the timeout used for lazy experience chat-model construction."""
+
+        del config
+        observed_timeouts.append(timeout_seconds)
+        return FakeChatModel(
+            [
+                {
+                    "should_store": False,
+                    "trigger_type": "none",
+                    "target_turn_ids": [],
+                    "reason": "no-op",
+                    "lesson": {},
+                }
+            ]
+        )
+
+    monkeypatch.setattr("orange_agent.experience.legacy._build_chat_model", fake_build_chat_model)
+    memory = ExperienceLessonMemory(
+        config=_config(
+            memory={
+                "short_term": {"llm_timeout_seconds": 8},
+                "experience": {"enabled": True, "llm_timeout_seconds": 17.5},
+                "long_term_update": {"llm_timeout_seconds": 45},
+            }
+        ),
+        lazy_dependencies=True,
+    )
+
+    asyncio.run(memory.store_from_turn(_turn()))
+
+    assert observed_timeouts == [17.5]
+
+
 def test_milvus_experience_store_search_filter_includes_user_session_and_window() -> None:
     client = FakeMilvusClient()
     store = MilvusExperienceLessonStore(

@@ -1,0 +1,4 @@
+本次变更：
+
+1. 精简 orange-agent 镜像构建内容，移除不参与 orange-agent 运行时的 `orange-channel` 源码拷贝。
+2. 精简 orange-agent 镜像构建内容，移除不参与 orange-agent 运行时的 `orange-gateway` 源码拷贝。

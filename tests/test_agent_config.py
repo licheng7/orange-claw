@@ -96,6 +96,7 @@ api_keys:
     assert config.memory.experience.extraction_history_turns == 5
     assert config.memory.experience.retry_max_lessons == 3
     assert config.memory.experience.retry_max_lesson_tokens == 20000
+    assert config.memory.experience.llm_timeout_seconds == 45.0
     assert config.memory.long_term_update.llm_timeout_seconds == 45.0
     assert not config.memory.prediction.write_enabled
     assert not config.memory.prediction.search_enabled
@@ -420,6 +421,7 @@ agent:
       similarity_threshold: 0.82
       retry_max_lessons: 2
       retry_max_lesson_tokens: 12345
+      llm_timeout_seconds: 17.5
     long_term_update:
       llm_timeout_seconds: 12.5
     recent_profile:
@@ -601,6 +603,7 @@ agent:
     assert config.memory.experience.similarity_threshold == 0.82
     assert config.memory.experience.retry_max_lessons == 2
     assert config.memory.experience.retry_max_lesson_tokens == 12345
+    assert config.memory.experience.llm_timeout_seconds == 17.5
     assert config.memory.long_term_update.llm_timeout_seconds == 12.5
     assert config.memory.prediction.write_enabled
     assert config.memory.prediction.search_enabled
@@ -794,6 +797,7 @@ agent:
             "memory:\n    experience:\n      retry_max_lesson_tokens: 0",
             "retry_max_lesson_tokens",
         ),
+        ("memory:\n    experience:\n      llm_timeout_seconds: 0", "llm_timeout_seconds"),
         (
             "memory:\n    long_term_update:\n      llm_timeout_seconds: 0",
             "llm_timeout_seconds",
@@ -1542,6 +1546,18 @@ def test_default_config_documents_long_term_update_timeout() -> None:
 
     assert "long_term_update:" in text
     assert "long_term_memory_update 单次 LLM 调用超时时间" in text
+    assert "llm_timeout_seconds: 45" in text
+
+
+def test_default_config_documents_experience_timeout() -> None:
+    """Verify default config documents experience lesson extraction timeout controls."""
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "templates" / "orange-agent.yaml"
+
+    text = config_path.read_text(encoding="utf-8")
+
+    assert "experience:" in text
+    assert "经验教训抽取与写入的单次 LLM 调用超时时间" in text
     assert "llm_timeout_seconds: 45" in text
 
 

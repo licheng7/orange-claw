@@ -558,10 +558,13 @@ class ExperienceLessonMemory:
         return parsed
 
     def _get_chat_model(self) -> Any:
-        """Return a chat model, creating it lazily when configured to do so."""
+        """Return a lazy chat model using the experience-specific timeout budget."""
 
         if self._chat_model is None and self._lazy_dependencies:
-            self._chat_model = _build_chat_model(self._config)
+            self._chat_model = _build_chat_model(
+                self._config,
+                timeout_seconds=self._config.memory.experience.llm_timeout_seconds,
+            )
         return self._chat_model
 
     def _get_embeddings(self) -> Any:

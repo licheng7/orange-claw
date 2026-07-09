@@ -1,0 +1,5 @@
+本次变更：
+
+1. 精简 orange-gateway 镜像构建内容，移除不参与 gateway 运行时的 `orange-agent` 源码拷贝。
+2. 精简 orange-gateway 镜像构建内容，移除不参与 gateway 运行时的 `orange-channel` 源码拷贝。
+3. 将 orange-gateway 镜像的 `CMD` 改为单行 exec form，避免 Docker 解析多行数组时误报语法错误。

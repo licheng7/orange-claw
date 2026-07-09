@@ -1,0 +1,4 @@
+本次变更：
+
+1. 修复 orange-agent 镜像缺少根目录 `skill/` 的问题，确保默认技能源在容器内可用。
+2. 修复 orange-agent 镜像缺少 `config/ORANGE-AGENT.md` 的问题，确保系统级强制约束文件随镜像一并发布。

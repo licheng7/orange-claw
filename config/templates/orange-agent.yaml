@@ -199,6 +199,8 @@ agent:
       retry_max_lessons: 3
       # 失败重试上下文中单条经验教训渲染后的近似 token 上限，最小值为 1；存在超长经验时会额外调用 LLM 做强相关筛选与压缩，压缩失败时丢弃超长经验。
       retry_max_lesson_tokens: 20000
+      # 经验教训抽取与写入的单次 LLM 调用超时时间，单位秒；必须大于 0，不能为空或 null；默认 45 秒，与 long_term_memory_update 保持一致，超时后该后台任务回退为 no_op，不影响主对话返回。
+      llm_timeout_seconds: 45
       # 是否启用“运行内工具失败”的经验注入 middleware（ToolFailureExperienceMiddleware）。
       # true 时：当某次工具调用返回 error 状态的 ToolMessage（被 LangChain 回灌给模型、不冒泡为整轮异常）时，
       # 在 awrap_tool_call 中确定性召回相似历史经验并追加为指引，使模型可在本轮内自我纠正。

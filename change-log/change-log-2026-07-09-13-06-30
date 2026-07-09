@@ -1,0 +1,4 @@
+本次变更：
+
+1. 修复 orange-agent 镜像 Dockerfile 的 CMD 多行 JSON 数组语法问题。
+2. 将启动命令改为单行 exec form，避免 Docker 解析器把参数误判成新的指令。

@@ -191,6 +191,7 @@ class ExperienceMemoryConfig(BaseModel):
     similarity_threshold: float = Field(default=0.78, ge=0, le=1)
     retry_max_lessons: int = Field(default=3, ge=1)
     retry_max_lesson_tokens: int = Field(default=20_000, ge=1)
+    llm_timeout_seconds: float = Field(default=45.0, gt=0)
     tool_failure_injection_enabled: bool = False
 
     @field_validator("collection")
