@@ -1,0 +1,5 @@
+本次变更：
+
+1. 为 `orange-agent` 的定时任务工具增加 `recurrence_rule` 兼容解析，支持模型把 JSON 对象字符串直接传给工具。
+2. 为 `create_scheduled_task` 和 `update_scheduled_task` 的参数模型补充同一套字符串转字典的校验逻辑。
+3. 为定时任务创建流程补充回归测试，覆盖字符串化 `recurrence_rule` 的场景，避免再次因为类型不匹配导致创建失败。

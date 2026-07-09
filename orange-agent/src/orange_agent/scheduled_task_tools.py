@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -10,7 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from orange_agent.config import AgentConfig
 from orange_agent.tools.future_intent_registry import (
@@ -23,6 +24,26 @@ logger = logging.getLogger("orange_agent")
 
 ScheduleType = Literal["once", "recurring"]
 RecurrenceKind = Literal["hourly", "daily", "weekly", "monthly"]
+
+
+def _normalize_json_object_input(value: Any, field_name: str) -> Any:
+    """Convert stringified JSON objects into mappings for tool schema fields."""
+
+    if value is None or isinstance(value, dict):
+        return value
+    if not isinstance(value, str):
+        return value
+
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{field_name} must be a JSON object or mapping.")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{field_name} must be a JSON object or mapping.") from exc
+    if isinstance(parsed, dict):
+        return parsed
+    raise ValueError(f"{field_name} must decode to a dictionary.")
 
 
 class CreateScheduledTaskArgs(BaseModel):
@@ -41,13 +62,21 @@ class CreateScheduledTaskArgs(BaseModel):
         default=None,
         description=(
             "Recurring DSL: hourly uses interval_hours >= 1; daily uses hour/minute; "
-            "weekly adds days_of_week 1-7; monthly adds days_of_month 1-31."
+            "weekly adds days_of_week 1-7; monthly adds days_of_month 1-31. "
+            "JSON object strings are accepted and normalized."
         ),
     )
     expires_at: datetime | None = Field(
         default=None,
         description="Optional timezone-aware local expiration datetime for recurring tasks.",
     )
+
+    @field_validator("recurrence_rule", mode="before")
+    @classmethod
+    def _coerce_recurrence_rule(cls, value: Any) -> Any:
+        """Allow LLMs to send recurrence_rule as a JSON string or object."""
+
+        return _normalize_json_object_input(value, "recurrence_rule")
 
 
 class ListScheduledTasksArgs(BaseModel):
@@ -86,13 +115,21 @@ class UpdateScheduledTaskArgs(BaseModel):
         default=None,
         description=(
             "Updated recurring DSL: hourly uses interval_hours >= 1; daily uses "
-            "hour/minute; weekly adds days_of_week; monthly adds days_of_month."
+            "hour/minute; weekly adds days_of_week; monthly adds days_of_month. "
+            "JSON object strings are accepted and normalized."
         ),
     )
     expires_at: datetime | None = Field(
         default=None,
         description="Optional timezone-aware expiration datetime for recurring tasks.",
     )
+
+    @field_validator("recurrence_rule", mode="before")
+    @classmethod
+    def _coerce_recurrence_rule(cls, value: Any) -> Any:
+        """Allow LLMs to send recurrence_rule as a JSON string or object."""
+
+        return _normalize_json_object_input(value, "recurrence_rule")
 
 
 class CancelScheduledTaskArgs(BaseModel):

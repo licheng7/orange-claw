@@ -1534,6 +1534,56 @@ def test_create_scheduled_task_tool_posts_hourly_recurrence_payload(monkeypatch)
     assert posted_payloads[0]["recurrence_rule"] == {"kind": "hourly", "interval_hours": 2}
 
 
+def test_create_scheduled_task_tool_coerces_stringified_recurrence_rule(monkeypatch) -> None:  # noqa: ANN001
+    """Verify stringified JSON recurrence rules are normalized before posting."""
+
+    posted_payloads: list[dict[str, object]] = []
+
+    def fake_post(agent_config: AgentConfig, payload: dict[str, object]) -> dict[str, object]:
+        """Capture a recurring gateway payload and return a minimal task response."""
+
+        posted_payloads.append(payload)
+        return {
+            "task_id": "task-weekly",
+            "next_fire_at": "2026-06-13T08:00:00Z",
+            "timezone": payload["timezone"],
+        }
+
+    monkeypatch.setattr("orange_agent.scheduled_task_tools._post_scheduled_task", fake_post)
+    tools = build_scheduled_task_tools(
+        AgentConfig(
+            provider_name="gpt1",
+            api_key="secret-key",
+            base_url="https://example.test/v1",
+            model="gpt-5.5",
+            scheduled_tasks={"gateway_url": "http://gateway.test"},
+        )
+    )
+
+    result = tools[0].invoke(
+        {
+            "task_content": "工作日晚9点半提醒我打车",
+            "schedule_type": "recurring",
+            "first_fire_at": "2026-06-13T16:00:00+08:00",
+            "recurrence_kind": "weekly",
+            "recurrence_rule": '{"days_of_week": [1, 2, 3, 4, 5], "hour": 21, "minute": 30}',
+        },
+        config={
+            "configurable": {
+                "user_id": "user-1",
+                "session_id": "session-1",
+                "timezone": "Asia/Shanghai",
+            }
+        },
+    )
+
+    assert "task_id=task-weekly" in result
+    assert posted_payloads[0]["recurrence_rule"] == {
+        "days_of_week": [1, 2, 3, 4, 5],
+        "hour": 21,
+        "minute": 30,
+    }
+
 
 def test_create_scheduled_task_gateway_failure_does_not_register_trace(monkeypatch) -> None:  # noqa: ANN001
     """Verify failed scheduled task creation does not block later heartbeat add."""
